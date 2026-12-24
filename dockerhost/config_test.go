@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/distribution/reference"
+	"github.com/moby/moby/api/pkg/authconfig"
 	"github.com/moby/moby/api/types/container"
 
 	"github.com/nsgo-dev/nsgo-deployer"
@@ -105,5 +107,46 @@ func TestReadAgain(t *testing.T) {
 	}
 	if got := h.red.String("MARKER-token MARKER-found"); strings.Contains(got, "MARKER") {
 		t.Errorf("got %q", got)
+	}
+}
+
+// TestRegistryAuth checks which images the login is sent for. Docker Hub has several names.
+func TestRegistryAuth(t *testing.T) {
+	const digest = "@sha256:c148dadc4ff3dd24059421f0daa437c0aa2c963a3c532d205f989714cc4ee881"
+	for _, c := range []struct {
+		server, image string
+		address       string // that the login is for; empty is Docker Hub
+		sent          bool
+	}{
+		{"", "me/app", "", true},
+		{"docker.io", "me/app" + digest, "", true},
+		{"index.docker.io", "me/app", "", true},
+		{"registry-1.docker.io", "me/app", "", true},
+		{"Docker.IO", "docker.io/me/app", "", true},
+		{"", "index.docker.io/me/app", "", true},
+		{"docker.io", "registry-1.docker.io/me/app", "", true},
+		{"GHCR.io", "ghcr.io/me/app", "ghcr.io", true},
+		{"ghcr.io", "me/app", "", false},
+		{"", "ghcr.io/me/app", "", false},
+		{"docker.io.example.com", "me/app", "", false},
+	} {
+		named, err := reference.ParseDockerRef(c.image)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := &Target{cfg: Config{Registry: &Registry{Server: c.server, Username: "me", Password: deployer.NewSecret("MARKER-registry")}}}
+		header, err := target.registryAuth(named)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (header != "") != c.sent {
+			t.Errorf("login for %q, image %s: sent is %v", c.server, c.image, header != "")
+			continue
+		}
+		if auth, err := authconfig.Decode(header); err != nil {
+			t.Error(err)
+		} else if auth.ServerAddress != c.address {
+			t.Errorf("login for %q, image %s: address %q", c.server, c.image, auth.ServerAddress)
+		}
 	}
 }

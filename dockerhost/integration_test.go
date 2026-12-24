@@ -1114,6 +1114,44 @@ func testRestarts(t *testing.T) {
 	}
 	x.destroy()
 
+	// Without a health check a crash in the past only means a longer look.
+	bare := x.app(func(a *app) { a.HealthPath = "" })
+	x.deploy(bare)
+	_, _, _ = get(x.domain, "/exit")
+	poll(t, func() bool {
+		res, err := x.h.docker.ContainerInspect(t.Context(), x.containers()[0], client.ContainerInspectOptions{})
+		return err == nil && res.Container.RestartCount == 1 && res.Container.State.Running
+	})
+	x.settled(bare)
+	x.destroy()
+
+	// A worker of the current release that began to crash: the plan has nothing to change, and one look may find it running.
+	worker := x.app(func(a *app) {
+		a.Port, a.HealthPath, a.Replicas = 0, "", with(0)
+		a.Env["EXIT_AFTER"], a.Env["EXIT_CODE"] = "2s", "1"
+	})
+	x.deploy(worker)
+	id := x.containers()[0]
+	if err := x.h.setPolicy(t.Context(), id, policyRunning); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.h.docker.ContainerStart(t.Context(), id, client.ContainerStartOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	poll(t, func() bool {
+		res, err := x.h.docker.ContainerInspect(t.Context(), id, client.ContainerInspectOptions{})
+		return err == nil && res.Container.RestartCount > 0 && res.Container.State.Running
+	})
+	worker.Replicas = with(1)
+	p := x.plan(worker)
+	if !p.Empty() {
+		t.Errorf("got %s", resources(p))
+	}
+	if err := x.apply(p); !errors.Is(err, deployer.ErrUnhealthy) {
+		t.Errorf("an empty plan for a crash loop gives %v", err)
+	}
+	x.destroy()
+
 	// This container is started under the policy that restarts for ever, so Docker never gives up on it.
 	broken := x.app(func(a *app) { a.Image = image("crash"); a.Replicas = with(0) })
 	x.deploy(broken)
