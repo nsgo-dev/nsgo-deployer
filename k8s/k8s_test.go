@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
@@ -266,6 +265,18 @@ func TestStale(t *testing.T) {
 		_, err := c.kube.CoreV1().Services(c.ns).Update(t.Context(), s, metav1.UpdateOptions{})
 		c.must(err)
 	})
+	// Deleted in the instant between the check and the write.
+	target := c.target()
+	l, err := target.read(t.Context(), "web", true, false)
+	c.must(err)
+	o := &object{kind: services, name: "web", live: l.service, want: document(services, "web", map[string]any{"ports": []any{map[string]any{"port": int64(80)}}})}
+	c.must(c.kube.CoreV1().Services(c.ns).Delete(t.Context(), "web", metav1.DeleteOptions{}))
+	if err := target.write(t.Context(), o, "web"); !errors.Is(err, deployer.ErrStale) {
+		t.Errorf("deleted before the write: %v", err)
+	}
+	if _, err := c.kube.CoreV1().Services(c.ns).Get(t.Context(), "web", metav1.GetOptions{}); err == nil {
+		t.Error("the deleted Service came back")
+	}
 	stale("deleted", c.plan(c.target(), rotated), func() {
 		c.must(c.kube.AppsV1().Deployments(c.ns).Delete(t.Context(), "web", metav1.DeleteOptions{}))
 	})
@@ -454,6 +465,12 @@ func TestReleasesAndRollback(t *testing.T) {
 		box := &d.Spec.Template.Spec.Containers[0]
 		box.Env = append(box.Env, corev1.EnvVar{Name: "THEIRS", Value: "x"})
 	})
+	for { // until the edit has its own ReplicaSet
+		if r, err := target.Releases(t.Context(), "web"); err != nil || len(r) == 3 {
+			c.must(err)
+			break
+		}
+	}
 	bad := func(tag string) {
 		t.Helper()
 		err := c.plan(target, web(func(a *deployer.App) {
@@ -700,12 +717,16 @@ func TestNoSecretInOutput(t *testing.T) {
 
 func TestCancelStopsWaiting(t *testing.T) {
 	c := newCluster(t) // no controllers, so nothing ever becomes healthy
-	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	p := c.plan(c.target(), web())
-	err := p.Apply(ctx, nil)
+	err := p.Apply(ctx, func(e deployer.Event) {
+		if e.Change < 0 { // everything is written and the wait has begun
+			cancel()
+		}
+	})
 	var failed *deployer.ApplyError
-	if !errors.As(err, &failed) || !errors.Is(err, context.DeadlineExceeded) || len(failed.Done) != 3 {
+	if !errors.As(err, &failed) || !errors.Is(err, context.Canceled) || len(failed.Done) != 3 {
 		t.Fatalf("%v", err)
 	}
 	c.controllers()
