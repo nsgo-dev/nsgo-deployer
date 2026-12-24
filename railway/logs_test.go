@@ -71,7 +71,7 @@ func deployed(t *testing.T, set ...func(*fake)) (f *fake, target *Target, id str
 	}
 	target = f.target()
 	deploy(t, target, webApp())
-	return f, target, f.envs[prod].deployments[0].id
+	return f, target, f.newest().id
 }
 
 func TestLogs(t *testing.T) {
@@ -163,12 +163,12 @@ func TestFollowMovesToNextDeployment(t *testing.T) {
 	app := webApp()
 	app.Secrets["API_KEY"] = secret("key-2-MARKER")
 	deploy(t, target, app)
-	next := f.envs[prod].deployments[1].id
+	next := f.newest().id
 	f.print(next, "second key-2-MARKER")
 	l.want(t, "second [secret]") // a secret that did not exist when following began
 
 	unlock := f.lock()
-	f.setStatus(f.envs[prod].deployments[1], "REMOVED")
+	f.setStatus(f.newest(), "REMOVED")
 	unlock()
 	if err := l.ended(t); err != nil {
 		t.Errorf("ended with %v", err)
@@ -186,7 +186,7 @@ func TestFollowNoticesAMissedEnd(t *testing.T) {
 	for c := range f.conns {
 		clear(c.subs)
 	}
-	f.setStatus(f.envs[prod].deployments[0], "REMOVED")
+	f.setStatus(f.newest(), "REMOVED")
 	unlock()
 	f.dropStreams()
 	if err := l.ended(t); err != nil {

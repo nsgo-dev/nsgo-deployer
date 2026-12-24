@@ -20,15 +20,20 @@ func worker() deployer.App {
 // unhurried returns a target whose second is long enough that a busy machine cannot oversleep the whole time an app is watched. The crash tests need the looks in between.
 func unhurried(f *fake) *Target {
 	target := f.target()
-	target.api.unit = 20 * time.Millisecond
+	target.api.unit = 3 * time.Millisecond
 	return target
 }
 
 func TestCrashAfterSuccess(t *testing.T) {
 	t.Parallel()
 	for name, fate := range map[string]func(*fake, *fakeDeployment){
-		"the deployment crashes":   func(f *fake, d *fakeDeployment) { f.setStatus(d, "CRASHED") },
-		"the deployment fails":     func(f *fake, d *fakeDeployment) { f.setStatus(d, "FAILED") },
+		"the deployment crashes": func(f *fake, d *fakeDeployment) { f.setStatus(d, "CRASHED") },
+		"the deployment fails":   func(f *fake, d *fakeDeployment) { f.setStatus(d, "FAILED") },
+		"it gives up restarting after a while": func(f *fake, d *fakeDeployment) {
+			if time.Since(d.since) > 55*3*time.Millisecond {
+				f.setStatus(d, "CRASHED")
+			}
+		},
 		"one replica crashes":      func(_ *fake, d *fakeDeployment) { d.instances[1].status = "CRASHED" },
 		"one replica is restarted": func(_ *fake, d *fakeDeployment) { d.instances[1].status = "RESTARTING" },
 	} {
@@ -65,14 +70,14 @@ func TestStayingUp(t *testing.T) {
 	f := newFake(t)
 	target := f.target()
 	watched := func(events []deployer.Event) bool {
-		return slices.ContainsFunc(events, func(e deployer.Event) bool { return strings.Contains(e.Message, "watching that it stays up") })
+		return slices.ContainsFunc(events, func(e deployer.Event) bool { return strings.Contains(e.Message, "that it stays up") })
 	}
 	start := time.Now()
 	if !watched(apply(t, plan(t, target, worker()))) || time.Since(start) < steady*time.Millisecond {
 		t.Error("an app without a health check was not watched")
 	}
 	unlock := f.lock()
-	f.envs[prod].deployments[0].since = time.Now().Add(-time.Hour)
+	f.newest().since = time.Now().Add(-time.Hour)
 	unlock()
 	if watched(apply(t, wantEmpty(t, target, worker()))) {
 		t.Error("an app that has been up for an hour was watched again")
@@ -95,7 +100,7 @@ func TestMoveWaitsForTheNewRegion(t *testing.T) {
 	target := f.target(func(c *Config) { c.Region = "europe-west4" })
 	deploy(t, target, webApp())
 	unlock := f.lock()
-	for _, i := range f.envs[prod].deployments[0].instances {
+	for _, i := range f.newest().instances {
 		if i.region != "europe-west4" {
 			t.Errorf("Apply returned while a replica ran in %s", i.region)
 		}
@@ -121,7 +126,7 @@ func TestApproval(t *testing.T) {
 	defer cancel()
 	wantError(t, plan(t, target, webApp()).Apply(ctx, nil), deployer.ErrUnhealthy, "approve it in the Railway dashboard")
 	unlock := f.lock()
-	f.setStatus(f.envs[prod].deployments[0], "SUCCESS")
+	f.setStatus(f.newest(), "SUCCESS")
 	unlock()
 	apply(t, wantEmpty(t, target, webApp()))
 }
@@ -152,7 +157,7 @@ func TestScalingAfterACrash(t *testing.T) {
 	target := f.target()
 	deploy(t, target, webApp())
 	unlock := f.lock()
-	f.setStatus(f.envs[prod].deployments[0], "CRASHED")
+	f.setStatus(f.newest(), "CRASHED")
 	unlock()
 	app := webApp()
 	app.Replicas = new(3)

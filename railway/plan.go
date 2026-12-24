@@ -50,6 +50,7 @@ type work struct {
 
 	// When it counts as healthy.
 	replicas  int
+	count     int      // what the service has after the change set
 	regions   []string // of the service's configuration
 	unchecked bool     // no health check, so staying up is the only sign
 	limit     int      // for the deployment to come up, in client.unit
@@ -636,6 +637,11 @@ func (t *Target) finish(w *work, l *live) (*deployer.Plan, error) {
 	latest := l.state.latest()
 	past := l.past
 	w.previous = latest.ID
+	w.rec.worked = past.last.worked
+	if s := l.state.serving(); s.ID != "" && !slices.Contains(w.rec.worked, s.ID) {
+		w.rec.worked = append(slices.Clip(w.rec.worked), s.ID)
+	}
+	w.rec.worked = w.rec.worked[max(0, len(w.rec.worked)-maxWorked):]
 	if l.svc != nil && (w.set == nil || !w.rec.deploys) {
 		w.expect = past.known && past.last.deploys && past.last.previous == latest.ID && time.Since(past.at) < startWindow
 		if !w.expect && (latest.ID == "" || latest.ended()) {

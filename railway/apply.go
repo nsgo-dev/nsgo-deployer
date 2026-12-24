@@ -15,10 +15,12 @@ import (
 // Limits on waiting, in client.unit.
 const (
 	applyWait    = 600 // for Railway to apply a change set
+	ownerWait    = 10  // for Railway to show the owner of a new service
 	startWait    = 60  // for a deployment to appear
 	replicaWait  = 300 // for all replicas to run
-	steady       = 10  // how long an app without a health check has to stay up, as long as the fly target watches one
-	longUp       = 60  // after this long an app needs no more watching, even if this machine's clock is off
+	overtaken    = 10  // for another deploy that got in first to show
+	steady       = 75  // how long an app without a health check has to stay up. Railway starts a program that keeps ending ten times over, and calls it up and running for the 50 to 55 seconds that takes
+	longUp       = 90  // after this long an app needs no more watching, even if this machine's clock is off
 	quietRequery = 60  // how long a silent subscription is believed
 )
 
@@ -94,11 +96,16 @@ func (t *Target) send(ctx context.Context, w *work, emit func(deployer.Event)) e
 	}
 	err := w.c.do(ctx, opApply, map[string]any{"environment": w.env, "input": w.set, "message": w.rec.message(w.app, w.title), "etag": w.etag}, &out)
 	if refused, ok := errors.AsType[*apiError](err); ok {
-		// Railway documents that it rejects a stale configEtag, but not with which error, so the etag itself is what counts.
-		if g, lookErr := t.look(ctx, w); lookErr == nil && g.Environment.ConfigEtag != w.etag {
-			return fmt.Errorf("railway: %w: %w", deployer.ErrStale, refused)
+		// Railway documents that it rejects a stale configEtag, but not with which error, so the etag itself is what counts. Of two change sets at the same moment it answers one with "Problem processing request", which it says about anything, before the etag shows the other.
+		for n := 0; ; n++ {
+			g, lookErr := t.look(ctx, w)
+			if lookErr == nil && g.Environment.ConfigEtag != w.etag {
+				return fmt.Errorf("railway: %w: %w", deployer.ErrStale, refused)
+			}
+			if lookErr != nil || n == overtaken || !strings.Contains(refused.msg, "Problem processing request") || sleep(ctx, w.c.unit) != nil {
+				return err
+			}
 		}
-		return err
 	}
 	if err != nil {
 		return unanswered(err)
@@ -108,8 +115,37 @@ func (t *Target) send(ctx context.Context, w *work, emit func(deployer.Event)) e
 	if r, err = t.settle(ctx, w, r); err != nil {
 		return err
 	}
+	created := w.id == ""
 	emit(deployer.Event{Change: w.setIndex, Done: true, Message: "Railway applied the change set"})
-	return t.verify(ctx, w, r, emit)
+	if err := t.verify(ctx, w, r, emit); err != nil || !created {
+		return err
+	}
+	return t.scaleNew(ctx, w)
+}
+
+// scaleNew gives a new service its replicas. Railway puts one into its default region when it creates a service, whatever number it was told, and which region that is shows only afterwards. The change starts a second deployment, which takes the place of the first.
+func (t *Target) scaleNew(ctx context.Context, w *work) error {
+	if w.count == w.replicas || len(w.regions) != 1 {
+		return nil
+	}
+	size := map[string]any{"multiRegionConfig": map[string]any{w.regions[0]: map[string]int{"numReplicas": w.replicas}}}
+	set := newChangeSet(w.app, []change{updateField(w.app, "deploy", nil, size)})
+	var out struct {
+		Result applyResult `json:"environmentApplyChangeSet"`
+	}
+	err := w.c.do(ctx, opApply, map[string]any{"environment": w.env, "input": set, "message": w.rec.message(w.app, "Scale "+w.app), "etag": w.etag}, &out)
+	if err == nil {
+		_, err = t.settle(ctx, w, out.Result)
+	}
+	if err != nil {
+		return fmt.Errorf("railway: the service was created with %d instead of %d replicas; plan again to scale it: %w", w.count, w.replicas, unanswered(err))
+	}
+	g, err := t.look(ctx, w)
+	if err != nil {
+		return err
+	}
+	w.etag = g.Environment.ConfigEtag
+	return nil
 }
 
 // settle polls until the change set has a final status. Source: the status names and is_terminal in the CLI's src/iac/engine.rs, which also takes any failed change for a failure, whatever the overall status says.
@@ -195,8 +231,10 @@ func (t *Target) verify(ctx context.Context, w *work, r applyResult, emit func(d
 		return fmt.Errorf("railway: Railway applied the change set, but the environment has no service %s", w.app)
 	}
 	w.id, w.etag, w.expect = l.id, l.Environment.ConfigEtag, w.rec.deploys
-	_, w.regions = l.svc.Deploy.replicas()
-	if l.Environment.IacPartials[address(w.app)] != partial(w.app) {
+	w.count, w.regions = l.svc.Deploy.replicas()
+	if owned, err := t.owned(ctx, w, l.snapshot); err != nil {
+		return err
+	} else if !owned {
 		emit(deployer.Event{Change: w.setIndex, Message: "Railway did not record who owns the service; the next deploy tries again"})
 	}
 	if r.StagedPatchID != "" {
@@ -220,6 +258,24 @@ func (t *Target) verify(ctx context.Context, w *work, r applyResult, emit func(d
 		return t.checkOtherEnvironments(ctx, w)
 	}
 	return nil
+}
+
+// owned reports whether Railway shows the app as ours. After the first deploy it can take a moment to.
+func (t *Target) owned(ctx context.Context, w *work, g snapshot) (bool, error) {
+	for range ownerWait {
+		if g.Environment.IacPartials[address(w.app)] == partial(w.app) {
+			return true, nil
+		}
+		if err := sleep(ctx, w.c.unit); err != nil {
+			return false, err
+		}
+		var err error
+		if g, err = t.look(ctx, w); err != nil {
+			return false, err
+		}
+		w.etag = g.Environment.ConfigEtag
+	}
+	return g.Environment.IacPartials[address(w.app)] == partial(w.app), nil
 }
 
 // besides names what a patch touches other than one service. A new service may be listed under its name.
@@ -426,7 +482,7 @@ func (t *Target) settleIn(ctx context.Context, w *work, d deployment, emit func(
 	if !starts && d.StatusSince != nil && time.Since(*d.StatusSince) > longUp*w.c.unit {
 		w.unchecked = false
 	}
-	// Railway lists no replicas for a sleeping app. A change set that starts no deployment changes the replicas of a running one, so there they have to be listed.
+	// Railway lists no replicas for a sleeping app. A new number of replicas may change those of the running deployment, so there they have to be listed.
 	mustList := w.set != nil && !w.rec.deploys && w.redeployIndex == notPlanned
 	var upSince time.Time
 	// d shows the deployment as it was at asked. Only that counts as time it stayed up, because an answer can take long to arrive.
@@ -445,7 +501,7 @@ func (t *Target) settleIn(ctx context.Context, w *work, d deployment, emit func(
 		}
 		running := t.running(d, w.regions)
 		ready := running >= w.replicas || d.Status == "SLEEPING" || len(d.Instances) == 0 && !mustList || d.Stopped && len(d.Instances) > 0
-		pause := steady * w.c.unit / 5
+		pause := steady * w.c.unit / 15
 		switch {
 		case !ready:
 			upSince = time.Time{}
@@ -462,7 +518,7 @@ func (t *Target) settleIn(ctx context.Context, w *work, d deployment, emit func(
 			return d, nil
 		case upSince.IsZero():
 			upSince, n = time.Now(), 0
-			emit(deployer.Event{Change: -1, Message: "no health check; watching that it stays up"})
+			emit(deployer.Event{Change: -1, Message: fmt.Sprintf("no health check; watching for %d seconds that it stays up", steady)})
 		case asked.Sub(upSince) >= steady*w.c.unit:
 			return d, nil
 		}
@@ -496,8 +552,14 @@ func (t *Target) failure(ctx context.Context, w *work, d deployment, what string
 	if err == nil {
 		reasons, err = t.reasons(ctx, c, d)
 	}
-	if err != nil {
+	switch {
+	case err != nil:
 		reasons = []string{"no reason available: " + err.Error()}
+	case len(reasons) == 0 && t.cfg.Region != "":
+		// All that happens with a region that does not exist.
+		reasons = []string{"Railway gives no reason; check that it has a region " + t.cfg.Region}
+	case len(reasons) == 0:
+		reasons = []string{"Railway gives no reason"}
 	}
 	return fmt.Errorf("railway: %w: deployment %s %s", deployer.ErrUnhealthy, d.ID, strings.Join(append([]string{what}, reasons...), ": "))
 }

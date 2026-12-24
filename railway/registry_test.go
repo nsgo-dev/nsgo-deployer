@@ -28,7 +28,7 @@ func loginAt(server, user, pass string) func(*Config) {
 }
 
 func on(registry string) deployer.App {
-	app := webApp()
+	app := single()
 	app.Image = registry + "/acme/web" + digest
 	return app
 }
@@ -170,7 +170,7 @@ func TestSameRegistryKeepsTheLogin(t *testing.T) {
 	f := newFake(t)
 	deploy(t, f.target(loginAt("index.docker.io", "acme", "pass-1-MARKER")), on("docker.io"))
 	for _, image := range []string{"index.docker.io/acme/web" + digest, "acme/web" + digest, "docker.io/acme/other" + digest, "registry-1.docker.io/acme/web" + digest} {
-		app := webApp()
+		app := single()
 		app.Image = image
 		p := plan(t, f.target(withLogin("acme", "")), app)
 		if len(p.Changes) != 1 || len(p.Changes[0].Fields) != 1 || p.Changes[0].Fields[0].Path != "source.image" {
@@ -187,8 +187,8 @@ func TestRollbackToAnotherRegistry(t *testing.T) {
 	t.Parallel()
 	f := newFake(t)
 	deploy(t, f.target(), on("quay.io"))
+	first := f.newest().id
 	deploy(t, f.target(withLogin("acme", "pass-1-MARKER")), on("ghcr.io"))
-	first := f.envs[prod].deployments[0].id
 	// The password in Config is for today's registry, so having one does not help.
 	for _, target := range []*Target{f.target(), f.target(withLogin("acme", "pass-1-MARKER"))} {
 		releases, err := target.Releases(testContext(t), "web")

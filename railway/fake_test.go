@@ -48,6 +48,7 @@ type fake struct {
 	applyStatus  string                // the final status, if not "applied"
 	noDeployment bool                  // changes start no deployment
 	noClaim      bool                  // Undecided: an apply that stops early may not have recorded the owner
+	claimLag     int                   // how many looks at the environment after an apply do not show the owner yet. Seen on Railway itself in December 2026.
 	noImage      bool                  // Undecided: Deployment.meta may not hold the image
 	previewKeeps bool                  // Undecided: the preview may keep a sealed variable or credentials it cannot compare
 	pushNothing  bool                  // Undecided: a subscription may not start with the current state
@@ -59,11 +60,20 @@ type fake struct {
 	noRegions    bool                  // Undecided: whether a replica says where it is; the Schema lets it be null
 	fate         func(*fakeDeployment) // what happens to a deployment after it was seen up once
 	delay        time.Duration         // how long the answer to a deployment query travels
-	slowReplicas int                   // how many deployment queries show the old number of replicas after scaling
+	slowReplicas int                   // if set, scaling starts no deployment, as docs.railway.com/deployments/scaling has it, and this many deployment queries show the old number of replicas. Railway itself starts a deployment, seen in December 2026.
 	keepClaim    bool                  // Undecided: deleting a service may leave its owner recorded
 	echo         bool                  // errors, reasons and logs repeat every variable's value
 	refs         map[string]string     // what references resolve to
 	allowStaging bool                  // the test changes staging on purpose
+}
+
+// owners is what a look at the environment shows of the owners.
+func (e *fakeEnv) owners() map[string]string {
+	if e.lag > 0 {
+		e.lag--
+		return e.unclaimed
+	}
+	return e.partials
 }
 
 type fakeEnv struct {
@@ -71,7 +81,9 @@ type fakeEnv struct {
 	etag        int
 	config      map[string]any    // Source: environment.schema.json
 	partials    map[string]string // address to owner. Source: owner_of in the CLI's src/iac/partial.rs
-	staged      map[string]any    // waiting in the dashboard
+	unclaimed   map[string]string // partials before the last apply, shown for the next lag looks
+	lag         int
+	staged      map[string]any // waiting in the dashboard
 	stagedState string
 	patches     []map[string]any
 	deployments []*fakeDeployment
@@ -243,6 +255,9 @@ func (f *fake) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func (f *fake) lock() func() { f.mu.Lock(); return f.mu.Unlock }
 
+// newest returns the last deployment in production. A first deploy with more than one replica makes two.
+func (f *fake) newest() *fakeDeployment { all := f.envs[prod].deployments; return all[len(all)-1] }
+
 // count returns how often op was sent.
 func (f *fake) count(op string) (n int) {
 	defer f.lock()()
@@ -400,7 +415,7 @@ func (f *fake) run(op string, vars map[string]any) (data any, msg string) {
 	case "Snapshot":
 		f.poll(env)
 		return map[string]any{
-			"environment":              map[string]any{"id": env.id, "name": env.name, "projectId": projectID, "configEtag": env.tag(), "iacPartials": env.partials, "config": f.visible(env)},
+			"environment":              map[string]any{"id": env.id, "name": env.name, "projectId": projectID, "configEtag": env.tag(), "iacPartials": env.owners(), "config": f.visible(env)},
 			"environmentStagedChanges": env.stagedPatch(),
 			"project": map[string]any{"services": edges(slices.Sorted(maps.Keys(f.services)), func(id string) any {
 				return map[string]any{"id": id, "name": f.services[id]}
@@ -408,7 +423,7 @@ func (f *fake) run(op string, vars map[string]any) (data any, msg string) {
 		}, ""
 	case "Guard":
 		f.poll(env)
-		return map[string]any{"environment": map[string]any{"configEtag": env.tag(), "iacPartials": env.partials}, "environmentStagedChanges": env.stagedPatch()}, ""
+		return map[string]any{"environment": map[string]any{"configEtag": env.tag(), "iacPartials": env.owners()}, "environmentStagedChanges": env.stagedPatch()}, ""
 	case "Service":
 		var ds []*fakeDeployment
 		for _, d := range slices.Backward(env.deployments) {
@@ -719,7 +734,12 @@ func (f *fake) apply(env *fakeEnv, vars map[string]any) (any, string) {
 		id, svc := f.named(env, c["address"].(string))
 		key := id
 		if c["kind"] == "resource.create" {
-			id, svc = f.create(env, c["resource"].(map[string]any))
+			r := c["resource"].(map[string]any)
+			id, svc = f.create(env, r)
+			// Seen on Railway itself: a new service gets one replica in the default region, whatever numReplicas asks for, and the region's number is the one that counts.
+			if object(r["deploy"])["multiRegionConfig"] == nil {
+				svc["deploy"].(map[string]any)["multiRegionConfig"] = map[string]any{"us-west2": map[string]any{"numReplicas": 1.0}}
+			}
 			created = true
 			key = f.services[id] // Source: graph_to_environment_config in the CLI's src/iac/compiler.rs keys a new service by name
 		}
@@ -736,7 +756,7 @@ func (f *fake) apply(env *fakeEnv, vars map[string]any) (any, string) {
 			field := c["field"].(string)
 			after := object(c["after"])
 			part[field] = after
-			starts = starts || field != "deploy" || slices.ContainsFunc(slices.Collect(maps.Keys(after)), func(k string) bool { return k != "numReplicas" && k != "multiRegionConfig" })
+			starts = starts || f.slowReplicas == 0 || field != "deploy" || slices.ContainsFunc(slices.Collect(maps.Keys(after)), func(k string) bool { return k != "numReplicas" && k != "multiRegionConfig" })
 			f.update(env, id, svc, field, after)
 		case "variable.set":
 			name := c["variable"].(string)
@@ -761,6 +781,7 @@ func (f *fake) apply(env *fakeEnv, vars map[string]any) (any, string) {
 		}
 		env.staged = nil
 	}
+	env.unclaimed, env.lag = maps.Clone(env.partials), f.claimLag
 	if !f.noClaim {
 		for _, d := range set["declared"].([]any) {
 			env.partials[d.(string)] = set["partial"].(string)
@@ -855,14 +876,14 @@ func (f *fake) update(env *fakeEnv, id string, svc map[string]any, field string,
 		}
 		block["multiRegionConfig"] = map[string]any{"us-west2": map[string]any{"numReplicas": n}}
 	}
+	if f.slowReplicas == 0 {
+		return
+	}
 	want := f.placed(svc)
 	for _, d := range env.deployments {
 		if d.service == id && d.status == "SUCCESS" && !slices.Equal(d.instances, want) {
 			// Source: "removed replicas are drained gracefully", docs.railway.com/deployments/scaling. Until then the old ones run.
-			d.pending = want
-			if d.slow = f.slowReplicas; d.slow == 0 {
-				d.instances = d.pending
-			}
+			d.pending, d.slow = want, f.slowReplicas
 		}
 	}
 }
@@ -964,7 +985,13 @@ func (f *fake) show(d *fakeDeployment) map[string]any {
 	if f.noImage {
 		meta = map[string]any{"reason": "deploy"}
 	}
-	return map[string]any{"id": d.id, "status": d.status, "createdAt": d.created, "statusUpdatedAt": d.since, "serviceId": d.service, "environmentId": d.env, "deploymentStopped": d.status == "REMOVED", "meta": meta, "instances": instances}
+	return map[string]any{"id": d.id, "status": d.status, "createdAt": d.created, "statusUpdatedAt": d.since, "serviceId": d.service, "environmentId": d.env, "deploymentStopped": d.stopped(), "meta": meta, "instances": instances}
+}
+
+// stopped is what Railway itself says, seen in December 2026: true for everything that does not run, a deployment that is only starting included.
+func (d *fakeDeployment) stopped() bool {
+	over := func(i fakeInstance) bool { return i.status == "CRASHED" || i.status == "EXITED" }
+	return d.status != "SUCCESS" && d.status != "SLEEPING" || len(d.instances) > 0 && !slices.ContainsFunc(d.instances, func(i fakeInstance) bool { return !over(i) })
 }
 
 // print adds a log line to a deployment and streams it.
