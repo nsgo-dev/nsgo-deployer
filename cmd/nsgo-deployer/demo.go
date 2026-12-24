@@ -21,11 +21,11 @@ func platforms() backend {
 	next := deployer.App{Name: "web", Image: "ghcr.io/acme/web:2.9.0", Env: map[string]string{"LOG_LEVEL": "info", "FEATURE_CART": "on"}, Port: 8080, HealthPath: "/healthz", Replicas: new(3)}
 	targets := []target{
 		{Name: "production", Platform: "Fly", App: "web", Destination: "Fly.io organization acme, region nrt", Needs: []need{{Kind: needToken, Account: "fly/acme"}, {Kind: needAppSecret, Account: "DATABASE_URL", Optional: true}}},
-		{Name: "staging", Platform: "Kubernetes", App: "web", Destination: "Kubernetes context acme-staging at https://staging.k8s.example.com, namespace web", Needs: []need{{Kind: needKubeconfig, Account: "kubeconfig", Optional: true}}},
+		{Name: "staging", Platform: "Kubernetes", App: "web", Destination: "Kubernetes context arn:aws:eks:eu-central-1:123456789012:cluster/staging-main at https://0123456789ABCDEF0123456789ABCDEF.gr7.eu-central-1.eks.amazonaws.com, namespace acme-storefront-staging", Needs: []need{{Kind: needKubeconfig, Account: "kubeconfig", Optional: true}, {Kind: needAppSecret, Account: "DATABASE_URL", Optional: true}}},
 		{Name: "office", Platform: "Docker", App: "web", Destination: "Docker on deploy@192.0.2.10:22", Needs: []need{{Kind: needKeyFile, Account: "ssh/deploy@192.0.2.10:22/key", Or: true}, {Kind: needPassphrase, Account: "ssh/deploy@192.0.2.10:22/passphrase", Optional: true}, {Kind: needPassword, Account: "ssh/deploy@192.0.2.10:22/password", Or: true}}},
 		{Name: "canary", Platform: "Kubernetes", App: "web", Destination: "Kubernetes context acme-canary at https://canary.k8s.example.com, namespace web"},
 	}
-	helper := &helperQuestion{Destination: targets[1].Destination, Kubeconfig: "~/.kube/config", Command: "aws", Args: []string{"eks", "get-token", "--cluster-name", "acme-staging", "--output", "json"}, Env: []string{"AWS_PROFILE=staging"}}
+	helper := &helperQuestion{Destination: targets[1].Destination, Kubeconfig: "~/.kube/config", Command: "aws", Args: []string{"--region", "eu-central-1", "eks", "get-token", "--cluster-name", "staging-main", "--output", "json"}, Env: []string{"AWS_PROFILE=staging"}}
 	hostKey := &hostKeyQuestion{Server: "deploy@192.0.2.10:22", Key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoDemoDemoDemoDemoDemoDemoDemoDemoDemoDemo", Fingerprint: "SHA256:uNiVztksCsDhcc0u9e8BrsJ9qfTqGJQqMvvZ5GJ4z9w"}
 
 	var mu sync.Mutex
@@ -70,7 +70,7 @@ func platforms() backend {
 			if name == "canary" {
 				app.Image = "ghcr.io/acme/web:2.9.1-broken"
 			}
-			if name == "production" {
+			if name == "production" || name == "staging" {
 				app.Secrets = map[string]deployer.Secret{"DATABASE_URL": with.Secrets["DATABASE_URL"]}
 			}
 			return t, app, nil
