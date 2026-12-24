@@ -43,21 +43,24 @@ type fake struct {
 	before   map[string]func(env *fakeEnv) // runs just before the operation, once
 
 	// How this Railway behaves.
-	script       []string          // the states a new deployment goes through
-	applyLimit   int               // apply only this many changes, then report partially_applied; 0 is all
-	applyStatus  string            // the final status, if not "applied"
-	noDeployment bool              // changes start no deployment
-	noClaim      bool              // Undecided: an apply that stops early may not have recorded the owner
-	noImage      bool              // Undecided: Deployment.meta may not hold the image
-	previewKeeps bool              // Undecided: the preview may keep a sealed variable or credentials it cannot compare
-	pushNothing  bool              // Undecided: a subscription may not start with the current state
-	noStreams    bool              // WebSocket is out of reach
-	leaky        bool              // a new service appears in every environment, as serviceCreate would do it
-	slowReplicas int               // how many deployment queries show the old number of replicas after scaling
-	keepClaim    bool              // Undecided: deleting a service may leave its owner recorded
-	echo         bool              // errors, reasons and logs repeat every variable's value
-	refs         map[string]string // what references resolve to
-	allowStaging bool              // the test changes staging on purpose
+	script       []string              // the states a new deployment goes through
+	applyLimit   int                   // apply only this many changes, then report partially_applied; 0 is all
+	applyStatus  string                // the final status, if not "applied"
+	noDeployment bool                  // changes start no deployment
+	noClaim      bool                  // Undecided: an apply that stops early may not have recorded the owner
+	noImage      bool                  // Undecided: Deployment.meta may not hold the image
+	previewKeeps bool                  // Undecided: the preview may keep a sealed variable or credentials it cannot compare
+	pushNothing  bool                  // Undecided: a subscription may not start with the current state
+	noStreams    bool                  // WebSocket is out of reach
+	leaky        bool                  // a new service appears in every environment, as serviceCreate would do it
+	patchesUp    bool                  // Undecided: whether environmentPatches lists the oldest first
+	noRegions    bool                  // Undecided: whether a replica says where it is; the Schema lets it be null
+	fate         func(*fakeDeployment) // what happens to a deployment after it was seen up once
+	slowReplicas int                   // how many deployment queries show the old number of replicas after scaling
+	keepClaim    bool                  // Undecided: deleting a service may leave its owner recorded
+	echo         bool                  // errors, reasons and logs repeat every variable's value
+	refs         map[string]string     // what references resolve to
+	allowStaging bool                  // the test changes staging on purpose
 }
 
 type fakeEnv struct {
@@ -77,12 +80,16 @@ type fakeEnv struct {
 type fakeDeployment struct {
 	id, service, env, status, image string
 	created                         time.Time
-	instances                       []string
-	pending                         []string // what instances become after slowReplicas queries
+	instances                       []fakeInstance
+	since                           time.Time // when the status changed
+	seenUp                          bool
+	pending                         []fakeInstance // what instances become after slowReplicas queries
 	slow                            int
 	logs                            []logEntry
 	diagnosis, eventError           string
 }
+
+type fakeInstance struct{ status, region string }
 
 type fakeRequest struct {
 	op    string
@@ -409,7 +416,22 @@ func (f *fake) run(op string, vars map[string]any) (data any, msg string) {
 			"domains":     map[string]any{"serviceDomains": append([]map[string]any{}, env.domains[str("service")]...), "customDomains": append([]map[string]any{}, env.domains["custom"]...)},
 		}, ""
 	case "Patches":
-		return map[string]any{"environmentPatches": edges(env.patches, func(p map[string]any) any { return p })}, ""
+		patches := slices.Clone(env.patches)
+		if !f.patchesUp {
+			slices.Reverse(patches)
+		}
+		// Schema: QueryEnvironmentPatchesConnection, with a cursor that is only good for passing back.
+		from := 0
+		_, _ = fmt.Sscanf(str("after"), "cursor-%d", &from)
+		to := len(patches)
+		if first, ok := vars["first"].(float64); ok {
+			to = min(to, from+int(first))
+		} else {
+			to = min(to, from+100)
+		}
+		page := edges(patches[from:to], func(p map[string]any) any { return p })
+		page["pageInfo"] = map[string]any{"hasNextPage": to < len(patches), "endCursor": fmt.Sprint("cursor-", to)}
+		return map[string]any{"environmentPatches": page}, ""
 	case "Patch":
 		for _, p := range env.patches {
 			if p["id"] == str("id") {
@@ -444,6 +466,12 @@ func (f *fake) run(op string, vars map[string]any) (data any, msg string) {
 			if d.slow--; d.slow == 0 {
 				d.instances = d.pending
 			}
+		}
+		if op == "Deployment" && d.status == "SUCCESS" {
+			if d.seenUp && f.fate != nil {
+				f.fate(d)
+			}
+			d.seenUp = true
 		}
 		if op == "Logs" {
 			since, _ := time.Parse(time.RFC3339Nano, str("since"))
@@ -795,10 +823,11 @@ func (f *fake) update(env *fakeEnv, id string, svc map[string]any, field string,
 		}
 		block["multiRegionConfig"] = map[string]any{"us-west2": map[string]any{"numReplicas": n}}
 	}
-	want := f.replicas(svc)
+	want := f.placed(svc)
 	for _, d := range env.deployments {
-		if d.service == id && d.status == "SUCCESS" && len(d.instances) != want {
-			d.pending = slices.Repeat([]string{"RUNNING"}, want)
+		if d.service == id && d.status == "SUCCESS" && !slices.Equal(d.instances, want) {
+			// Source: "removed replicas are drained gracefully", docs.railway.com/deployments/scaling. Until then the old ones run.
+			d.pending = want
 			if d.slow = f.slowReplicas; d.slow == 0 {
 				d.instances = d.pending
 			}
@@ -806,17 +835,14 @@ func (f *fake) update(env *fakeEnv, id string, svc map[string]any, field string,
 	}
 }
 
-func (f *fake) replicas(svc map[string]any) (n int) {
+// placed returns the running replicas a configuration asks for.
+func (f *fake) placed(svc map[string]any) (out []fakeInstance) {
 	regions, _ := svc["deploy"].(map[string]any)["multiRegionConfig"].(map[string]any)
-	for _, r := range regions {
-		switch v := r.(map[string]any)["numReplicas"].(type) {
-		case float64:
-			n += int(v)
-		case int:
-			n += v
-		}
+	for _, name := range slices.Sorted(maps.Keys(regions)) {
+		n := object(regions[name])["numReplicas"].(float64)
+		out = append(out, slices.Repeat([]fakeInstance{{"RUNNING", name}}, int(n))...)
 	}
-	return n
+	return out
 }
 
 // deploy starts a deployment that goes through f.script by itself.
@@ -840,14 +866,12 @@ func (f *fake) deploy(env *fakeEnv, service string) *fakeDeployment {
 // setStatus moves a deployment on. When one succeeds, the one before it is removed: docs.railway.com/deployments/reference#deployment-states.
 func (f *fake) setStatus(d *fakeDeployment, status string) {
 	env := f.envs[d.env]
-	d.status = status
+	d.status, d.since = status, time.Now()
 	switch status {
 	case "SUCCESS":
-		n := 1
 		if svc := env.service(d.service); svc != nil {
-			n = f.replicas(svc)
+			d.instances = f.placed(svc)
 		}
-		d.instances = slices.Repeat([]string{"RUNNING"}, n)
 		for _, old := range env.deployments {
 			if old != d && old.service == d.service && old.created.Before(d.created) && old.status == "SUCCESS" {
 				f.setStatus(old, "REMOVED")
@@ -898,13 +922,17 @@ func (f *fake) deployment(id string) *fakeDeployment {
 func (f *fake) show(d *fakeDeployment) map[string]any {
 	instances := []any{}
 	for i, s := range d.instances {
-		instances = append(instances, map[string]any{"id": fmt.Sprint(d.id, "-", i), "status": s})
+		region := any(s.region)
+		if f.noRegions {
+			region = nil
+		}
+		instances = append(instances, map[string]any{"id": fmt.Sprint(d.id, "-", i), "status": s.status, "region": region})
 	}
 	meta := map[string]any{"image": d.image}
 	if f.noImage {
 		meta = map[string]any{"reason": "deploy"}
 	}
-	return map[string]any{"id": d.id, "status": d.status, "createdAt": d.created, "serviceId": d.service, "environmentId": d.env, "deploymentStopped": d.status == "REMOVED", "meta": meta, "instances": instances}
+	return map[string]any{"id": d.id, "status": d.status, "createdAt": d.created, "statusUpdatedAt": d.since, "serviceId": d.service, "environmentId": d.env, "deploymentStopped": d.status == "REMOVED", "meta": meta, "instances": instances}
 }
 
 // print adds a log line to a deployment and streams it.

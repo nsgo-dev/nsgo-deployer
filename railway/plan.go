@@ -47,14 +47,29 @@ type work struct {
 	// Which deployment to wait for: any newer than previous if expect is set, otherwise the newest.
 	expect   bool
 	previous string
-	replicas int
+
+	// When it counts as healthy.
+	replicas  int
+	regions   []string // of the service's configuration
+	unchecked bool     // no health check, so staying up is the only sign
+	limit     int      // for the deployment to come up, in client.unit
 }
 
 // notPlanned is the index of a step the plan does not have.
 const notPlanned = -1
 
 func (t *Target) newWork(l *live, c client) *work {
-	return &work{c: c, env: l.env, app: l.app, id: l.id, etag: l.Environment.ConfigEtag, owner: l.Environment.IacPartials[address(l.app)], references: l.references(), setIndex: notPlanned, domainIndex: notPlanned, redeployIndex: notPlanned}
+	limit := defaultHealthcheck
+	var regions []string
+	if l.svc != nil {
+		_, regions = l.svc.Deploy.replicas()
+		limit = cmp.Or(l.svc.Deploy.HealthcheckTimeout, limit)
+		if v := l.svc.Variables["RAILWAY_HEALTHCHECK_TIMEOUT_SEC"]; v != nil {
+			seconds, _ := strconv.Atoi(v.Value) // not a number: not in use
+			limit = max(limit, seconds)
+		}
+	}
+	return &work{regions: regions, limit: limit + beforeHealthcheck, c: c, env: l.env, app: l.app, id: l.id, etag: l.Environment.ConfigEtag, owner: l.Environment.IacPartials[address(l.app)], references: l.references(), setIndex: notPlanned, domainIndex: notPlanned, redeployIndex: notPlanned}
 }
 
 func (w *work) add(c deployer.Change) int {
@@ -133,12 +148,17 @@ func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, er
 	}
 	w.title = "Deploy " + app.Name + ": " + app.Image
 	w.rec = newRecord(app, env, l, e.unset)
-	w.replicas = wantedReplicas(app, l)
+	w.replicas, w.unchecked = wantedReplicas(app, l), app.HealthPath == ""
+	if v, err := strconv.Atoi(env["RAILWAY_HEALTHCHECK_TIMEOUT_SEC"]); err == nil {
+		w.limit = max(w.limit, v+beforeHealthcheck)
+	}
 	t.warnings(w, app, env, l)
 	if err := t.planSet(ctx, w, l, e, claimed, show); err != nil {
 		return nil, err
 	}
-	t.planDomain(w, l)
+	if err := t.planDomain(w, l); err != nil {
+		return nil, err
+	}
 	return t.finish(w, l)
 }
 
@@ -179,6 +199,14 @@ func newRecord(app deployer.App, env map[string]string, l *live, unset []string)
 		}
 	}
 	r.secrets = append(r.secrets, unset...)
+	if app.Port != 0 {
+		r.ports = []int{app.Port}
+		for _, d := range l.state.Domains.Service {
+			if d.TargetPort != nil && *d.TargetPort != app.Port && slices.Contains(l.past.last.ports, *d.TargetPort) {
+				r.ports = append(r.ports, *d.TargetPort)
+			}
+		}
+	}
 	return r
 }
 
@@ -371,10 +399,10 @@ func (t *Target) warnings(w *work, app deployer.App, env map[string]string, l *l
 		}
 	}
 	if others != nil {
-		w.warn("left alone, because this library did not set them: %s", strings.Join(others, ", "))
+		w.warn("left alone, because there is no record of this library setting them: %s", strings.Join(others, ", "))
 	}
 	if l.past.unread {
-		w.warn("the token may not read the environment's history, so variables removed from the app are not deleted")
+		w.warn("the environment's history could not be read back to this library's last deploy, so variables removed from the app are not deleted")
 	}
 	if l.past.others > 0 {
 		w.warn("service %s was changed outside this library since its last deploy", app.Name)
@@ -471,9 +499,9 @@ func (t *Target) planSet(ctx context.Context, w *work, l *live, e *edits, claime
 }
 
 // planDomain gives a public app its generated domain. A change set cannot do this.
-func (t *Target) planDomain(w *work, l *live) {
+func (t *Target) planDomain(w *work, l *live) error {
 	if !t.cfg.Public {
-		return
+		return nil
 	}
 	port := strconv.Itoa(w.port)
 	domains := l.state.Domains.Service
@@ -484,19 +512,28 @@ func (t *Target) planDomain(w *work, l *live) {
 			Fields:   []deployer.FieldChange{{Path: "targetPort", New: port}},
 			Native:   nativeJSON(map[string]any{"environmentId": w.env, "targetPort": w.port}),
 		})
-		return
+		return nil
 	}
 	// Without a target port Railway picks the port the app listens on.
 	if slices.ContainsFunc(domains, func(d serviceDomain) bool { return d.TargetPort == nil || *d.TargetPort == w.port }) {
-		return
+		return nil
 	}
-	w.domain = &domains[0]
+	// A domain for a port the app never had was made by someone, for something else.
+	i := slices.IndexFunc(domains, func(d serviceDomain) bool { return slices.Contains(l.past.last.ports, *d.TargetPort) })
+	if i < 0 {
+		if !t.cfg.Adopt {
+			return fmt.Errorf("railway: %w: domain %s points to port %d, which this library did not set up; remove it on Railway, or adopt it to point it to %d", deployer.ErrNotOwned, domains[0].Domain, *domains[0].TargetPort, w.port)
+		}
+		i = 0
+	}
+	w.domain = &domains[i]
 	w.domainIndex = w.add(deployer.Change{
 		Action:   deployer.Update,
-		Resource: "Domain/" + w.app,
-		Fields:   []deployer.FieldChange{{Path: "targetPort", Old: strconv.Itoa(*domains[0].TargetPort), New: port}},
-		Native:   nativeJSON(map[string]any{"environmentId": w.env, "serviceDomainId": domains[0].ID, "domain": domains[0].Domain, "targetPort": w.port}),
+		Resource: "Domain/" + w.domain.Domain,
+		Fields:   []deployer.FieldChange{{Path: "targetPort", Old: strconv.Itoa(*w.domain.TargetPort), New: port}},
+		Native:   nativeJSON(map[string]any{"environmentId": w.env, "serviceDomainId": w.domain.ID, "domain": w.domain.Domain, "targetPort": w.port}),
 	})
+	return nil
 }
 
 func nativeJSON(v any) json.RawMessage {
@@ -507,12 +544,18 @@ func nativeJSON(v any) json.RawMessage {
 // startWindow is how long after a deploy a missing deployment is still taken to be on its way. After that a plan offers to start one.
 const startWindow = 10 * time.Minute
 
-// finish adds a new deployment if the configuration is right but its last deployment is not, and builds the plan.
+// Seconds a deployment gets. Railway waits 300 of them for a health check unless told otherwise: docs.railway.com/deployments/healthchecks#healthcheck-timeout. The rest is for the queue, the image pull and the start.
+const (
+	defaultHealthcheck = 300
+	beforeHealthcheck  = 600
+)
+
+// finish adds a new deployment if the last one does not run and the change set, if there is one, starts none, and builds the plan.
 func (t *Target) finish(w *work, l *live) (*deployer.Plan, error) {
 	latest := l.state.latest()
 	past := l.past
 	w.previous = latest.ID
-	if l.svc != nil && w.set == nil {
+	if l.svc != nil && (w.set == nil || !w.rec.deploys) {
 		w.expect = past.known && past.last.deploys && past.last.previous == latest.ID && time.Since(past.at) < startWindow
 		if !w.expect && (latest.ID == "" || latest.ended()) {
 			status := cmp.Or(latest.Status, "none")
@@ -572,8 +615,9 @@ func (t *Target) PlanRollback(ctx context.Context, app, release string) (*deploy
 		e.field("source.image", imageOf(l.svc), image)
 	}
 	w.title = "Roll back " + app + " to " + image
-	w.rec = record{env: l.past.last.env, secrets: l.past.last.secrets}
+	w.rec = record{env: l.past.last.env, secrets: l.past.last.secrets, ports: l.past.last.ports}
 	w.replicas, _ = l.svc.Deploy.replicas()
+	w.unchecked = l.svc.Deploy.HealthcheckPath == ""
 	w.warn("only the image goes back: variables and settings, secrets included, stay as they are today")
 	if !strings.Contains(image, "@sha256:") {
 		w.warn("image %s is a tag, which may have moved since %s ran", image, release)

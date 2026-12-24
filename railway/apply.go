@@ -17,6 +17,8 @@ const (
 	applyWait    = 600 // for Railway to apply a change set
 	startWait    = 60  // for a deployment to appear
 	replicaWait  = 300 // for all replicas to run
+	steady       = 10  // how long an app without a health check has to stay up, as long as the fly target watches one
+	longUp       = 60  // after this long an app needs no more watching, even if this machine's clock is off
 	quietRequery = 60  // how long a silent subscription is believed
 )
 
@@ -77,13 +79,15 @@ func unanswered(err error) error {
 
 // send applies the change set and waits until Railway is done with it.
 func (t *Target) send(ctx context.Context, w *work, emit func(deployer.Event)) error {
-	if w.id != "" {
+	if w.id != "" && w.rec.deploys {
 		s, err := t.service(ctx, w.c, w.env, w.id, 10)
 		if err != nil {
 			return err
 		}
 		w.previous = s.latest().ID
 	}
+	// A change set that starts nothing passes on that a deployment is still on its way.
+	w.rec.deploys = w.rec.deploys || w.expect
 	w.rec.previous = w.previous
 	var out struct {
 		Result applyResult `json:"environmentApplyChangeSet"`
@@ -191,6 +195,7 @@ func (t *Target) verify(ctx context.Context, w *work, r applyResult, emit func(d
 		return fmt.Errorf("railway: Railway applied the change set, but the environment has no service %s", w.app)
 	}
 	w.id, w.etag, w.expect = l.id, l.Environment.ConfigEtag, w.rec.deploys
+	_, w.regions = l.svc.Deploy.replicas()
 	if l.Environment.IacPartials[address(w.app)] != partial(w.app) {
 		emit(deployer.Event{Change: w.setIndex, Message: "Railway did not record who owns the service; the next deploy tries again"})
 	}
@@ -292,32 +297,41 @@ func (t *Target) wait(ctx context.Context, w *work, emit func(deployer.Event)) e
 		return err
 	}
 	said := ""
-	say := func(status string) {
-		if status != said {
-			said = status
-			emit(deployer.Event{Change: -1, Message: "deployment " + status})
+	say := func(d deployment) {
+		if d.Status != said {
+			said = d.Status
+			emit(deployer.Event{Change: -1, Message: "deployment " + strings.ToLower(said)})
 		}
 	}
+	// Without a limit of its own, a deployment stuck in Railway's queue would keep a caller without a deadline forever.
+	limited, cancel := context.WithTimeout(ctx, time.Duration(w.limit)*w.c.unit)
+	defer cancel()
 	for {
 		id := d.ID
 		// The first state that ends the wait, one way or the other.
-		d, err = t.follow(ctx, w.c, w.env, id, func(d deployment) bool {
-			switch {
-			case d.Status == "NEEDS_APPROVAL":
-				say("needs approval in the Railway dashboard")
-			default:
-				say(strings.ToLower(d.Status))
-			}
-			return d.up() || d.ended()
+		d, err = t.follow(limited, w.c, w.env, id, func(d deployment) bool {
+			say(d)
+			return d.up() || d.ended() || d.Status == "NEEDS_APPROVAL"
 		})
 		if err != nil {
+			if limited.Err() != nil && ctx.Err() == nil {
+				return fmt.Errorf("railway: %w: deployment %s was still %s after %d seconds; Railway may finish it yet, and a new plan waits for it again", deployer.ErrUnhealthy, id, strings.ToLower(said), w.limit)
+			}
 			return err
 		}
+		if d.up() {
+			if d, err = t.settleIn(ctx, w, d, emit); err != nil || d.up() {
+				return err
+			}
+			say(d)
+		}
 		switch {
-		case d.up():
-			return t.awaitReplicas(ctx, w, d, emit)
 		case d.failed():
-			return t.failure(ctx, w, d)
+			return t.failure(ctx, w, d, strings.ToLower(d.Status))
+		case d.Status == "NEEDS_APPROVAL":
+			return fmt.Errorf("railway: %w: deployment %s needs approval; approve it in the Railway dashboard, and a new plan waits for it", deployer.ErrUnhealthy, id)
+		case !d.ended():
+			continue // it was up and is being started again
 		}
 		// Removed or skipped. If nobody changed the environment since, the newer deployment runs our configuration too.
 		s, err := t.service(ctx, w.c, w.env, w.id, 10)
@@ -406,37 +420,74 @@ func (t *Target) follow(ctx context.Context, c client, env, id string, each func
 	}
 }
 
-// awaitReplicas waits until as many replicas run as were asked for. Changing only their number starts no deployment, so a healthy deployment does not say that it is done.
-func (t *Target) awaitReplicas(ctx context.Context, w *work, d deployment, emit func(deployer.Event)) error {
-	var waited time.Duration
-	for n := 0; ; n++ {
-		// A sleeping app, or one whose replicas Railway does not list, has nothing to count.
-		if d.Status != "SUCCESS" || len(d.Instances) == 0 || d.Stopped || d.running() >= w.replicas {
-			if d.failed() {
-				return t.failure(ctx, w, d)
+// settleIn waits until as many replicas run as were asked for and, without a health check, until they have stayed up for a while: Railway calls a deployment successful as soon as its container has started, and only a crash seconds later shows that it was not. It returns the last state, which is no longer up if the deployment ended meanwhile.
+func (t *Target) settleIn(ctx context.Context, w *work, d deployment, emit func(deployer.Event)) (deployment, error) {
+	starts := w.set != nil || w.redeployIndex != notPlanned
+	if !starts && d.StatusSince != nil && time.Since(*d.StatusSince) > longUp*w.c.unit {
+		w.unchecked = false
+	}
+	// Railway lists no replicas for a sleeping app. A change set that starts no deployment changes the replicas of a running one, so there they have to be listed.
+	mustList := w.set != nil && !w.rec.deploys && w.redeployIndex == notPlanned
+	var upSince time.Time
+	begin, said := time.Now(), false
+	for n := 0; ; {
+		if !d.up() {
+			return d, nil
+		}
+		if w.unchecked {
+			for _, i := range d.Instances {
+				if (i.Status == "CRASHED" || i.Status == "RESTARTING") && i.in(w.regions) {
+					return d, t.failure(ctx, w, d, "started, and then a replica was "+strings.ToLower(i.Status))
+				}
 			}
-			return nil
 		}
-		if n == 0 {
-			emit(deployer.Event{Change: -1, Message: "waiting for all replicas"})
+		running := t.running(d, w.regions)
+		ready := running >= w.replicas || d.Status == "SLEEPING" || len(d.Instances) == 0 && !mustList || d.Stopped && len(d.Instances) > 0
+		pause := steady * w.c.unit / 5
+		switch {
+		case !ready:
+			upSince = time.Time{}
+			if time.Since(begin) > replicaWait*w.c.unit {
+				return d, fmt.Errorf("railway: %w: %s", deployer.ErrUnhealthy, t.missing(d, w, running))
+			}
+			pause = w.c.backoff(n, 10)
+			n++
+			if !said {
+				said = true
+				emit(deployer.Event{Change: -1, Message: "waiting for all replicas"})
+			}
+		case !w.unchecked:
+			return d, nil
+		case upSince.IsZero():
+			upSince, n = time.Now(), 0
+			emit(deployer.Event{Change: -1, Message: "no health check; watching that it stays up"})
+		case time.Since(upSince) >= steady*w.c.unit:
+			return d, nil
 		}
-		if waited > replicaWait*w.c.unit {
-			return fmt.Errorf("railway: %w: %d of %d replicas run", deployer.ErrUnhealthy, d.running(), w.replicas)
-		}
-		pause := w.c.backoff(n, 10)
 		if err := sleep(ctx, pause); err != nil {
-			return err
+			return d, err
 		}
-		waited += pause
 		var err error
 		if d, err = t.deployment(ctx, w.c, w.env, d.ID); err != nil {
-			return err
+			return d, err
 		}
 	}
 }
 
+func (t *Target) missing(d deployment, w *work, running int) string {
+	text := fmt.Sprintf("%d of %d replicas run", running, w.replicas)
+	if t.cfg.Region == "" {
+		return text
+	}
+	text += " in " + t.cfg.Region
+	if slices.ContainsFunc(d.Instances, func(i instance) bool { return i.Region == "" }) {
+		text += "; Railway does not say where the others are"
+	}
+	return text
+}
+
 // failure explains why a deployment failed, in Railway's words and the app's last lines.
-func (t *Target) failure(ctx context.Context, w *work, d deployment) error {
+func (t *Target) failure(ctx context.Context, w *work, d deployment, what string) error {
 	c, err := t.discreet(ctx, w)
 	var reasons []string
 	if err == nil {
@@ -445,7 +496,7 @@ func (t *Target) failure(ctx context.Context, w *work, d deployment) error {
 	if err != nil {
 		reasons = []string{"no reason available: " + err.Error()}
 	}
-	return fmt.Errorf("railway: %w: deployment %s %s", deployer.ErrUnhealthy, d.ID, strings.Join(append([]string{strings.ToLower(d.Status)}, reasons...), ": "))
+	return fmt.Errorf("railway: %w: deployment %s %s", deployer.ErrUnhealthy, d.ID, strings.Join(append([]string{what}, reasons...), ": "))
 }
 
 func (t *Target) reasons(ctx context.Context, c client, d deployment) ([]string, error) {

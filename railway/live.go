@@ -34,18 +34,49 @@ func (t *Target) load(ctx context.Context, app string, deployments int) (*live, 
 	if l.state, err = t.service(ctx, t.api, l.env, l.id, deployments); err != nil {
 		return nil, err
 	}
-	var out struct {
-		Patches connection[patch] `json:"environmentPatches"`
+	return l, t.readPast(ctx, l)
+}
+
+const (
+	patchPage     = 100
+	maxPatchPages = 20 // a Free plan allows 100 requests an hour
+)
+
+// readPast reads the environment's history back to this package's last deploy of the app. The history covers every service, so that can be many changes ago.
+func (t *Target) readPast(ctx context.Context, l *live) error {
+	var all []patch
+	newestFirst, complete := true, false
+	vars := map[string]any{"environment": l.env, "first": patchPage}
+	for range maxPatchPages {
+		var out struct {
+			Patches connection[patch] `json:"environmentPatches"`
+		}
+		err := t.api.do(ctx, opPatches, vars, &out)
+		if isDenied(err) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		all = append(all, out.Patches.nodes()...)
+		l.past = readHistory(all, l.app, l.id)
+		if !out.Patches.PageInfo.HasNextPage {
+			complete = true
+			break
+		}
+		// Only if the newest come first is the record found so far sure to be the last one. In any other order everything has to be read.
+		newestFirst = newestFirst && len(all) > 1 && slices.IsSortedFunc(all, func(a, b patch) int { return b.CreatedAt.Compare(a.CreatedAt) }) && all[0].CreatedAt.After(all[len(all)-1].CreatedAt)
+		if newestFirst && l.past.known {
+			return nil
+		}
+		vars["after"] = out.Patches.PageInfo.EndCursor
 	}
-	switch err := t.api.do(ctx, opPatches, map[string]any{"environment": l.env}, &out); {
-	case isDenied(err):
-		l.past.unread = true
-	case err != nil:
-		return nil, err
-	default:
-		l.past = readHistory(out.Patches.nodes(), app, l.id)
+	if !complete {
+		l.past = history{} // what was found may not be the last record
 	}
-	return l, nil
+	// A service that nobody owns was never deployed by us, so nothing is missing there.
+	l.past.unread = !complete || !l.past.known && l.Environment.IacPartials[address(l.app)] == partial(l.app)
+	return nil
 }
 
 // settleTries is how often an environment that is applying a change set is looked at again, with pauses of up to 10 seconds.
@@ -143,6 +174,21 @@ func (s serviceState) serving() deployment {
 		}
 	}
 	return deployment{}
+}
+
+// running counts the replicas that run where the service belongs. While it moves, the ones it leaves behind still run too. regions are those of its configuration. If Config.Region asks for one, a replica that does not say where it is does not count.
+func (t *Target) running(d deployment, regions []string) (n int) {
+	for _, i := range d.Instances {
+		if i.Status == "RUNNING" && i.in(regions) && (i.Region != "" || t.cfg.Region == "") {
+			n++
+		}
+	}
+	return n
+}
+
+// in reports whether an instance is in one of regions, or may be.
+func (i instance) in(regions []string) bool {
+	return i.Region == "" || len(regions) == 0 || slices.ContainsFunc(regions, func(r string) bool { return sameRegion(r, i.Region) })
 }
 
 // readable reports whether the live value of name may be shown: this package set it, as a plain variable.
