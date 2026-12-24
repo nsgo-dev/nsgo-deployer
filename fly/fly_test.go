@@ -305,6 +305,26 @@ func TestSuppliedSecrets(t *testing.T) {
 	})
 }
 
+// TestReplacedSecretIsKept checks that a secret we wrote is not deleted if someone has given it another value since.
+func TestReplacedSecretIsKept(t *testing.T) {
+	inBoth(t, func(t *testing.T, f *fake) {
+		target, _ := f.target(nil)
+		deploy(t, target, web(func(a *deployer.App) {
+			a.Secrets = map[string]deployer.Secret{"API_KEY": deployer.NewSecret("first-value")}
+		}))
+		f.request(http.MethodPost, "/apps/web/secrets", map[string]any{"values": map[string]any{"API_KEY": "theirs"}})
+		time.Sleep(lag)
+		p := deploy(t, target, web(nil))
+		wantChanges(t, p)
+		if !slices.ContainsFunc(p.Warnings, func(s string) bool { return strings.Contains(s, "API_KEY is on Fly but not declared") }) {
+			t.Errorf("warnings are %q", p.Warnings)
+		}
+		if f.apps["web"].secrets["API_KEY"].value != "theirs" {
+			t.Error("somebody else's secret was deleted")
+		}
+	})
+}
+
 func TestSecretBecomesEnv(t *testing.T) {
 	inBoth(t, func(t *testing.T, f *fake) {
 		target, _ := f.target(nil)
@@ -567,6 +587,44 @@ func TestHeldLease(t *testing.T) {
 	})
 }
 
+// TestChangedBehindALease checks that a Machine somebody updated while we waited for their lease is not deleted. A delete cannot name a version, so the lease has to tell.
+func TestChangedBehindALease(t *testing.T) {
+	inBoth(t, func(t *testing.T, f *fake) {
+		target, _ := f.target(nil)
+		deploy(t, target, web(func(a *deployer.App) { a.Replicas = new(2) }))
+		time.Sleep(lag)
+		p := mustPlan(t, target, web(func(a *deployer.App) { a.Replicas = new(1) }))
+		m := f.machines("web")[1]
+		f.request(http.MethodPost, "/apps/web/machines/"+m.id+"/lease", map[string]any{"ttl": 30})
+		time.AfterFunc(10*time.Second, func() {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.setConfig(m, m.config, nil)
+		})
+		wantError(t, p.Apply(t.Context(), nil), deployer.ErrStale)
+		if len(f.machines("web")) != 2 {
+			t.Error("the Machine was deleted")
+		}
+	})
+}
+
+// TestTwinMachines checks that a plan cleans up what two crashed first deploys leave behind.
+func TestTwinMachines(t *testing.T) {
+	inBoth(t, func(t *testing.T, f *fake) {
+		target, _ := f.target(nil)
+		deploy(t, target, web(nil))
+		first := f.machines("web")[0]
+		cfg, _ := clone(first.config)
+		f.duplicateNames = true
+		f.request(http.MethodPost, "/apps/web/machines", map[string]any{"name": first.name, "region": "nrt", "config": cfg})
+		time.Sleep(lag)
+		wantChanges(t, deploy(t, target, web(nil)), "delete Machine/web-1")
+		if left := f.machines("web"); len(left) != 1 || left[0] != first {
+			t.Errorf("Machines left are %q", f.names("web"))
+		}
+	})
+}
+
 // TestLeaseIsKept checks that a rollout longer than one lease keeps other tools out until it ends.
 func TestLeaseIsKept(t *testing.T) {
 	t.Parallel()
@@ -706,10 +764,10 @@ func TestNotOurs(t *testing.T) {
 			refused(t, target)
 		})
 	})
-	t.Run("another of our organizations", func(t *testing.T) {
+	t.Run("empty app in another of our organizations", func(t *testing.T) {
 		inFake(t, quirks{}, func(t *testing.T, f *fake) {
-			f.foreign("acme-staging", nil)
-			target, _ := f.target(nil)
+			f.apps["web"] = &fakeApp{name: "web", org: "acme-staging"}
+			target, _ := f.target(func(c *Config) { c.Adopt = true })
 			refused(t, target)
 		})
 	})
@@ -1618,5 +1676,38 @@ func TestMixedMachines(t *testing.T) {
 			}
 			mustApply(t, p)
 		})
+	})
+}
+
+// TestHealthIsRemembered checks that a release that worked still counts as healthy when it no longer runs well.
+func TestHealthIsRemembered(t *testing.T) {
+	inBoth(t, func(t *testing.T, f *fake) {
+		target, _ := f.target(nil)
+		deploy(t, target, web(nil))
+		f.request(http.MethodPost, "/apps/web/machines/"+f.machines("web")[0].id+"/stop", nil)
+		time.Sleep(lag)
+		releases, err := target.Releases(t.Context(), "web")
+		if err != nil || len(releases) != 1 || !releases[0].Healthy {
+			t.Errorf("releases are %+v, %v", releases, err)
+		}
+	})
+}
+
+// TestPlanDuringCrashLoop plans while a crashing Machine is stopped for a moment. Fly refuses to start it then, and that must not look as if somebody else had changed it.
+func TestPlanDuringCrashLoop(t *testing.T) {
+	inBoth(t, func(t *testing.T, f *fake) {
+		f.push("example/web:bad", "crash")
+		target, _ := f.target(nil)
+		app := web(func(a *deployer.App) { a.Image = "example/web:bad" })
+		wantError(t, mustPlan(t, target, app).Apply(t.Context(), nil), deployer.ErrUnhealthy)
+		time.Sleep(lag)
+		for f.names("web")[0] != "web-1 stopped" {
+			time.Sleep(100 * time.Millisecond)
+		}
+		p := mustPlan(t, target, app)
+		if got := fmt.Sprint(p.Changes[0].Fields); got != "[{state stopped started false}]" {
+			t.Fatalf("fields are %s", got)
+		}
+		wantError(t, p.Apply(t.Context(), nil), deployer.ErrUnhealthy, "keeps crashing")
 	})
 }
