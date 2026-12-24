@@ -18,21 +18,42 @@ import (
 func (v *view) review(r *review) core.Node {
 	return core.View{Style: ui.FillRest, TestID: "review", Children: []core.Node{
 		core.Dynamic(func(*core.Scope) core.Node {
-			p := r.phase.Get()
-			body, actions := v.phase(r, p)
-			footer := []core.Node{row(8, core.Edges{}, actions...)}
-			// The project file chose this place, so it stands beside the button that acts on it.
-			if to := printable.Text(v.m.Destination, ""); to != "" && p == ready && !r.made.Empty() {
-				footer = append([]core.Node{core.Text{Content: to, TestID: "destination", Style: ui.TypeBody.Merge(core.Style{TextAlign: core.TextAlignEnd}), StyleFunc: ui.Colored(v.colors.Text), Selectable: core.SelectableOn}}, footer...)
-			}
-			return core.View{Style: ui.FillRest, Children: []core.Node{
-				core.Scroll{Style: ui.FillRest, Children: []core.Node{
-					core.View{Style: core.Style{Padding: core.Edges{Top: 4, Bottom: 20, Left: gutter, Right: gutter}, Gap: 14}, Children: append([]core.Node{v.title(r)}, body...)},
-				}},
-				core.View{Style: core.Style{Gap: 8, Padding: core.Symmetric(12, gutter), Borders: core.Edges{Top: 1}}, StyleFunc: v.hairline, Children: footer},
+			body := v.phase(r, r.phase.Get())
+			return core.Scroll{Style: ui.FillRest, Children: []core.Node{
+				core.View{Style: core.Style{Padding: core.Edges{Top: 4, Bottom: 20, Left: gutter, Right: gutter}, Gap: 14}, Children: append([]core.Node{v.title(r)}, body...)},
 			}}
 		}),
+		core.View{Style: core.Style{Gap: 8, Padding: core.Symmetric(12, gutter), Borders: core.Edges{Top: 1}}, StyleFunc: v.hairline, Children: []core.Node{
+			// The project file chose this place, so it stands beside the button that acts on it.
+			core.Show{When: func() bool { return v.m.Destination != "" && r.phase.Get() == ready && !r.made.Empty() }, Then: func(*core.Scope) core.Node {
+				return core.Text{Content: printable.Text(v.m.Destination, ""), TestID: "destination", Style: ui.TypeBody.Merge(core.Style{TextAlign: core.TextAlignEnd}), StyleFunc: ui.Colored(v.colors.Text), Selectable: core.SelectableOn}
+			}},
+			row(8, core.Edges{}, v.leave(r), core.Dynamic(func(*core.Scope) core.Node {
+				actions := v.actions(r, r.phase.Get())
+				return core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}, Children: actions}
+			})),
+		}},
 	}}
+}
+
+// leave is the button out of the review, or the one that stops the apply. It stays the same button when a plan arrives, for one made anew would lose the press of a user who is just then cancelling.
+func (v *view) leave(r *review) core.Node {
+	return core.Show{When: func() bool { return r.phase.Get() == applying },
+		Then: func(*core.Scope) core.Node {
+			return ui.Button{Text: v.msgs.StopWaiting(), Variant: ui.ButtonSecondary, OnPress: r.cancel, TestID: "stop"}
+		},
+		Else: func(*core.Scope) core.Node {
+			variant := ui.ButtonSecondary
+			if r.phase.GetUntracked() == applied {
+				variant = ui.ButtonPrimary
+			}
+			return ui.Button{TextFunc: func() string {
+				if p := r.phase.Get(); p == planning || p == ready && !r.made.Empty() {
+					return v.msgs.Cancel()
+				}
+				return v.msgs.Close()
+			}, Variant: variant, OnPress: v.m.close, TestID: "leave"}
+		}}
 }
 
 // title says what the plan is for. Its size tells the user how much is about to change before they read it.
@@ -53,33 +74,22 @@ func (v *view) title(r *review) core.Node {
 	return row(10, core.Edges{}, children...)
 }
 
-// phase is what a review shows in p and what the user can do there. The trailing edge is kept for the button that changes the platform, so that one never appears under a pointer on its way to Cancel, and pressing it twice does not stop what it started.
-func (v *view) phase(r *review, p phase) (body, actions []core.Node) {
-	leave := func(text string, variant ui.ButtonVariant) core.Node {
-		return ui.Button{Text: text, Variant: variant, OnPress: v.m.close, TestID: "leave"}
-	}
-	again := func(text string) core.Node { return ui.Button{Text: text, OnPress: r.plan, TestID: "plan-again"} }
-
+// phase is what a review shows in p.
+func (v *view) phase(r *review, p phase) []core.Node {
 	switch p {
 	case planning:
-		body = []core.Node{row(10, core.Symmetric(12, 0),
+		return []core.Node{row(10, core.Symmetric(12, 0),
 			ui.Spinner{Size: 16, Tint: v.colors.Muted, Label: v.msgs.Planning()},
 			ui.Text(v.msgs.Planning(), 13, ui.Regular, v.colors.Muted))}
-		return body, []core.Node{leave(v.msgs.Cancel(), ui.ButtonSecondary)}
-
 	case planFailed:
-		return []core.Node{v.banner(bad, v.msgs.PlanFailed(), errorText(r.err))},
-			[]core.Node{leave(v.msgs.Close(), ui.ButtonSecondary), again(v.msgs.TryAgain())}
-
+		return []core.Node{v.banner(bad, v.msgs.PlanFailed(), errorText(r.err))}
 	case ready:
-		return v.plan(r), v.confirm(r, leave)
-
+		return v.plan(r)
 	case applying:
-		return v.progress(r), []core.Node{ui.Button{Text: v.msgs.StopWaiting(), Variant: ui.ButtonSecondary, OnPress: r.cancel, TestID: "stop"}}
+		return v.progress(r)
 	}
 
 	var result core.Node
-	actions = []core.Node{leave(v.msgs.Close(), ui.ButtonSecondary), again(v.msgs.PlanAgain())}
 	switch {
 	case p == applied:
 		done := v.msgs.Deployed()
@@ -89,7 +99,7 @@ func (v *view) phase(r *review, p phase) (body, actions []core.Node) {
 		case destroy:
 			done = v.msgs.Destroyed()
 		}
-		result, actions = v.banner(good, done, ""), []core.Node{leave(v.msgs.Close(), ui.ButtonPrimary)}
+		result = v.banner(good, done, "")
 	case p == stopped:
 		result = v.banner(caution, v.msgs.Stopped(), v.msgs.StoppedDetail())
 	case errors.Is(r.err, deployer.ErrStale):
@@ -99,27 +109,39 @@ func (v *view) phase(r *review, p phase) (body, actions []core.Node) {
 	default:
 		result = v.banner(bad, v.msgs.ApplyFailed(), errorText(r.err))
 	}
-	return append([]core.Node{result}, v.progress(r)...), actions
+	return append([]core.Node{result}, v.progress(r)...)
+}
+
+// actions is what the user can do in p besides leaving. The trailing edge is kept for the button that changes the platform, so that one never appears under a pointer on its way to Cancel, and pressing it twice does not stop what it started.
+func (v *view) actions(r *review, p phase) []core.Node {
+	switch p {
+	case planFailed, stopped, failed:
+		again := v.msgs.PlanAgain()
+		if p == planFailed {
+			again = v.msgs.TryAgain()
+		}
+		return []core.Node{ui.Button{Text: again, OnPress: r.plan, TestID: "plan-again"}}
+	case ready:
+		return v.confirm(r)
+	}
+	return nil
 }
 
 // confirm is how the user agrees to the plan on screen: one press that says how much changes, and for a destroy the app's name typed first.
-func (v *view) confirm(r *review, leave func(string, ui.ButtonVariant) core.Node) []core.Node {
+func (v *view) confirm(r *review) []core.Node {
 	gap := core.View{Style: core.Style{FlexGrow: 1}}
 	if r.made.Empty() {
-		actions := []core.Node{leave(v.msgs.Close(), ui.ButtonSecondary)}
 		// Applying an empty plan changes nothing and waits, which is how to follow a rollout someone else started, or one this app stopped waiting for.
-		if s, _ := v.m.State(); s == deployer.Updating {
-			actions = append(actions, gap, ui.Button{Text: v.msgs.WaitHealthy(), OnPress: r.apply, TestID: "apply"})
-		}
-		return actions
+		return []core.Node{gap, core.Show{When: func() bool { s, _ := v.m.State(); return s == deployer.Updating }, Then: func(*core.Scope) core.Node {
+			return ui.Button{Text: v.msgs.WaitHealthy(), OnPress: r.apply, TestID: "apply"}
+		}}}
 	}
 	if r.kind != destroy {
-		return []core.Node{leave(v.msgs.Cancel(), ui.ButtonSecondary), gap,
-			ui.Button{Text: v.msgs.Apply(len(r.made.Changes)), OnPress: r.apply, TestID: "apply"}}
+		return []core.Node{gap, ui.Button{Text: v.msgs.Apply(len(r.made.Changes)), OnPress: r.apply, TestID: "apply"}}
 	}
 	ask := v.msgs.TypeName(v.m.app.Name)
 	return []core.Node{
-		leave(v.msgs.Cancel(), ui.ButtonSecondary), gap,
+		gap,
 		ui.Input{Value: r.typed.Get, OnChange: r.typed.Set, OnSubmit: func(string) { r.apply() }, Placeholder: ask, Label: ask, TestID: "confirm-name", Style: core.Style{Width: core.Pt(280)}},
 		ui.Button{Text: v.msgs.Destroy(), Variant: ui.ButtonDanger, Disabled: func() bool { return !r.allowed() }, OnPress: r.apply, TestID: "apply"},
 	}

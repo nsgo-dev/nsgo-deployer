@@ -625,3 +625,18 @@ func TestLongValuesStayInThePlan(t *testing.T) {
 		t.Errorf("the value is %v high, too low to show %d characters", value.Size.Height, len(digest))
 	}
 }
+
+// TestCancelOutlivesTheArrivalOfThePlan looks for the same button before and after: one built anew in between a user's press and release never hears of the press.
+func TestCancelOutlivesTheArrivalOfThePlan(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	app := start(t, f)
+	f.mu.Lock() // the platform does not answer
+	app.Press("id:review-changes")
+	before := app.Find("id:leave").ID
+	f.mu.Unlock()
+	app.WaitFor("id:changes", wait)
+	if after := app.Find("id:leave").ID; after != before {
+		t.Errorf("Cancel was view %v while planning and is view %v with the plan", before, after)
+	}
+}
