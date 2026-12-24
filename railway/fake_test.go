@@ -51,6 +51,7 @@ type fake struct {
 	noImage      bool                  // Undecided: Deployment.meta may not hold the image
 	previewKeeps bool                  // Undecided: the preview may keep a sealed variable or credentials it cannot compare
 	pushNothing  bool                  // Undecided: a subscription may not start with the current state
+	hidesLogin   bool                  // Undecided: Railway may answer null instead of masked credentials
 	noStreams    bool                  // WebSocket is out of reach
 	leaky        bool                  // a new service appears in every environment, as serviceCreate would do it
 	patchesUp    bool                  // Undecided: whether environmentPatches lists the oldest first
@@ -596,6 +597,9 @@ func (f *fake) visible(env *fakeEnv) any {
 		}
 		if deploy, _ := s["deploy"].(map[string]any); deploy["registryCredentials"] != nil {
 			deploy["registryCredentials"].(map[string]any)["password"] = "*****"
+			if f.hidesLogin {
+				deploy["registryCredentials"] = nil // Source: null_registry_credentials_do_not_churn in the CLI's src/iac/tests.rs
+			}
 		}
 	}
 	return config

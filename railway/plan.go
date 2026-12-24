@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
@@ -92,6 +93,7 @@ type edits struct {
 	// Values Railway does not give back, so only its preview can say whether they differ.
 	unsureVars  []string
 	unsureCreds bool
+	dropsUnseen bool // a login is removed that Railway may not have
 }
 
 func (e *edits) field(path, old, new string) {
@@ -241,7 +243,7 @@ func (t *Target) compare(app deployer.App, env map[string]string, l *live) (*edi
 	if err := t.compareReplicas(e, app, svc.Deploy, l.svc == nil); err != nil {
 		return nil, err
 	}
-	if err := t.compareCredentials(e, svc.Deploy, l.svc == nil); err != nil {
+	if err := t.compareCredentials(e, svc, app.Image, l.svc == nil); err != nil {
 		return nil, err
 	}
 
@@ -348,10 +350,17 @@ func (t *Target) compareReplicas(e *edits, app deployer.App, d deployConfig, cre
 	return nil
 }
 
-func (t *Target) compareCredentials(e *edits, d deployConfig, create bool) error {
+func (t *Target) compareCredentials(e *edits, svc *serviceConfig, image string, create bool) error {
 	pass, given := t.cfg.RegistryPass.Reveal()
-	live := d.RegistryCredentials
+	live := svc.Deploy.RegistryCredentials
 	if !given {
+		if from, to := registry(svc.Source.Image), registry(image); !create && from != to {
+			if t.cfg.RegistryUser != "" {
+				return fmt.Errorf("railway: the image moves to registry %s, so registry user %s needs a password for it; the one on Railway belongs to %s", to, t.cfg.RegistryUser, cmp.Or(from, "another source"))
+			}
+			e.dropCredentials(live != nil)
+			return nil
+		}
 		if t.cfg.RegistryUser != "" && (create || live != nil && !masked(live.Username) && live.Username != t.cfg.RegistryUser) {
 			return fmt.Errorf("railway: registry user %s needs its password, because Railway has none for it", t.cfg.RegistryUser)
 		}
@@ -369,6 +378,36 @@ func (t *Target) compareCredentials(e *edits, d deployConfig, create bool) error
 	e.deploy["registryCredentials"] = map[string]any{"username": t.cfg.RegistryUser, "password": pass}
 	e.field("deploy.registryCredentials", old, redact.Mask)
 	return nil
+}
+
+// dropCredentials takes the registry login away from a service whose image moves to another registry, which would otherwise be sent the password of the old one.
+//
+// Null clears it: registryCredentials in environment.schema.json may be null, and the CLI sends exactly this when an image service becomes a repository service (diff_service_deploy in src/iac/change_set.rs, image_to_github_clears_credentials in tests.rs). It is sent even if Railway shows no login, because Railway may be hiding one.
+func (e *edits) dropCredentials(shown bool) {
+	e.deploy["registryCredentials"] = nil
+	if shown {
+		e.field("deploy.registryCredentials", redact.Mask, "")
+	} else {
+		e.dropsUnseen = true
+	}
+}
+
+// registry returns the normalized registry of an image, so that docker.io, index.docker.io and no registry at all are the same. An image that cannot be read has a registry of its own.
+func registry(image string) string {
+	ref, err := name.ParseReference(image)
+	if err != nil {
+		return image
+	}
+	return strings.ToLower(ref.Context().RegistryStr())
+}
+
+// strandedLogin says why an image cannot be brought back from another registry, or returns "". The password at hand is for today's registry, and there is none for the other.
+func (t *Target) strandedLogin(svc *serviceConfig, image string) string {
+	from, to := registry(svc.Source.Image), registry(image)
+	if from == to || svc.Deploy.RegistryCredentials == nil && t.cfg.RegistryUser == "" {
+		return ""
+	}
+	return fmt.Sprintf("its image is on %s, and the registry password is for %s; deploy that image with a password for %s, or without a registry user", to, cmp.Or(from, "another source"), to)
 }
 
 func (t *Target) warnings(w *work, app deployer.App, env map[string]string, l *live) {
@@ -418,11 +457,12 @@ func (t *Target) planSet(ctx context.Context, w *work, l *live, e *edits, claime
 	if l.svc == nil {
 		asked = []change{createService(w.app, e.image, e.deploy, e.set)}
 	} else {
-		if e.image != "" {
-			asked = append(asked, updateField(w.app, "source", map[string]string{"type": "image", "image": l.svc.Source.Image}, imageSource{"image", e.image}))
-		}
+		// Settings go first: if Railway stops halfway, the new registry must not be left with the old password.
 		if len(e.deploy) > 0 {
 			asked = append(asked, updateField(w.app, "deploy", nil, e.deploy))
+		}
+		if e.image != "" {
+			asked = append(asked, updateField(w.app, "source", map[string]string{"type": "image", "image": l.svc.Source.Image}, imageSource{"image", e.image}))
 		}
 		for _, name := range sortedKeys(e.set) {
 			asked = append(asked, setVariable(w.app, name, e.set[name]))
@@ -466,6 +506,9 @@ func (t *Target) planSet(ctx context.Context, w *work, l *live, e *edits, claime
 	drop := func(gone target, path string) {
 		set.Changes = slices.DeleteFunc(set.Changes, func(c change) bool { return c.target() == gone })
 		e.fields = slices.DeleteFunc(e.fields, func(f deployer.FieldChange) bool { return f.Path == path })
+	}
+	if e.dropsUnseen {
+		w.warn("the image moves to another registry, so a registry password that Railway holds and does not show is removed")
 	}
 	if e.unsureCreds {
 		if c := updateField(w.app, "deploy", nil, nil).target(); len(e.deploy) == 1 && !remains[c] {
@@ -609,10 +652,16 @@ func (t *Target) PlanRollback(ctx context.Context, app, release string) (*deploy
 	if l.svc.ConfigFile != "" {
 		return nil, fmt.Errorf("railway: service %s takes its settings from %s; remove that setting on Railway first", app, l.svc.ConfigFile)
 	}
-	e := &edits{}
+	if reason := t.strandedLogin(l.svc, image); reason != "" {
+		return nil, fmt.Errorf("railway: %w: %s: %s", deployer.ErrNoRelease, release, reason)
+	}
+	e := &edits{deploy: map[string]any{}}
 	if l.svc.Source.Image != image || l.svc.Source.Repo != "" {
 		e.image = image
 		e.field("source.image", imageOf(l.svc), image)
+	}
+	if registry(l.svc.Source.Image) != registry(image) {
+		e.dropCredentials(false)
 	}
 	w.title = "Roll back " + app + " to " + image
 	w.rec = record{env: l.past.last.env, secrets: l.past.last.secrets, ports: l.past.last.ports}
