@@ -19,6 +19,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/dockerhost"
+	"github.com/nsgo-dev/nsgo-deployer/internal/printable"
 	"github.com/nsgo-dev/nsgo-deployer/project"
 )
 
@@ -36,7 +37,7 @@ func main() {
 	case errors.Is(err, errUsage):
 		os.Exit(2)
 	case err != nil:
-		fmt.Fprintln(os.Stderr, "nsgo-deploy:", printable(err.Error(), "\n\t"))
+		fmt.Fprintln(os.Stderr, "nsgo-deploy:", printable.Text(err.Error(), "\n\t"))
 		if errors.As(err, &key) && !key.Known {
 			fmt.Fprintf(os.Stderr, "If that is the fingerprint of your server, add this to the target's dockerhost settings:\n  hostKey: %q\n", key.Key)
 		}

@@ -8,12 +8,11 @@ import (
 	"fmt"
 	"io"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/printable"
 )
 
 const usage = `Usage: nsgo-deploy <command> [flags] <target>
@@ -184,19 +183,7 @@ func lastHealthy(ctx context.Context, target deployer.Target, app string) (strin
 
 // println prints one line. Its parts come from project files, platforms and running apps, so anything that could move the cursor, start a new line or reorder text is shown as an escape. Otherwise a value could hide the part of a plan a person is about to approve.
 func (c command) println(parts ...string) {
-	fmt.Fprintln(c.out, printable(strings.Join(parts, " "), "\t"))
-}
-
-func printable(s, keep string) string {
-	var b strings.Builder
-	for _, r := range s {
-		if unicode.IsPrint(r) || strings.ContainsRune(keep, r) {
-			b.WriteRune(r)
-		} else {
-			b.WriteString(strings.Trim(strconv.QuoteRune(r), "'"))
-		}
-	}
-	return b.String()
+	fmt.Fprintln(c.out, printable.Text(strings.Join(parts, " "), "\t"))
 }
 
 func (c command) show(plan *deployer.Plan, destination string) {
