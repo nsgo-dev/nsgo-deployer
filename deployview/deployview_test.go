@@ -14,12 +14,17 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/deployview/locales"
 	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/i18n"
 	"github.com/nsgo-dev/nsgo/nsgotest"
 )
 
-// TestMain hands the main thread to the platform under nsgo test -target.
-func TestMain(m *testing.M) { nsgotest.Main(m) }
+// TestMain hands the main thread to the platform under nsgo test -target. The app's catalog decides which languages an app shows, so the tests stand for a host that speaks both.
+func TestMain(m *testing.M) {
+	i18n.SetApp(locales.Catalog)
+	nsgotest.Main(m)
+}
 
 // marker is in every secret the tests hand over, and must never be on screen.
 const marker = "MARKER-s3cr3t"
@@ -100,7 +105,9 @@ func (f *fake) Logs(ctx context.Context, _ string, o deployer.LogOptions) iter.S
 	return func(yield func(deployer.LogLine, error) bool) {
 		var lines []deployer.LogLine
 		var err error
-		f.set(func() { lines, err, f.open, f.logOpts = slices.Clone(f.logs), f.logsErr, f.open+1, append(f.logOpts, o) })
+		f.set(func() {
+			lines, err, f.open, f.logOpts = slices.Clone(f.logs), f.logsErr, f.open+1, append(f.logOpts, o)
+		})
 		defer f.set(func() { f.open-- })
 		for _, l := range lines {
 			if !yield(l, nil) {
@@ -512,11 +519,14 @@ func TestStopsWithTheView(t *testing.T) {
 	app.Press("id:apply")
 	app.WaitUntil(wait, func() bool { return f.called("apply") == 1 })
 	app.Post(func() { shown.Set(false) })
-	select {
-	case <-cancelled:
-	case <-time.After(wait):
-		t.Fatal("the apply goes on without its view")
-	}
+	app.WaitUntil(wait, func() bool {
+		select {
+		case <-cancelled:
+			return true
+		default:
+			return false
+		}
+	})
 	n := f.called("status")
 	app.Advance(2 * pollStill)
 	if f.called("status") != n {

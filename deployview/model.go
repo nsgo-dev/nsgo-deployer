@@ -28,16 +28,18 @@ type Model struct {
 
 // Bind follows app on target for as long as cx lives, and cancels every call to the target when cx goes. That includes an apply: it makes no further change and leaves a started rollout running, so a host that lets the user move between apps binds in a scope that outlives the Panel.
 func Bind(cx *core.Scope, target deployer.Target, app deployer.App) *Model {
-	return &Model{
-		cx: cx, target: target, app: app,
-		status: core.NewResource(cx, nil, func(ctx context.Context, _ struct{}, _ core.ResourceInfo) (deployer.Status, error) {
+	m := &Model{cx: cx, target: target, app: app}
+	// Run, as a host may bind from a handler, whose own scope ends long before cx.
+	cx.Run(func() {
+		m.status = core.NewResource(cx, nil, func(ctx context.Context, _ struct{}, _ core.ResourceInfo) (deployer.Status, error) {
 			return target.Status(ctx, app.Name)
-		}),
-		releases: core.NewResource(cx, nil, func(ctx context.Context, _ struct{}, _ core.ResourceInfo) ([]deployer.Release, error) {
+		})
+		m.releases = core.NewResource(cx, nil, func(ctx context.Context, _ struct{}, _ core.ResourceInfo) ([]deployer.Release, error) {
 			return target.Releases(ctx, app.Name)
-		}),
-		review: core.NewSignal[*review](cx, nil),
-	}
+		})
+		m.review = core.NewSignal[*review](cx, nil)
+	})
+	return m
 }
 
 // State is the app's state as last read, and false before the first answer; the caller follows it.
@@ -92,12 +94,15 @@ func (m *Model) open(r *review) {
 	if old != nil && old.phase.GetUntracked() == applying {
 		return
 	}
-	r.cx = m.cx.Child()
 	r.m = m
-	r.phase = core.NewSignal(r.cx, planning)
-	r.done = core.NewSignalFunc[[]bool](r.cx, nil, nil)
-	r.events = core.NewSignalFunc[[]deployer.Event](r.cx, nil, nil)
-	r.typed = core.NewSignal(r.cx, "")
+	// The button that asked goes as the review shows, so the review's scope hangs from the model's.
+	m.cx.Run(func() { r.cx = m.cx.Child() })
+	r.cx.Run(func() {
+		r.phase = core.NewSignal(r.cx, planning)
+		r.done = core.NewSignalFunc[[]bool](r.cx, nil, nil)
+		r.events = core.NewSignalFunc[[]deployer.Event](r.cx, nil, nil)
+		r.typed = core.NewSignal(r.cx, "")
+	})
 	r.plan()
 	m.review.Set(r)
 	old.dispose()
