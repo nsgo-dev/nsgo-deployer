@@ -147,7 +147,7 @@ func lines(values []string, none string) string {
 func (v *view) askHelper(s *session, q *helperQuestion) core.Node {
 	m := v.msgs
 	return v.page(v.heading(m.HelperTitle(), m.HelperDetail()),
-		v.exact([2]string{m.Kubeconfig(), lines([]string{q.Kubeconfig}, "")}, [2]string{m.HelperCommand(), lines([]string{q.Command}, "")}, [2]string{m.HelperArgs(), lines(q.Args, m.None())}, [2]string{m.HelperEnv(), lines(q.Env, m.None())}),
+		v.exact([2]string{m.HelperFor(), lines([]string{q.Destination}, "")}, [2]string{m.Kubeconfig(), lines([]string{q.Kubeconfig}, "")}, [2]string{m.HelperCommand(), lines([]string{q.Command}, "")}, [2]string{m.HelperArgs(), lines(q.Args, m.None())}, [2]string{m.HelperEnv(), lines(q.Env, m.None())}),
 		row(8,
 			ui.Button{Text: m.HelperAllow(), OnPress: func() { s.allow(q) }, TestID: "allow"},
 			ui.Button{Text: m.HelperDeny(), Variant: ui.ButtonSecondary, OnPress: func() { s.show(sessionView{phase: refused, helper: q}) }, TestID: "deny"}))
@@ -195,16 +195,16 @@ type credentials struct {
 func (c credentials) Render(cx *core.Scope) core.Node {
 	v, s, m := c.v, c.s, c.v.msgs
 	typed := map[string]*core.Signal[string]{}
-	kubeconfig := core.NewSignal(cx, v.a.kept.Kubeconfigs[s.place()])
+	kubeconfig, finding := core.NewSignal(cx, c.sv.path), core.NewSignal(cx, false)
 	connect := func() {
 		values := map[string]string{}
 		for account, sig := range typed {
 			values[account] = sig.GetUntracked()
 		}
-		s.save(values, kubeconfig.GetUntracked())
+		s.save(c.sv.to, values, kubeconfig.GetUntracked())
 	}
 	missing := func() bool {
-		return lacks(s.target.Needs, func(n need) bool {
+		return finding.Get() || lacks(s.target.Needs, func(n need) bool {
 			return c.sv.saved[n.Account] || typed[n.Account] != nil && typed[n.Account].Get() != ""
 		})
 	}
@@ -212,7 +212,7 @@ func (c credentials) Render(cx *core.Scope) core.Node {
 	var platform, app []core.Node
 	for _, n := range s.target.Needs {
 		if n.Kind == needKubeconfig {
-			platform = append(platform, v.kubeconfigRow(kubeconfig))
+			platform = append(platform, v.kubeconfigRow(s, kubeconfig, finding))
 			continue
 		}
 		sig := core.NewSignal(cx, "")
@@ -274,8 +274,8 @@ func (c credentials) Render(cx *core.Scope) core.Node {
 		}
 	}
 
-	// The project file chose where the credentials go, so the user sees the place before typing any.
-	children := []core.Node{v.heading(m.ConnectTo(s.target.Platform), printable.Text(s.target.Destination, ""))}
+	// The project file or the kubeconfig chose where the credentials go, so the user sees the place before typing any.
+	children := []core.Node{v.heading(m.ConnectTo(s.target.Platform), printable.Text(cmp.Or(c.sv.to, s.target.Destination), ""))}
 	if c.sv.moved {
 		children = append(children, v.banner(lucide.TriangleAlert, v.colors.Warn, v.tints.Warn, m.DestinationChanged(), ""))
 	}
@@ -315,19 +315,19 @@ func (v *view) chosen(value func() string, hint, testID string) core.Node {
 	}}
 }
 
-func (v *view) kubeconfigRow(path *core.Signal[string]) core.Node {
+func (v *view) kubeconfigRow(s *session, path *core.Signal[string], finding *core.Signal[bool]) core.Node {
 	m := v.msgs
 	return v.formRow(m.Kubeconfig(),
 		v.chosen(func() string { return printable.Text(path.Get(), "") }, m.KubeconfigDefault(), "kubeconfig"),
 		core.Show{When: func() bool { return path.Get() != "" }, Then: func(*core.Scope) core.Node {
-			return ui.IconButton{Icon: lucide.X, Label: m.Clear(), Size: 24, OnPress: func() { path.Set("") }, TestID: "clear-kubeconfig"}
+			return ui.IconButton{Icon: lucide.X, Label: m.Clear(), Size: 24, OnPress: func() { s.choose("", path, finding) }, TestID: "clear-kubeconfig"}
 		}},
 		ui.Button{Text: m.Choose(), Variant: ui.ButtonSecondary, TestID: "choose-kubeconfig", OnPress: func() {
 			v.a.cx.PickFiles(core.PickFilesOptions{Title: m.Kubeconfig()}, func(files []core.File, err error) {
 				if err != nil {
 					v.a.notice.Set(printable.Text(err.Error(), "\n\t"))
 				} else if len(files) > 0 {
-					path.Set(files[0].Path)
+					s.choose(files[0].Path, path, finding)
 				}
 			})
 		}})

@@ -27,7 +27,7 @@ import (
 )
 
 func platforms() backend {
-	return backend{Load: loadTargets, Open: openTarget, Create: createProject}
+	return backend{Load: loadTargets, Resolve: resolveTarget, Open: openTarget, Create: createProject}
 }
 
 func loadTargets(file string) ([]target, error) {
@@ -122,6 +122,27 @@ func needs(f *projectfile.File, t projectfile.Target) []need {
 	return out
 }
 
+func resolveTarget(file, name, kubeconfig string) (string, error) {
+	f, err := projectfile.Load(file)
+	if err != nil {
+		return "", err
+	}
+	return destination(f, name, kubeconfig)
+}
+
+// destination is where the target called name deploys to now. Only an opened Kubernetes target knows its cluster, so one is opened for its name and dropped. Opening makes no request, so a helper program the user has not allowed yet, which only the first request would start, never runs.
+func destination(f *projectfile.File, name, kubeconfig string) (string, error) {
+	t := f.Targets[name]
+	if t.K8s == nil {
+		return t.Destination(nil), nil
+	}
+	opened, _, err := f.Open(name, projectfile.Credentials{Kubeconfig: kubeconfig, AllowExec: true})
+	if err != nil {
+		return "", err
+	}
+	return t.Destination(opened), nil
+}
+
 // openTarget reads the file again and looks every credential up by the place the file names now, so an edit since the user answered finds nothing rather than the credential of the old place.
 func openTarget(ctx context.Context, file, name string, with connection) (deployer.Target, deployer.App, error) {
 	fail := func(err error) (deployer.Target, deployer.App, error) { return nil, deployer.App{}, err }
@@ -130,8 +151,18 @@ func openTarget(ctx context.Context, file, name string, with connection) (deploy
 		return fail(err)
 	}
 	t := f.Targets[name]
-	if to := t.Destination(nil); to != with.Destination {
-		return fail(fmt.Errorf("the project file changed: %s now deploys to %q", name, to))
+	same := func(to string) error {
+		if to != with.Destination {
+			return fmt.Errorf("%s now deploys to %q instead of %q", name, to, with.Destination)
+		}
+		return nil
+	}
+	to, err := destination(f, name, with.Kubeconfig)
+	if err == nil {
+		err = same(to)
+	}
+	if err != nil {
+		return fail(err)
 	}
 	creds := projectfile.Credentials{Kubeconfig: with.Kubeconfig, Secret: func(name string) (string, bool) { return with.Secrets[name].Reveal() }}
 	if r, ok := registryOf(f, t); ok {
@@ -143,10 +174,12 @@ func openTarget(ctx context.Context, file, name string, with connection) (deploy
 		if err != nil {
 			return fail(err)
 		}
-		if ask != nil && !with.Helpers[ask.digest()] {
-			return fail(ask)
+		if ask != nil {
+			if ask.Destination = with.Destination; !with.Helpers[ask.digest()] {
+				return fail(ask)
+			}
+			creds.AllowExec = true
 		}
-		creds.AllowExec = ask != nil
 	case t.Fly != nil:
 		creds.FlyToken = with.Secrets[flyAccount(t.Fly)]
 	case t.Railway != nil:
@@ -165,6 +198,10 @@ func openTarget(ctx context.Context, file, name string, with connection) (deploy
 	}
 	opened, app, err := f.Open(name, creds)
 	if err != nil {
+		return fail(err)
+	}
+	// The kubeconfig can have changed since it was read above.
+	if err := same(t.Destination(opened)); err != nil {
 		return fail(err)
 	}
 	if t.DockerHost != nil {

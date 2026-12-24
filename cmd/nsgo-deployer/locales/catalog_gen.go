@@ -138,6 +138,7 @@ const (
 	textStoreFailed
 	textHelperTitle
 	textHelperDetail
+	textHelperFor
 	textHelperCommand
 	textHelperArgs
 	textHelperEnv
@@ -241,6 +242,7 @@ var keyOfText = [numTexts]string{
 	"storeFailed",
 	"helperTitle",
 	"helperDetail",
+	"helperFor",
 	"helperCommand",
 	"helperArgs",
 	"helperEnv",
@@ -290,27 +292,27 @@ var keyOfText = [numTexts]string{
 }
 
 // textsEn are the messages without arguments in en.
-var textsEn = i18n.NewTexts("FileEditViewWindowShow SidebarToggle SidebarResize SidebarOpen Project…New Project…Open…New…Choose an nsgo-deployer.yaml fileYAML filesNo projects yetSelect a targetNo targetsCannot be readOpen in EditorShow in FolderReloadRemove from ListThe project file is goneThe project file cannot be readTry againConnectionCould not connectConnectCancelAccess tokenProject tokenAccount tokenOr a passwordOr a private keyOr an account tokenOr a project tokenThis target now deploys somewhere elsePasswordKey passphrasePrivate keyKubeconfigDefaultSecrets for the next deploySavedUnchangedOptionalChoose…RemoveThis computer has no secret store. Credentials are kept until you quit.The secret store did not answerAllow this program to run?The kubeconfig signs in with a program. It runs with your user's rights.CommandArgumentsEnvironmentNoneAllow and connectDo not allowThe sign-in program was not allowed to runIs this your server?Compare the fingerprint with the one on the server itself, not with the project file.The server was reinstalled, or this is another server. Accept the new key only if you know why it changed.The server does not have the key the project file names. Correct the file only if you know why it changed.FingerprintAcceptRefuseThe host key was refusedNew ProjectTargetAppPlatformNameNameImagePortThe port must be a number from 1 to 65535.Health check pathOrganizationRegionPublic addressProject IDEnvironmentContextNamespaceServerUserDomainFolderCreateThis folder already has an nsgo-deployer.yaml.Open itA deploy is still runningQuitting stops it. Changes already made stay, and a rollout that started keeps running.QuitKeep runningOKCould not open the fileThe project file changed",
+var textsEn = i18n.NewTexts("FileEditViewWindowShow SidebarToggle SidebarResize SidebarOpen Project…New Project…Open…New…Choose an nsgo-deployer.yaml fileYAML filesNo projects yetSelect a targetNo targetsCannot be readOpen in EditorShow in FolderReloadRemove from ListThe project file is goneThe project file cannot be readTry againConnectionCould not connectConnectCancelAccess tokenProject tokenAccount tokenOr a passwordOr a private keyOr an account tokenOr a project tokenThis target now deploys somewhere elsePasswordKey passphrasePrivate keyKubeconfigDefaultSecrets for the next deploySavedUnchangedOptionalChoose…RemoveThis computer has no secret store. Credentials are kept until you quit.The secret store did not answerAllow this program to run?The kubeconfig signs in with a program. It runs with your user's rights.ClusterCommandArgumentsEnvironmentNoneAllow and connectDo not allowThe sign-in program was not allowed to runIs this your server?Compare the fingerprint with the one on the server itself, not with the project file.The server was reinstalled, or this is another server. Accept the new key only if you know why it changed.The server does not have the key the project file names. Correct the file only if you know why it changed.FingerprintAcceptRefuseThe host key was refusedNew ProjectTargetAppPlatformNameNameImagePortThe port must be a number from 1 to 65535.Health check pathOrganizationRegionPublic addressProject IDEnvironmentContextNamespaceServerUserDomainFolderCreateThis folder already has an nsgo-deployer.yaml.Open itA deploy is still runningQuitting stops it. Changes already made stay, and a rollout that started keeps running.QuitKeep runningOKCould not open the fileThe project file changed",
 	[]uint16{
 		4, 4, 4, 6, 12, 14, 14, 15, 14, 7, 6, 33, 10, 15, 15, 10,
 		14, 14, 14, 6, 16, 24, 31, 9, 10, 17, 7, 6, 12, 13, 13, 13,
 		16, 19, 18, 38, 8, 14, 11, 10, 7, 27, 5, 9, 8, 9, 6, 71,
-		31, 26, 72, 7, 9, 11, 4, 17, 12, 42, 20, 85, 106, 106, 11, 6,
-		6, 24, 11, 6, 3, 8, 4, 4, 5, 4, 42, 17, 12, 6, 14, 10,
-		11, 7, 9, 6, 4, 6, 6, 6, 46, 7, 25, 87, 4, 12, 2, 23,
-		24,
+		31, 26, 72, 7, 7, 9, 11, 4, 17, 12, 42, 20, 85, 106, 106, 11,
+		6, 6, 24, 11, 6, 3, 8, 4, 4, 5, 4, 42, 17, 12, 6, 14,
+		10, 11, 7, 9, 6, 4, 6, 6, 6, 46, 7, 25, 87, 4, 12, 2,
+		23, 24,
 	})
 
 // textsZhHans are the messages without arguments in zh-Hans.
-var textsZhHans = i18n.NewTexts("文件编辑显示窗口显示边栏切换边栏调整边栏宽度打开项目…新建项目…打开…新建…选择 nsgo-deployer.yaml 文件YAML 文件还没有项目选择一个目标没有目标无法读取在编辑器中打开在文件夹中显示重新加载从列表中移除项目文件不存在了无法读取项目文件重试连接无法连接连接取消访问令牌项目令牌账户令牌或使用密码或使用私钥或使用账户令牌或使用项目令牌这个目标的部署位置变了密码密钥口令私钥Kubeconfig默认下次部署使用的密钥已保存保持不变可选选择…移除这台电脑没有密钥存储。凭据只保留到退出应用。密钥存储没有响应允许运行这个程序吗？这个 kubeconfig 通过一个程序登录。它以你的用户权限运行。命令参数环境变量无允许并连接不允许登录程序未被允许运行这是你的服务器吗？请与服务器本身的指纹核对，不要以项目文件为准。服务器可能重装过，也可能是另一台服务器。只有清楚改变的原因时才接受新密钥。服务器的密钥与项目文件中写的不同。只有清楚改变的原因时才修改文件。指纹接受拒绝主机密钥已被拒绝新建项目目标应用平台名称名称镜像端口端口必须是 1 到 65535 之间的数字。健康检查路径组织区域公开地址项目 ID环境上下文命名空间服务器用户域名文件夹创建这个文件夹里已经有 nsgo-deployer.yaml。打开它部署仍在进行退出会停止部署。已做的变更会保留，已经开始的发布会继续进行。退出继续部署好无法打开文件项目文件已更改",
+var textsZhHans = i18n.NewTexts("文件编辑显示窗口显示边栏切换边栏调整边栏宽度打开项目…新建项目…打开…新建…选择 nsgo-deployer.yaml 文件YAML 文件还没有项目选择一个目标没有目标无法读取在编辑器中打开在文件夹中显示重新加载从列表中移除项目文件不存在了无法读取项目文件重试连接无法连接连接取消访问令牌项目令牌账户令牌或使用密码或使用私钥或使用账户令牌或使用项目令牌这个目标的部署位置变了密码密钥口令私钥Kubeconfig默认下次部署使用的密钥已保存保持不变可选选择…移除这台电脑没有密钥存储。凭据只保留到退出应用。密钥存储没有响应允许运行这个程序吗？这个 kubeconfig 通过一个程序登录。它以你的用户权限运行。集群命令参数环境变量无允许并连接不允许登录程序未被允许运行这是你的服务器吗？请与服务器本身的指纹核对，不要以项目文件为准。服务器可能重装过，也可能是另一台服务器。只有清楚改变的原因时才接受新密钥。服务器的密钥与项目文件中写的不同。只有清楚改变的原因时才修改文件。指纹接受拒绝主机密钥已被拒绝新建项目目标应用平台名称名称镜像端口端口必须是 1 到 65535 之间的数字。健康检查路径组织区域公开地址项目 ID环境上下文命名空间服务器用户域名文件夹创建这个文件夹里已经有 nsgo-deployer.yaml。打开它部署仍在进行退出会停止部署。已做的变更会保留，已经开始的发布会继续进行。退出继续部署好无法打开文件项目文件已更改",
 	[]uint16{
 		6, 6, 6, 6, 12, 12, 18, 15, 15, 9, 9, 32, 11, 15, 18, 12,
 		12, 21, 21, 12, 18, 24, 24, 6, 6, 12, 6, 6, 12, 12, 12, 15,
 		15, 21, 21, 33, 6, 12, 6, 10, 6, 27, 9, 12, 6, 9, 6, 66,
-		24, 30, 78, 6, 6, 12, 3, 15, 9, 30, 27, 69, 111, 99, 6, 6,
-		6, 24, 12, 6, 6, 6, 6, 6, 6, 6, 46, 18, 6, 6, 12, 9,
-		6, 9, 12, 9, 6, 6, 9, 6, 49, 9, 18, 90, 6, 12, 3, 18,
-		21,
+		24, 30, 78, 6, 6, 6, 12, 3, 15, 9, 30, 27, 69, 111, 99, 6,
+		6, 6, 24, 12, 6, 6, 6, 6, 6, 6, 6, 46, 18, 6, 6, 12,
+		9, 6, 9, 12, 9, 6, 6, 9, 6, 49, 9, 18, 90, 6, 12, 3,
+		18, 21,
 	})
 
 // texts returns the messages without arguments in lang, nil for a
@@ -1010,6 +1012,13 @@ func HelperDetail(cx *core.Scope) string { return textFor(cx, textHelperDetail) 
 
 // HelperDetail is the package's HelperDetail in the language of msgs.
 func (msgs Messages) HelperDetail() string { return msgs.text(textHelperDetail) }
+
+// HelperFor says "Cluster"
+// in the language the app shows under cx.
+func HelperFor(cx *core.Scope) string { return textFor(cx, textHelperFor) }
+
+// HelperFor is the package's HelperFor in the language of msgs.
+func (msgs Messages) HelperFor() string { return msgs.text(textHelperFor) }
 
 // HelperCommand says "Command"
 // in the language the app shows under cx.

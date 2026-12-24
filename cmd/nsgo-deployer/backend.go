@@ -17,6 +17,8 @@ const fileName = "nsgo-deployer.yaml"
 type backend struct {
 	// Load lists the targets of a project file. It contacts nothing and runs nothing.
 	Load func(file string) ([]target, error)
+	// Resolve says where a target deploys to with that kubeconfig: for Kubernetes the context, server and namespace that are meant now, which the project file alone may leave open. It contacts nothing, runs nothing and needs no credential.
+	Resolve func(file, target, kubeconfig string) (destination string, err error)
 	// Open prepares one target. When a person has to decide first it fails with a [*helperQuestion] or a [*hostKeyQuestion], and is called again with the answer in with.
 	Open func(ctx context.Context, file, target string, with connection) (deployer.Target, deployer.App, error)
 	// Create writes a project file with one target. It fails with an error that wraps fs.ErrExist rather than replace a file.
@@ -28,7 +30,7 @@ type target struct {
 	Name     string
 	Platform string // the platform's own name, such as "Fly"
 	App      string
-	// Destination says where it deploys to, in words for a person to check. What the user supplied for one destination is never used for another.
+	// Destination says where it deploys to as far as the project file does, for when Resolve fails.
 	Destination string
 	Needs       []need
 }
@@ -74,7 +76,7 @@ func lacks(needs []need, has func(need) bool) bool {
 
 // connection is what the user supplied for one target.
 type connection struct {
-	Destination string                     // the one the user saw; Open refuses any other
+	Destination string                     // what Resolve said when the rest was collected; Open refuses any other
 	Secrets     map[string]deployer.Secret // by need.Account
 	Kubeconfig  string                     // empty is kubectl's own choice
 	Helpers     map[string]bool            // the digests of the helper programs the user allowed
@@ -83,19 +85,20 @@ type connection struct {
 
 // helperQuestion says that the kubeconfig signs in with a program the user has not allowed, or allowed in another form.
 type helperQuestion struct {
-	Kubeconfig string // the file that names it
-	Command    string
-	Args       []string
-	Env        []string // NAME=value
+	Destination string // the cluster the program signs in to
+	Kubeconfig  string // the file that names it
+	Command     string
+	Args        []string
+	Env         []string // NAME=value
 }
 
 func (q *helperQuestion) Error() string {
 	return fmt.Sprintf("the kubeconfig runs %s, which was not allowed", q.Command)
 }
 
-// digest changes with anything the user was shown, so an edited kubeconfig asks again.
+// digest changes with anything the user was shown, so an edited kubeconfig asks again, and so does another cluster.
 func (q *helperQuestion) digest() string {
-	shown, _ := json.Marshal([]any{q.Kubeconfig, q.Command, q.Args, q.Env}) // strings always marshal
+	shown, _ := json.Marshal([]any{q.Destination, q.Kubeconfig, q.Command, q.Args, q.Env}) // strings always marshal
 	sum := sha256.Sum256(shown)
 	return hex.EncodeToString(sum[:])
 }

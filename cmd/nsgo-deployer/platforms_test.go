@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"errors"
 	"fmt"
@@ -12,11 +13,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo/core"
 )
 
 // written is a project file with text in it, in a folder of its own.
@@ -185,7 +189,7 @@ func TestAnEditedFileGetsNothing(t *testing.T) {
 	with := connection{Destination: targets[0].Destination, Secrets: map[string]deployer.Secret{"API_KEY": deployer.NewSecret(marker), "ssh/deploy@good.test:22/password": deployer.NewSecret(marker)},
 		HostKeys: map[string]string{fmt.Sprintf("deploy@%s:%d", host, port): key}}
 	rewrite(t, file, "good.test, port: 22", fmt.Sprintf("%s, port: %d", host, port))
-	if _, _, err := openTarget(t.Context(), file, "production", with); err == nil || !strings.Contains(err.Error(), "the project file changed") {
+	if _, _, err := openTarget(t.Context(), file, "production", with); err == nil || !strings.Contains(err.Error(), "production now deploys to") {
 		t.Errorf("got %v, want a refusal", err)
 	}
 	// Even if the user had agreed to the new place, the old place's password is not found for it.
@@ -218,7 +222,10 @@ users:
 	if err != nil {
 		t.Fatal(err)
 	}
-	with := connection{Destination: targets[0].Destination, Kubeconfig: kubeconfig}
+	if targets[0].Name != "helped" || targets[1].Name != "plain" {
+		t.Fatalf("got %+v", targets)
+	}
+	with := connection{Destination: resolved(t, file, "helped", kubeconfig), Kubeconfig: kubeconfig}
 	_, _, err = openTarget(t.Context(), file, "helped", with)
 	var ask *helperQuestion
 	if !errors.As(err, &ask) || ask.Kubeconfig != kubeconfig || ask.Command != "/opt/bin/aws" || !slices.Equal(ask.Args, []string{"eks", "get-token"}) || !slices.Equal(ask.Env, []string{"AWS_PROFILE=staging"}) {
@@ -228,9 +235,144 @@ users:
 	if _, _, err := openTarget(t.Context(), file, "helped", with); err != nil {
 		t.Error(err)
 	}
-	with.Helpers, with.Destination = nil, targets[1].Destination
+	with.Helpers, with.Destination = nil, resolved(t, file, "plain", kubeconfig)
 	if _, _, err := openTarget(t.Context(), file, "plain", with); err != nil {
 		t.Error("a context without a program:", err)
+	}
+}
+
+func resolved(t *testing.T, file, name, kubeconfig string) string {
+	t.Helper()
+	to, err := resolveTarget(file, name, kubeconfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return to
+}
+
+// useContext writes a kubeconfig with a staging and a production cluster, of which context is the current one. Both sign in as user.
+func useContext(t *testing.T, path, context, user string) {
+	t.Helper()
+	config := `{apiVersion: v1, kind: Config, current-context: ` + context + `, users: [{name: u, user: ` + user + `}],
+clusters: [{name: s, cluster: {server: "https://staging.invalid"}}, {name: p, cluster: {server: "https://production.invalid"}}],
+contexts: [{name: staging, context: {cluster: s, user: u, namespace: shop}}, {name: production, context: {cluster: p, user: u}}]}`
+	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const (
+	toStaging    = "Kubernetes context staging at https://staging.invalid, namespace shop"
+	toProduction = "Kubernetes context production at https://production.invalid, namespace default"
+)
+
+// TestAskedAgainWhenTheContextMoves deploys to whatever context is current, which moves to production after the user typed a secret for staging. The platforms are the real ones, but the target they open is swapped for one in memory, so nothing goes on the network.
+func TestAskedAgainWhenTheContextMoves(t *testing.T) {
+	kubeconfig := filepath.Join(t.TempDir(), "config")
+	t.Setenv("KUBECONFIG", kubeconfig)
+	const token = "{token: hidden}"
+	useContext(t, kubeconfig, "staging", token)
+	f := newFake()
+	b, real := f.backend(), platforms()
+	b.Load = real.Load
+	var resolves atomic.Int32
+	b.Resolve = func(file, name, kubeconfig string) (string, error) {
+		defer resolves.Add(1)
+		return real.Resolve(file, name, kubeconfig)
+	}
+	fakeOpen := b.Open
+	b.Open = func(ctx context.Context, file, name string, with connection) (deployer.Target, deployer.App, error) {
+		if _, _, err := real.Open(ctx, file, name, with); err != nil {
+			return nil, deployer.App{}, err
+		}
+		return fakeOpen(ctx, file, name, with)
+	}
+	app := launchWith(t, b, func(cx *core.Scope) secretStore { return cx.Secrets() })
+	file := filepath.Join(t.TempDir(), "shop", fileName)
+	if err := os.Mkdir(filepath.Dir(file), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("app: {name: web, image: ghcr.io/acme/web:v1, secrets: [API_KEY]}\ntargets: {main: {k8s: {}}}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	connections := func(want int) connection {
+		t.Helper()
+		app.WaitUntil(wait, func() bool { _, n := f.last(); return n == want })
+		app.WaitFor("id:deployview", wait)
+		c, _ := f.last()
+		return c
+	}
+	open(t, app, file)
+	connections(1)
+	app.Press("id:connection")
+	app.WaitFor("id:need-API_KEY", wait)
+	waitText(t, app, toStaging)
+	app.Type("id:need-API_KEY", marker)
+	app.Press("id:save-connection")
+	if c := connections(2); c.Destination != toStaging || len(c.Secrets) != 1 {
+		t.Fatalf("connected to %q with %d secrets", c.Destination, len(c.Secrets))
+	}
+	app.Press("id:review-changes")
+	app.WaitFor("id:apply", wait)
+	waitText(t, app, toStaging)
+
+	useContext(t, kubeconfig, "production", token)
+	app.Advance(time.Second)
+	if !shows(app, toStaging) || shows(app, toProduction) {
+		t.Error("a plan for staging no longer says so")
+	}
+	app.ChooseMenu("File", "Reload")
+	waitText(t, app, "This target now deploys somewhere else", toProduction)
+	if _, n := f.last(); n != 2 {
+		t.Fatal("connected to production without asking")
+	}
+	// Reading everything once more is not an answer.
+	before := resolves.Load()
+	app.ChooseMenu("File", "Reload")
+	app.WaitUntil(wait, func() bool { return resolves.Load() > before })
+	waitText(t, app, "This target now deploys somewhere else", toProduction)
+	app.Press("id:save-connection")
+	if c := connections(3); c.Destination != toProduction || len(c.Secrets) != 0 {
+		t.Errorf("connected to %q with %d secrets", c.Destination, len(c.Secrets))
+	}
+	app.Press("id:review-changes")
+	app.WaitFor("id:apply", wait)
+	waitText(t, app, toProduction)
+}
+
+// TestProgramIsAllowedForOneCluster keeps the program and moves the current context. Finding out where the target goes must not start the program.
+func TestProgramIsAllowedForOneCluster(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	kubeconfig, program, ran := filepath.Join(dir, "config"), filepath.Join(dir, "helper"), filepath.Join(dir, "ran")
+	if err := os.WriteFile(program, []byte("#!/bin/sh\ntouch '"+ran+"'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	user := `{exec: {apiVersion: client.authentication.k8s.io/v1, command: "` + program + `", interactiveMode: Never}}`
+	file := written(t, "app: {name: web, image: ghcr.io/acme/web:v1}\ntargets: {main: {k8s: {}}}\n")
+
+	useContext(t, kubeconfig, "staging", user)
+	with := connection{Destination: resolved(t, file, "main", kubeconfig), Kubeconfig: kubeconfig}
+	_, _, err := openTarget(t.Context(), file, "main", with)
+	var ask *helperQuestion
+	if !errors.As(err, &ask) || ask.Destination != toStaging {
+		t.Fatalf("got %v (%+v), want a question about staging", err, ask)
+	}
+	with.Helpers = map[string]bool{ask.digest(): true}
+	if _, _, err := openTarget(t.Context(), file, "main", with); err != nil {
+		t.Fatal(err)
+	}
+
+	useContext(t, kubeconfig, "production", user)
+	if _, _, err := openTarget(t.Context(), file, "main", with); err == nil || !strings.Contains(err.Error(), "instead of") {
+		t.Errorf("got %v, want a refusal of the cluster nobody saw", err)
+	}
+	with.Destination = resolved(t, file, "main", kubeconfig)
+	if _, _, err = openTarget(t.Context(), file, "main", with); !errors.As(err, &ask) || ask.Destination != toProduction {
+		t.Errorf("got %v (%+v), want a question about production", err, ask)
+	}
+	if _, err := os.Stat(ran); !errors.Is(err, fs.ErrNotExist) {
+		t.Error("the program ran before a request was made")
 	}
 }
 

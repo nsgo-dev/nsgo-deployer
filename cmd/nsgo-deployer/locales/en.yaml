@@ -79,6 +79,7 @@ noSecretStore: "This computer has no secret store. Credentials are kept until yo
 storeFailed: "The secret store did not answer"
 helperTitle: "Allow this program to run?"
 helperDetail: "The kubeconfig signs in with a program. It runs with your user's rights."
+helperFor: "Cluster"
 helperCommand: "Command"
 helperArgs: "Arguments"
 helperEnv: "Environment"
