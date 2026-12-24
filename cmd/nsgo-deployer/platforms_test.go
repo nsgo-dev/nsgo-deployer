@@ -1,0 +1,266 @@
+//go:build !demo
+
+package main
+
+import (
+	"crypto/ed25519"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/nsgo-dev/nsgo-deployer"
+)
+
+// written is a project file with text in it, in a folder of its own.
+func written(t *testing.T, text string) string {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), fileName)
+	if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return file
+}
+
+func rewrite(t *testing.T, file, old, new string) {
+	t.Helper()
+	text, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte(strings.Replace(string(text), old, new, 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func accounts(needs []need) (out []string) {
+	for _, n := range needs {
+		out = append(out, n.Account)
+	}
+	return out
+}
+
+func TestCredentialsAreNamedByWhereTheyGo(t *testing.T) {
+	t.Parallel()
+	targets, err := loadTargets(written(t, `
+app: {name: web, image: ghcr.io/acme/web:v1, secrets: [API_KEY]}
+targets:
+  docker: {dockerhost: {host: Server.test, user: deploy, registry: {server: ghcr.io, username: acme}}}
+  other: {dockerhost: {host: server.test, port: 2222, user: deploy, registry: {server: ghcr.io, username: acme}}}
+  sly: {fly: {org: "acme/../railway/account", region: nrt}}
+  train: {railway: {project: p1, environment: production, registryUser: acme}}
+  cluster: {k8s: {context: staging}}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]string{
+		"docker":  {"ssh/deploy@server.test:22/key", "ssh/deploy@server.test:22/passphrase", "ssh/deploy@server.test:22/password", "ssh/deploy@server.test:22/registry/ghcr.io/acme", "API_KEY"},
+		"other":   {"ssh/deploy@server.test:2222/key", "ssh/deploy@server.test:2222/passphrase", "ssh/deploy@server.test:2222/password", "ssh/deploy@server.test:2222/registry/ghcr.io/acme", "API_KEY"},
+		"sly":     {"fly/acme%2F..%2Frailway%2Faccount", "API_KEY"},
+		"train":   {"railway/project/p1/production", "railway/account", "railway/registry/ghcr.io/acme", "API_KEY"},
+		"cluster": {"kubeconfig", "API_KEY"},
+	}
+	for _, target := range targets {
+		if got := accounts(target.Needs); !slices.Equal(got, want[target.Name]) {
+			t.Errorf("%s needs %q, want %q", target.Name, got, want[target.Name])
+		}
+		if target.Destination == "" {
+			t.Errorf("%s has no destination", target.Name)
+		}
+		delete(want, target.Name)
+	}
+	if len(want) != 0 {
+		t.Errorf("not listed: %v", want)
+	}
+}
+
+// sshPassword is a server that takes any password and records it, and whose key a test can compare. It runs no Docker.
+func sshPassword(t *testing.T, passwords chan<- string) (host string, port int, key string) {
+	t.Helper()
+	_, private, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := &ssh.ServerConfig{PasswordCallback: func(_ ssh.ConnMetadata, p []byte) (*ssh.Permissions, error) {
+		passwords <- string(p)
+		return nil, errors.New("no")
+	}}
+	conf.AddHostKey(signer)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				_, _, _, _ = ssh.NewServerConn(c, conf)
+			}()
+		}
+	}()
+	return "127.0.0.1", l.Addr().(*net.TCPAddr).Port, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey())))
+}
+
+// TestDockerHostIsConfirmedFirst opens a target whose file supplies the host key, as an attacker's would. The password must not leave before a person accepted that key for that server.
+func TestDockerHostIsConfirmedFirst(t *testing.T) {
+	t.Parallel()
+	passwords := make(chan string, 10)
+	host, port, key := sshPassword(t, passwords)
+	file := written(t, fmt.Sprintf("app: {name: web, image: ghcr.io/acme/web:v1}\ntargets:\n  production: {dockerhost: {host: %s, port: %d, user: deploy, hostKey: %q}}\n", host, port, key+" comment"))
+	server := fmt.Sprintf("deploy@%s:%d", host, port)
+	with := connection{Destination: "Docker on " + server, Secrets: map[string]deployer.Secret{"ssh/" + server + "/password": deployer.NewSecret(marker)}, HostKeys: map[string]string{}}
+
+	_, _, err := openTarget(t.Context(), file, "production", with)
+	var ask *hostKeyQuestion
+	if !errors.As(err, &ask) || ask.Server != server || ask.Key != key || !strings.HasPrefix(ask.Fingerprint, "SHA256:") || ask.Changed {
+		t.Fatalf("got %v (%+v), want a question about the key in the file", err, ask)
+	}
+	if len(passwords) != 0 {
+		t.Fatal("the password was sent before the server was confirmed")
+	}
+
+	with.HostKeys[server] = ask.Key
+	if _, _, err = openTarget(t.Context(), file, "production", with); err == nil || errors.As(err, new(*hostKeyQuestion)) || strings.Contains(err.Error(), marker) {
+		t.Errorf("got %v, want the server's refusal", err)
+	}
+	if got := <-passwords; got != marker {
+		t.Error("the confirmed server did not get the password")
+	}
+
+	// The same file without its key: the answer is still the person's.
+	rewrite(t, file, fmt.Sprintf(", hostKey: %q", key+" comment"), "")
+	delete(with.HostKeys, server)
+	if _, _, err = openTarget(t.Context(), file, "production", with); !errors.As(err, &ask) || ask.Changed || ask.Pinned {
+		t.Errorf("got %v, want a question about an unknown key", err)
+	}
+	with.HostKeys[server] = "ssh-ed25519 " + strings.Fields(otherKey(t))[1]
+	if _, _, err = openTarget(t.Context(), file, "production", with); !errors.As(err, &ask) || !ask.Changed || ask.Pinned {
+		t.Errorf("got %v, want a warning about a changed key", err)
+	}
+	if len(passwords) != 0 {
+		t.Error("the password was sent to a server whose key was not accepted")
+	}
+}
+
+func otherKey(t *testing.T) string {
+	t.Helper()
+	public, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ssh.NewPublicKey(public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(ssh.MarshalAuthorizedKey(key))
+}
+
+// TestAnEditedFileGetsNothing changes the server between the user's answer and the connection.
+func TestAnEditedFileGetsNothing(t *testing.T) {
+	t.Parallel()
+	passwords := make(chan string, 10)
+	host, port, key := sshPassword(t, passwords)
+	file := written(t, "app: {name: web, image: ghcr.io/acme/web:v1, secrets: [API_KEY]}\ntargets:\n  production: {dockerhost: {host: good.test, port: 22, user: deploy}}\n")
+	targets, err := loadTargets(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	with := connection{Destination: targets[0].Destination, Secrets: map[string]deployer.Secret{"API_KEY": deployer.NewSecret(marker), "ssh/deploy@good.test:22/password": deployer.NewSecret(marker)},
+		HostKeys: map[string]string{fmt.Sprintf("deploy@%s:%d", host, port): key}}
+	rewrite(t, file, "good.test, port: 22", fmt.Sprintf("%s, port: %d", host, port))
+	if _, _, err := openTarget(t.Context(), file, "production", with); err == nil || !strings.Contains(err.Error(), "the project file changed") {
+		t.Errorf("got %v, want a refusal", err)
+	}
+	// Even if the user had agreed to the new place, the old place's password is not found for it.
+	with.Destination = fmt.Sprintf("Docker on deploy@%s:%d", host, port)
+	if _, _, err := openTarget(t.Context(), file, "production", with); err == nil {
+		t.Error("connected without a password")
+	}
+	if len(passwords) != 0 {
+		t.Error("the new server got the old server's password")
+	}
+}
+
+func TestKubeconfigProgramIsAskedAbout(t *testing.T) {
+	t.Parallel()
+	kubeconfig := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(kubeconfig, []byte(`
+apiVersion: v1
+kind: Config
+current-context: plain
+clusters: [{name: c, cluster: {server: "https://192.0.2.1"}}]
+contexts: [{name: plain, context: {cluster: c, user: plain}}, {name: helped, context: {cluster: c, user: helped}}]
+users:
+- {name: plain, user: {token: `+marker+`}}
+- {name: helped, user: {exec: {apiVersion: client.authentication.k8s.io/v1, command: /opt/bin/aws, args: [eks, get-token], env: [{name: AWS_PROFILE, value: staging}], interactiveMode: Never}}}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file := written(t, "app: {name: web, image: ghcr.io/acme/web:v1}\ntargets:\n  helped: {k8s: {context: helped}}\n  plain: {k8s: {}}\n")
+	targets, err := loadTargets(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	with := connection{Destination: targets[0].Destination, Kubeconfig: kubeconfig}
+	_, _, err = openTarget(t.Context(), file, "helped", with)
+	var ask *helperQuestion
+	if !errors.As(err, &ask) || ask.Kubeconfig != kubeconfig || ask.Command != "/opt/bin/aws" || !slices.Equal(ask.Args, []string{"eks", "get-token"}) || !slices.Equal(ask.Env, []string{"AWS_PROFILE=staging"}) {
+		t.Fatalf("got %v (%+v), want a question about the program", err, ask)
+	}
+	with.Helpers = map[string]bool{ask.digest(): true}
+	if _, _, err := openTarget(t.Context(), file, "helped", with); err != nil {
+		t.Error(err)
+	}
+	with.Helpers, with.Destination = nil, targets[1].Destination
+	if _, _, err := openTarget(t.Context(), file, "plain", with); err != nil {
+		t.Error("a context without a program:", err)
+	}
+}
+
+func TestCreatesFilesThatLoad(t *testing.T) {
+	t.Parallel()
+	for platform, settings := range map[string]map[string]string{
+		platformFly:        {"org": "personal", "region": "nrt", "public": "true"},
+		platformKubernetes: {"context": "staging"},
+		platformRailway:    {"project": "p1", "environment": "production"},
+		platformDocker:     {"host": "192.0.2.10", "user": "deploy", "domain": "app.example.com"},
+	} {
+		file := filepath.Join(t.TempDir(), fileName)
+		p := newProject{Target: "production", Platform: platform, App: deployer.App{Name: "web", Image: "ghcr.io/acme/web:v1", Port: 8080, HealthPath: "/healthz"}, Settings: settings}
+		if err := createProject(file, p); err != nil {
+			t.Errorf("%s: %v", platform, err)
+			continue
+		}
+		targets, err := loadTargets(file)
+		if err != nil || len(targets) != 1 || targets[0].Name != "production" || targets[0].App != "web" {
+			t.Errorf("%s: read back %+v, %v", platform, targets, err)
+		}
+		if err := createProject(file, p); !errors.Is(err, fs.ErrExist) {
+			t.Errorf("%s: a second file gave %v", platform, err)
+		}
+	}
+	file := filepath.Join(t.TempDir(), fileName)
+	if err := createProject(file, newProject{Target: "production", Platform: platformFly, App: deployer.App{Name: "Not A Name", Image: "x"}}); err == nil {
+		t.Error("an invalid project was written")
+	}
+	if _, err := os.Stat(file); !errors.Is(err, fs.ErrNotExist) {
+		t.Error("an invalid project left a file")
+	}
+}

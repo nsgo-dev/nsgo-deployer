@@ -1,0 +1,131 @@
+menuFile: "File"
+menuEdit: "Edit"
+menuView: "View"
+menuWindow: "Window"
+showSidebar: "Show Sidebar"
+toggleSidebar: "Toggle Sidebar"
+resizeSidebar: "Resize Sidebar"
+openProject: "Open Project…"
+newProject: "New Project…"
+open:
+  message: "Open…"
+  description: A button under the list of projects; it picks a project file.
+new:
+  message: "New…"
+  description: A button under the list of projects; it opens the form for a project file.
+pickProject: "Choose an nsgo-deployer.yaml file"
+yamlFiles: "YAML files"
+noProjects: "No projects yet"
+noTarget: "Select a target"
+noTargets:
+  message: "No targets"
+  description: Under a project whose file lists none.
+unreadable: "Cannot be read"
+projectActions:
+  message: "Actions for {project}"
+  description: Names the menu of a project for assistive technology.
+openInEditor: "Open in Editor"
+showInFolder: "Show in Folder"
+reload: "Reload"
+removeProject: "Remove from List"
+projectMissing: "The project file is gone"
+projectBroken: "The project file cannot be read"
+tryAgain: "Try again"
+connection:
+  message: "Connection"
+  description: Names the credentials a target is reached with.
+connecting: "Connecting to {platform}…"
+connectFailed: "Could not connect"
+connect: "Connect"
+connectTo: "Connect to {platform}"
+cancel: "Cancel"
+token: "Access token"
+projectToken: "Project token"
+accountToken: "Account token"
+registryPassword:
+  message: "Password for {account}"
+  description: The account is a user at an image registry, such as acme@ghcr.io.
+orPassword:
+  message: "Or a password"
+  description: In place of the private key; either of the two signs in.
+orPrivateKey: "Or a private key"
+orAccountToken:
+  message: "Or an account token"
+  description: In place of Railway's project token; either of the two signs in.
+orProjectToken: "Or a project token"
+destinationChanged: "This target now deploys somewhere else"
+password: "Password"
+passphrase: "Key passphrase"
+privateKey: "Private key"
+kubeconfig: "Kubeconfig"
+kubeconfigDefault:
+  message: "Default"
+  description: The kubeconfig kubectl uses when none is chosen.
+appSecrets:
+  message: "Secrets for the next deploy"
+  description: Above the names of the app's secrets.
+saved:
+  message: "Saved"
+  description: In place of a credential the secret store holds; it is never shown.
+unchanged:
+  message: "Unchanged"
+  description: In place of a secret of the app; empty keeps the value on the platform.
+optional: "Optional"
+choose: "Choose…"
+clear:
+  message: "Remove"
+  description: Deletes a credential from the secret store.
+noSecretStore: "This computer has no secret store. Credentials are kept until you quit."
+storeFailed: "The secret store did not answer"
+helperTitle: "Allow this program to run?"
+helperDetail: "The kubeconfig signs in with a program. It runs with your user's rights."
+helperCommand: "Command"
+helperArgs: "Arguments"
+helperEnv: "Environment"
+none: "None"
+helperAllow: "Allow and connect"
+helperDeny: "Do not allow"
+helperDenied: "The sign-in program was not allowed to run"
+hostKeyTitle: "Is this your server?"
+hostKeyDetail: "Compare the fingerprint with the one on the server itself, not with the project file."
+hostKeyChangedTitle: "The host key of {host} has changed"
+hostKeyChangedDetail: "The server was reinstalled, or this is another server. Accept the new key only if you know why it changed."
+hostKeyPinnedDetail: "The server does not have the key the project file names. Correct the file only if you know why it changed."
+hostKeyType:
+  message: "Type {server} to accept the new key"
+  description: In an empty field; the button stays off until the text matches.
+fingerprint: "Fingerprint"
+hostKeyAccept: "Accept"
+hostKeyRefuse: "Refuse"
+hostKeyRefused: "The host key was refused"
+formTitle: "New Project"
+formTarget: "Target"
+formApp: "App"
+platform: "Platform"
+targetName: "Name"
+appName: "Name"
+image: "Image"
+port: "Port"
+portInvalid: "The port must be a number from 1 to 65535."
+healthPath: "Health check path"
+organization: "Organization"
+region: "Region"
+publicAddress: "Public address"
+project: "Project ID"
+environment: "Environment"
+context: "Context"
+namespace: "Namespace"
+host: "Server"
+user: "User"
+domain: "Domain"
+folder: "Folder"
+create: "Create"
+createExists: "This folder already has an nsgo-deployer.yaml."
+openExisting: "Open it"
+quitTitle: "A deploy is still running"
+quitDetail: "Quitting stops it. Changes already made stay, and a rollout that started keeps running."
+quit: "Quit"
+keepRunning: "Keep running"
+ok: "OK"
+pickFailed: "Could not open the file"
+fileChanged: "The project file changed"

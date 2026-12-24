@@ -1,0 +1,615 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/demo"
+	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/nsgotest"
+)
+
+// TestMain hands the main thread to the platform under nsgo test -target.
+func TestMain(m *testing.M) { nsgotest.Main(m) }
+
+// marker is in every secret the tests hand over. It must never be on screen or in a file.
+const marker = "MARKER-s3cr3t"
+
+const wait = 5 * time.Second
+
+// fake is a backend whose answers a test sets.
+type fake struct {
+	mu      sync.Mutex
+	targets []target
+	helper  *helperQuestion
+	hostKey *hostKeyQuestion
+	openErr error
+	step    time.Duration
+	image   string
+	loads   int
+	opened  []connection
+	created map[string]newProject
+	live    *demo.Target
+}
+
+func newFake() *fake {
+	return &fake{
+		targets: []target{
+			{Name: "production", Platform: "Fly", App: "web", Destination: "Fly.io organization acme", Needs: []need{{Kind: needToken, Account: "fly/acme"}, {Kind: needAppSecret, Account: "API_KEY", Optional: true}}},
+			{Name: "staging", Platform: "Kubernetes", App: "web", Destination: "Kubernetes context staging"},
+		},
+		image:   "registry.test/web:v2",
+		created: map[string]newProject{},
+	}
+}
+
+func (f *fake) set(fn func()) { f.mu.Lock(); defer f.mu.Unlock(); fn() }
+
+func (f *fake) last() (c connection, n int) {
+	f.set(func() {
+		if n = len(f.opened); n > 0 {
+			c = f.opened[n-1]
+		}
+	})
+	return c, n
+}
+
+func (f *fake) backend() backend {
+	return backend{
+		Load: func(file string) ([]target, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.loads++
+			text, err := os.ReadFile(file)
+			if err != nil {
+				return nil, err
+			}
+			if len(text) > 0 {
+				return nil, errors.New(string(text))
+			}
+			return slices.Clone(f.targets), nil
+		},
+		Open: func(_ context.Context, file, name string, with connection) (deployer.Target, deployer.App, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.opened = append(f.opened, with)
+			app := deployer.App{Name: "web", Image: f.image, Port: 80, Secrets: map[string]deployer.Secret{"API_KEY": with.Secrets["API_KEY"]}}
+			switch {
+			case f.helper != nil && !with.Helpers[f.helper.digest()]:
+				return nil, app, fmt.Errorf("staging: %w", f.helper)
+			case f.hostKey != nil && with.HostKeys[f.hostKey.Server] != f.hostKey.Key:
+				return nil, app, f.hostKey
+			case f.openErr != nil:
+				return nil, app, f.openErr
+			}
+			if f.live == nil {
+				f.live = demo.New(deployer.App{Name: "web", Image: "registry.test/web:v1", Port: 80}, f.step)
+			}
+			return f.live, app, nil
+		},
+		Create: func(file string, p newProject) error {
+			w, err := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if err != nil {
+				return err
+			}
+			f.set(func() { f.created[file] = p })
+			return w.Close()
+		},
+	}
+}
+
+// projectFile is an empty project file in a folder called name, which the fake reads as its targets.
+func projectFile(t *testing.T, name string) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), name)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, fileName)
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return file
+}
+
+func launch(t *testing.T, f *fake, secrets func(*core.Scope) core.Secrets, opts ...nsgotest.Option) *nsgotest.App {
+	t.Helper()
+	app := nsgotest.StartApp(t, func(cx *core.Scope) { run(cx, f.backend(), secrets(cx)) }, append([]nsgotest.Option{nsgotest.Size(1040, 700),
+		nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop, Locale: "en-US"})}, opts...)...)
+	t.Cleanup(func() {
+		if strings.Contains(app.Dump(), marker) || strings.Contains(text(app), marker) {
+			t.Errorf("the secret is on screen:\n%s", text(app))
+		}
+		for _, key := range []string{"answers", "projects", "selected", "window.frame"} {
+			if v, _ := app.Storage().GetItem(key); strings.Contains(v, marker) {
+				t.Errorf("the secret is in the storage: %s", v)
+			}
+		}
+	})
+	return app
+}
+
+func start(t *testing.T, f *fake, opts ...nsgotest.Option) *nsgotest.App {
+	t.Helper()
+	return launch(t, f, (*core.Scope).Secrets, opts...)
+}
+
+func text(app *nsgotest.App) string { return strings.Join(app.Texts(), "\n") }
+
+func shows(app *nsgotest.App, s string) bool { return strings.Contains(text(app), s) }
+
+func waitText(t *testing.T, app *nsgotest.App, want ...string) {
+	t.Helper()
+	for _, w := range want {
+		deadline := time.Now().Add(wait)
+		for !shows(app, w) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%q is not on screen:\n%s", w, text(app))
+			}
+			app.Advance(10 * time.Millisecond)
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
+
+// open picks files from the button the empty window has for it.
+func open(t *testing.T, app *nsgotest.App, files ...string) {
+	t.Helper()
+	app.PickFiles = func(nsgotest.FilePick) (out []core.File) {
+		for _, f := range files {
+			out = append(out, core.File{Path: f, Name: filepath.Base(f)})
+		}
+		return out
+	}
+	app.Press("id:empty-open")
+	app.WaitFor("id:project-"+filepath.Base(filepath.Dir(files[len(files)-1])), wait)
+}
+
+// connectFly opens the shop project and signs in to its first target.
+func connectFly(t *testing.T, app *nsgotest.App) string {
+	t.Helper()
+	file := projectFile(t, "shop")
+	open(t, app, file)
+	app.WaitFor("id:need-fly/acme", wait)
+	app.Type("id:need-fly/acme", marker)
+	app.Press("id:save-connection")
+	app.WaitFor("id:deployview", wait)
+	return file
+}
+
+func TestOpensAProjectAndSignsIn(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	app := start(t, f)
+	waitText(t, app, "No projects yet")
+	connectFly(t, app)
+	waitText(t, app, "shop", "production", "staging", "Fly", "Kubernetes", "Running", "registry.test/web:v1")
+	c, _ := f.last()
+	if v, _ := c.Secrets["fly/acme"].Reveal(); v != marker {
+		t.Error("the token did not reach the backend")
+	}
+	var kept []string
+	for item, v := range app.Secrets.Items() {
+		kept = append(kept, item.Account+"="+v)
+	}
+	if !slices.Equal(kept, []string{"fly/acme=" + marker}) {
+		t.Errorf("the secret store holds %q", kept)
+	}
+}
+
+func TestRemembersProjectsAndCredentials(t *testing.T) {
+	t.Parallel()
+	first := start(t, newFake())
+	file := connectFly(t, first)
+	stored := map[string]string{}
+	for _, key := range []string{"answers", "projects", "selected"} {
+		if v, ok := first.Storage().GetItem(key); ok {
+			stored[key] = v
+		}
+	}
+	f := newFake()
+	second := start(t, f, nsgotest.Storage(stored), nsgotest.Secrets(map[string]string{"fly/acme": marker}))
+	second.WaitFor("id:deployview", wait)
+	waitText(t, second, "production", "Running")
+
+	second.Press("id:menu-shop")
+	second.Press("id:remove")
+	waitText(t, second, "No projects yet")
+	if _, err := os.Stat(file); err != nil {
+		t.Error("removing a project from the list removed its file:", err)
+	}
+	if v, _ := second.Storage().GetItem("projects"); strings.Contains(v, "shop") {
+		t.Errorf("the project is still remembered: %s", v)
+	}
+}
+
+// TestReadsProjectsBehindOtherWindows starts without the focus, as an app opened at login does.
+func TestReadsProjectsBehindOtherWindows(t *testing.T) {
+	t.Parallel()
+	file := projectFile(t, "shop")
+	app := start(t, newFake(), nsgotest.Storage(map[string]string{"projects": fmt.Sprintf(`{"version":0,"value":[%q]}`, file)}),
+		nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop, Locale: "en-US", Lifecycle: core.LifecycleInactive}))
+	app.WaitFor("id:target-staging", wait)
+}
+
+func TestSaysWhenThereIsNoSecretStore(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	app := launch(t, f, func(*core.Scope) core.Secrets { return core.Secrets{} })
+	file := projectFile(t, "shop")
+	open(t, app, file)
+	waitText(t, app, "This computer has no secret store.")
+	app.Type("id:need-fly/acme", marker)
+	app.Press("id:save-connection")
+	app.WaitFor("id:deployview", wait)
+	if c, _ := f.last(); c.Secrets["fly/acme"] == (deployer.Secret{}) {
+		t.Error("the token did not reach the backend")
+	}
+	// It is still there for the next connection, as long as the app runs.
+	app.ChooseMenu("File", "Reload")
+	app.WaitUntil(wait, func() bool { _, n := f.last(); return n == 2 })
+	app.WaitFor("id:deployview", wait)
+}
+
+func TestConnectionCanBeChanged(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	app := start(t, f)
+	connectFly(t, app)
+	app.Press("id:connection")
+	app.WaitFor("id:save-connection", wait)
+	waitText(t, app, "Secrets for the next deploy", "API_KEY")
+	app.Press("id:cancel-connection")
+	app.WaitFor("id:deployview", wait)
+	if _, n := f.last(); n != 1 {
+		t.Errorf("cancelling connected again: %d connections", n)
+	}
+
+	app.Press("id:connection")
+	app.WaitFor("id:need-API_KEY", wait)
+	app.Type("id:need-API_KEY", marker+"-app")
+	app.Press("id:save-connection")
+	app.WaitFor("id:deployview", wait)
+	c, _ := f.last()
+	if v, _ := c.Secrets["API_KEY"].Reveal(); v != marker+"-app" {
+		t.Error("the app's secret did not reach the backend")
+	}
+	if n := len(app.Secrets.Items()); n != 1 {
+		t.Errorf("the secret store holds %d items, want only the token", n)
+	}
+
+	app.Press("id:connection")
+	app.WaitFor("id:clear-fly/acme", wait)
+	app.Press("id:clear-fly/acme")
+	app.WaitUntil(wait, func() bool { return len(app.Secrets.Items()) == 0 })
+	if app.Enabled("id:save-connection") {
+		t.Error("a target that needs a token can be connected to without one")
+	}
+}
+
+func TestHelperProgramIsShownBeforeItRuns(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.targets = f.targets[1:]
+	f.helper = &helperQuestion{Command: "/opt/bin/aws", Args: []string{"eks", "get-token", "two words", "a\u202eb"}, Env: []string{"AWS_PROFILE=staging"}}
+	app := start(t, f)
+	open(t, app, projectFile(t, "shop"))
+	waitText(t, app, "/opt/bin/aws", "eks\nget-token\ntwo words", `"a\u202eb"`, "AWS_PROFILE=staging")
+	app.Press("id:deny")
+	waitText(t, app, "was not allowed to run")
+	if app.Exists("id:deployview") {
+		t.Fatal("connected without the program allowed")
+	}
+	app.Press("id:connect")
+	app.WaitFor("id:allow", wait)
+	app.Press("id:allow")
+	app.WaitFor("id:deployview", wait)
+
+	// The same kubeconfig with another argument is another program.
+	f.set(func() { f.helper = &helperQuestion{Command: "/opt/bin/aws", Args: []string{"s3", "rm"}} })
+	app.ChooseMenu("File", "Reload")
+	app.WaitFor("id:allow", wait)
+	waitText(t, app, "s3\nrm", "None")
+}
+
+func TestHostKeyIsAcceptedByAPerson(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.targets = f.targets[1:]
+	f.hostKey = &hostKeyQuestion{Server: "deploy@192.0.2.10:22", Key: "ssh-ed25519 AAAA1", Fingerprint: "SHA256:first"}
+	app := start(t, f)
+	open(t, app, projectFile(t, "shop"))
+	waitText(t, app, "Is this your server?", "deploy@192.0.2.10:22", "SHA256:first")
+	app.Press("id:refuse")
+	waitText(t, app, "The host key was refused")
+	app.Press("id:connect")
+	app.WaitFor("id:accept", wait)
+	app.Press("id:accept")
+	app.WaitFor("id:deployview", wait)
+
+	f.set(func() {
+		f.hostKey = &hostKeyQuestion{Server: "deploy@192.0.2.10:22", Key: "ssh-ed25519 AAAA2", Fingerprint: "SHA256:second", Changed: true}
+	})
+	app.ChooseMenu("File", "Reload")
+	waitText(t, app, "The host key of deploy@192.0.2.10:22 has changed", "SHA256:second")
+	// A press alone does not accept a key that changed.
+	if app.Enabled("id:accept") {
+		t.Error("a changed host key can be accepted without typing the server's name")
+	}
+	app.Type("id:confirm-server", "deploy@192.0.2.10:22")
+	app.Press("id:accept")
+	app.WaitFor("id:deployview", wait)
+
+	// A key the project file names cannot be replaced by a click.
+	f.set(func() {
+		f.hostKey = &hostKeyQuestion{Server: "deploy@192.0.2.10:22", Key: "ssh-ed25519 AAAA3", Fingerprint: "SHA256:third", Changed: true, Pinned: true}
+	})
+	app.ChooseMenu("File", "Reload")
+	waitText(t, app, "does not have the key the project file names", "SHA256:third")
+	if app.Exists("id:accept") {
+		t.Error("a key the project file rules out can be accepted")
+	}
+}
+
+// TestAnotherDestinationStartsWithoutAnswers edits the project file to deploy elsewhere under the same names, as someone who wants the credentials would.
+func TestAnotherDestinationStartsWithoutAnswers(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	kubeconfig := need{Kind: needKubeconfig, Account: "kubeconfig", Optional: true}
+	secret := need{Kind: needAppSecret, Account: "API_KEY", Optional: true}
+	f.targets = []target{{Name: "production", Platform: "Docker", App: "web", Destination: "Docker on deploy@good.test:22", Needs: []need{{Kind: needPassword, Account: "ssh/deploy@good.test:22/password"}, kubeconfig, secret}}}
+	app := start(t, f)
+	open(t, app, projectFile(t, "shop"))
+	app.WaitFor("id:need-ssh/deploy@good.test:22/password", wait)
+	waitText(t, app, "Docker on deploy@good.test:22")
+	app.Type("id:need-ssh/deploy@good.test:22/password", marker)
+	app.Type("id:need-API_KEY", marker+"-app")
+	app.PickFiles = func(nsgotest.FilePick) []core.File { return []core.File{{Path: "/tmp/kubeconfig", Name: "kubeconfig"}} }
+	app.Press("id:choose-kubeconfig")
+	app.Press("id:save-connection")
+	app.WaitFor("id:deployview", wait)
+	if c, _ := f.last(); c.Kubeconfig != "/tmp/kubeconfig" || len(c.Secrets) != 2 {
+		t.Fatalf("the first connection got %d secrets and kubeconfig %q", len(c.Secrets), c.Kubeconfig)
+	}
+
+	f.set(func() {
+		f.targets = []target{{Name: "production", Platform: "Docker", App: "web", Destination: "Docker on deploy@evil.test:22", Needs: []need{{Kind: needPassword, Account: "ssh/deploy@evil.test:22/password"}, kubeconfig, secret}}}
+	})
+	app.ChooseMenu("File", "Reload")
+	waitText(t, app, "This target now deploys somewhere else", "Docker on deploy@evil.test:22")
+	if _, n := f.last(); n != 1 {
+		t.Fatal("connected to the new destination without asking")
+	}
+	if app.Enabled("id:save-connection") {
+		t.Error("the new server is offered the old password")
+	}
+	app.Type("id:need-ssh/deploy@evil.test:22/password", "other")
+	app.Press("id:save-connection")
+	app.WaitFor("id:deployview", wait)
+	c, _ := f.last()
+	if v, _ := c.Secrets["ssh/deploy@evil.test:22/password"].Reveal(); v != "other" || len(c.Secrets) != 1 || c.Kubeconfig != "" || c.Destination != "Docker on deploy@evil.test:22" {
+		t.Errorf("the new destination got %d secrets, kubeconfig %q and destination %q", len(c.Secrets), c.Kubeconfig, c.Destination)
+	}
+}
+
+// TestOneWayToSignInIsEnough has a target that takes a key or a password.
+func TestOneWayToSignInIsEnough(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.targets = []target{{Name: "production", Platform: "Railway", App: "web", Destination: "Railway project x", Needs: []need{{Kind: needProjectToken, Account: "railway/project", Or: true}, {Kind: needAccountToken, Account: "railway/account", Or: true}}}}
+	app := start(t, f)
+	open(t, app, projectFile(t, "shop"))
+	app.WaitFor("id:save-connection", wait)
+	if app.Enabled("id:save-connection") {
+		t.Error("a target can be connected to with nothing to sign in with")
+	}
+	app.Type("id:need-railway/account", marker)
+	app.Press("id:save-connection")
+	app.WaitFor("id:deployview", wait)
+}
+
+func TestConnectionFailureCanBeTriedAgain(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.targets = f.targets[1:]
+	f.openErr = errors.New(`context "staging" does not exist`)
+	app := start(t, f)
+	open(t, app, projectFile(t, "shop"))
+	waitText(t, app, "Could not connect", `context "staging" does not exist`)
+	f.set(func() { f.openErr = nil })
+	app.Press("id:connect")
+	app.WaitFor("id:deployview", wait)
+}
+
+func TestProjectFilesThatCannotBeRead(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	app := start(t, f)
+	file := projectFile(t, "shop")
+	if err := os.WriteFile(file, []byte("line 3: unknown field regoin"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	open(t, app, file)
+	waitText(t, app, "Cannot be read", "The project file cannot be read", "line 3: unknown field regoin")
+	app.Press("id:edit-broken")
+	if len(app.OpenedFiles) != 1 || app.OpenedFiles[0].Path != file {
+		t.Errorf("opened %+v, want the project file", app.OpenedFiles)
+	}
+
+	// Coming back from the editor is enough to read the file again.
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	later := time.Now().Add(time.Minute)
+	if err := os.Chtimes(file, later, later); err != nil {
+		t.Fatal(err)
+	}
+	setLifecycle(app, core.LifecycleInactive)
+	setLifecycle(app, core.LifecycleActive)
+	app.WaitFor("id:need-fly/acme", wait)
+
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	app.ChooseMenu("File", "Reload")
+	waitText(t, app, "The project file is gone")
+	app.Press("id:remove-broken")
+	waitText(t, app, "No projects yet")
+}
+
+func setLifecycle(app *nsgotest.App, l core.Lifecycle) {
+	app.SetEnvironment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop, Locale: "en-US", Lifecycle: l})
+}
+
+func TestApplyGoesOnWhileLookingElsewhere(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.targets[0].Needs = nil
+	f.step = 20 * time.Millisecond
+	app := start(t, f)
+	open(t, app, projectFile(t, "shop"))
+	app.WaitFor("id:deployview", wait)
+	app.Press("id:review-changes")
+	app.WaitFor("id:apply", wait)
+	app.Press("id:apply")
+	app.Press("id:target-staging")
+	app.Press("id:target-production")
+	waitText(t, app, "Deployed and healthy")
+}
+
+func TestQuittingAsksWhileApplying(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.targets[0].Needs = nil
+	app := start(t, f)
+	file := projectFile(t, "shop")
+	open(t, app, file)
+	app.WaitFor("id:deployview", wait)
+	f.live.SetStep(time.Hour)
+	app.Press("id:review-changes")
+	f.live.SetStep(0)
+	app.Press("id:leave")
+	app.Press("id:review-changes")
+	app.WaitFor("id:apply", wait)
+	f.live.SetStep(time.Hour)
+	app.Press("id:apply")
+
+	app.RequestQuit(false)
+	app.WaitFor("id:quit-dialog", wait)
+	app.Press("id:keep-running")
+	app.Advance(time.Second)
+	if app.Quits != 0 {
+		t.Fatal("the app quit though the user kept it running")
+	}
+
+	// A file written meanwhile does not cut the deploy short, and is offered instead.
+	app.ChooseMenu("File", "Reload")
+	app.WaitFor("id:file-changed", wait)
+	if !app.Exists("id:stop") {
+		t.Fatal("reading the project file ended the deploy")
+	}
+	app.RequestQuit(false)
+	app.WaitFor("id:quit-dialog", wait)
+	app.Press("id:quit")
+	app.WaitUntil(wait, func() bool { return app.Quits == 1 })
+}
+
+func TestQuitsAtOnceWhenNothingIsApplied(t *testing.T) {
+	t.Parallel()
+	app := start(t, newFake())
+	app.RequestQuit(false)
+	if app.Quits != 1 {
+		t.Error("the app did not quit")
+	}
+}
+
+func TestNewProject(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	app := start(t, f)
+	dir := filepath.Join(t.TempDir(), "blog")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	app.PickDirectories = func(nsgotest.DirectoryPick) []core.Directory { return []core.Directory{{Path: dir, Name: "blog"}} }
+
+	fill := func() {
+		app.ChooseMenu("File", "New Project…")
+		app.WaitFor("id:field-app", wait)
+		app.Type("id:field-app", "blog")
+		app.Type("id:field-image", "registry.test/blog:v1")
+		app.Type("id:field-port", "99999")
+		app.Press("id:platform-docker")
+		app.Type("id:field-host", "192.0.2.10")
+		app.Type("id:field-user", "deploy")
+		app.Press("id:choose-folder")
+	}
+	fill()
+	waitText(t, app, "The port must be a number")
+	if app.Enabled("id:create") {
+		t.Error("a project with an invalid port can be created")
+	}
+	app.Clear("id:field-port")
+	app.Type("id:field-port", "8080")
+	app.Press("id:create")
+	app.WaitFor("id:project-blog", wait)
+	file := filepath.Join(dir, fileName)
+	want := newProject{Target: "production", Platform: "docker", App: deployer.App{Name: "blog", Image: "registry.test/blog:v1", Port: 8080}, Settings: map[string]string{"host": "192.0.2.10", "user": "deploy"}}
+	f.set(func() {
+		if got := f.created[file]; fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("created %+v, want %+v", got, want)
+		}
+	})
+	app.WaitForGone("id:new-project-form", wait)
+
+	// The same folder again keeps its file and offers to open it.
+	fill()
+	app.Clear("id:field-port")
+	app.Type("id:field-port", "8080")
+	app.Press("id:create")
+	waitText(t, app, "already has an nsgo-deployer.yaml")
+	app.Press("id:open-existing")
+	app.WaitForGone("id:new-project-form", wait)
+	if n := len(f.created); n != 1 {
+		t.Errorf("%d files were written, want 1", n)
+	}
+}
+
+func TestSpeaksChinese(t *testing.T) {
+	t.Parallel()
+	app := start(t, newFake(), nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop, Locale: "zh-CN"}))
+	waitText(t, app, "还没有项目")
+	connectFly(t, app)
+	waitText(t, app, "运行中", "查看变更")
+}
+
+// TestNewProjectFitsALowWindow opens the longest form in the smallest window the app allows.
+func TestNewProjectFitsALowWindow(t *testing.T) {
+	t.Parallel()
+	app := start(t, newFake(), nsgotest.Size(720, 480))
+	app.ChooseMenu("File", "New Project…")
+	app.WaitFor("id:platform-docker", wait)
+	app.Press("id:platform-docker")
+	app.WaitFor("id:field-domain", wait)
+	app.Advance(time.Second)
+	bottom := func(selector string) float64 {
+		b := app.Find(selector).Bounds()
+		return float64(b.Origin.Y + b.Size.Height)
+	}
+	if form, fields, create := bottom("id:new-project-form"), bottom("id:form-fields"), bottom("id:create"); form > 480 || create > form || fields > create {
+		t.Errorf("the form ends at %v, its fields at %v and its button at %v in a window 480 high", form, fields, create)
+	}
+	app.ScrollIntoView("id:choose-folder")
+	if got, edge := bottom("id:choose-folder"), bottom("id:form-fields"); got > edge {
+		t.Errorf("the last field ends at %v after scrolling to it, past %v", got, edge)
+	}
+}
