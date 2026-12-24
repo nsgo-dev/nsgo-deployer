@@ -121,7 +121,7 @@ func projectFile(t *testing.T, name string) string {
 	return file
 }
 
-func launch(t *testing.T, f *fake, secrets func(*core.Scope) core.Secrets, opts ...nsgotest.Option) *nsgotest.App {
+func launch(t *testing.T, f *fake, secrets func(*core.Scope) secretStore, opts ...nsgotest.Option) *nsgotest.App {
 	t.Helper()
 	app := nsgotest.StartApp(t, func(cx *core.Scope) { run(cx, f.backend(), secrets(cx)) }, append([]nsgotest.Option{nsgotest.Size(1040, 700),
 		nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop, Locale: "en-US"})}, opts...)...)
@@ -140,7 +140,41 @@ func launch(t *testing.T, f *fake, secrets func(*core.Scope) core.Secrets, opts 
 
 func start(t *testing.T, f *fake, opts ...nsgotest.Option) *nsgotest.App {
 	t.Helper()
-	return launch(t, f, (*core.Scope).Secrets, opts...)
+	return launch(t, f, func(cx *core.Scope) secretStore { return cx.Secrets() }, opts...)
+}
+
+// slowStore is a secret store that a test can take away or make wait, as a keychain does until the user unlocks it.
+type slowStore struct {
+	core.Secrets
+	mu     sync.Mutex
+	away   bool
+	locked chan struct{} // closed to unlock
+	reads  int
+}
+
+func (s *slowStore) set(fn func()) { s.mu.Lock(); defer s.mu.Unlock(); fn() }
+
+func (s *slowStore) Get(account string) (string, bool, error) {
+	var locked chan struct{}
+	var away bool
+	s.set(func() { locked, away = s.locked, s.away })
+	if locked != nil {
+		<-locked
+	}
+	defer s.set(func() { s.reads++ })
+	if away {
+		return "", false, core.ErrSecretsUnavailable
+	}
+	return s.Secrets.Get(account)
+}
+
+func (s *slowStore) Set(account, value string) error {
+	var away bool
+	s.set(func() { away = s.away })
+	if away {
+		return core.ErrSecretsUnavailable
+	}
+	return s.Secrets.Set(account, value)
 }
 
 func text(app *nsgotest.App) string { return strings.Join(app.Texts(), "\n") }
@@ -244,7 +278,7 @@ func TestReadsProjectsBehindOtherWindows(t *testing.T) {
 func TestSaysWhenThereIsNoSecretStore(t *testing.T) {
 	t.Parallel()
 	f := newFake()
-	app := launch(t, f, func(*core.Scope) core.Secrets { return core.Secrets{} })
+	app := launch(t, f, func(*core.Scope) secretStore { return core.Secrets{} })
 	file := projectFile(t, "shop")
 	open(t, app, file)
 	waitText(t, app, "This computer has no secret store.")
@@ -611,5 +645,58 @@ func TestNewProjectFitsALowWindow(t *testing.T) {
 	app.ScrollIntoView("id:choose-folder")
 	if got, edge := bottom("id:choose-folder"), bottom("id:form-fields"); got > edge {
 		t.Errorf("the last field ends at %v after scrolling to it, past %v", got, edge)
+	}
+}
+
+// TestCredentialsDoNotCoverAnApply asks for the credentials while the secret store is locked, and starts a deploy before it answers.
+func TestCredentialsDoNotCoverAnApply(t *testing.T) {
+	t.Parallel()
+	f, store := newFake(), &slowStore{}
+	app := launch(t, f, func(cx *core.Scope) secretStore { store.Secrets = cx.Secrets(); return store })
+	connectFly(t, app)
+	locked, reads := make(chan struct{}), 0
+	store.set(func() { store.locked, reads = locked, store.reads })
+	app.Press("id:connection")
+	app.Press("id:review-changes")
+	app.WaitFor("id:apply", wait)
+	f.live.SetStep(time.Hour)
+	app.Press("id:apply")
+	app.WaitFor("id:stop", wait)
+
+	close(locked)
+	app.WaitUntil(wait, func() bool {
+		done := false
+		store.set(func() { done = store.reads > reads })
+		return done
+	})
+	for range 20 {
+		time.Sleep(time.Millisecond)
+		app.Advance(10 * time.Millisecond)
+	}
+	if app.Exists("id:save-connection") || !app.Exists("id:stop") {
+		t.Fatal("the credentials cover a running deploy, and saving them ends it")
+	}
+	app.RequestQuit(false)
+	app.WaitFor("id:quit-dialog", wait)
+	if app.Quits != 0 {
+		t.Error("the app quit in the middle of a deploy")
+	}
+}
+
+// TestSavedCredentialReplacesTheOneInMemory signs in while the secret store is away, and again once it is back.
+func TestSavedCredentialReplacesTheOneInMemory(t *testing.T) {
+	t.Parallel()
+	f, store := newFake(), &slowStore{away: true}
+	app := launch(t, f, func(cx *core.Scope) secretStore { store.Secrets = cx.Secrets(); return store })
+	connectFly(t, app)
+	store.set(func() { store.away = false })
+	app.Press("id:connection")
+	app.WaitFor("id:need-fly/acme", wait)
+	app.Type("id:need-fly/acme", marker+"-new")
+	app.Press("id:save-connection")
+	app.WaitUntil(wait, func() bool { _, n := f.last(); return n == 2 })
+	c, _ := f.last()
+	if v, _ := c.Secrets["fly/acme"].Reveal(); v != marker+"-new" {
+		t.Error("the platform got the old token after a new one was saved")
 	}
 }

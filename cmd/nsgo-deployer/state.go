@@ -16,11 +16,18 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 )
 
+// secretStore is where credentials are kept: the system's, as core.Secrets reaches it. Its functions may wait for the user to unlock it, so they are called away from the engine's goroutine.
+type secretStore interface {
+	Get(account string) (value string, ok bool, err error)
+	Set(account, value string) error
+	Delete(account string) error
+}
+
 // app is what the window shows. Its methods belong to the engine's goroutine.
 type app struct {
 	cx       *core.Scope
 	backend  backend
-	secrets  core.Secrets
+	secrets  secretStore
 	projects *core.Signal[[]*project]
 	selected *core.Signal[string]       // a session's id, or a project's
 	noStore  *core.Signal[bool]         // the system keeps no secrets
@@ -92,7 +99,7 @@ type sessionView struct {
 	phase   phase
 	saved   map[string]bool // asking: the credentials there already, by account
 	moved   bool            // asking: the file names another destination than when the user answered
-	back    *sessionView    // asking: what cancelling returns to
+	back    *sessionView    // what the credentials cover, and cancelling returns to
 	err     error           // refused and broken
 	helper  *helperQuestion
 	hostKey *hostKeyQuestion
@@ -131,13 +138,13 @@ func (s *session) show(v sessionView) { s.view.Set(v) }
 // applying reports whether a plan is being applied; the caller follows it.
 func (s *session) applying() bool {
 	v := s.view.Get()
-	for v.phase == asking && v.back != nil {
+	for v.back != nil {
 		v = *v.back
 	}
 	return v.model != nil && v.model.Applying()
 }
 
-func newApp(cx *core.Scope, b backend, secrets core.Secrets) *app {
+func newApp(cx *core.Scope, b backend, secrets secretStore) *app {
 	a := &app{
 		cx: cx, backend: b, secrets: secrets, memory: map[string]deployer.Secret{},
 		keptStored:  core.NewPersisted(cx, "answers", kept{}, core.PersistOptions{}),
@@ -460,10 +467,6 @@ func (s *session) accept(q *hostKeyQuestion) {
 
 // ask shows the credentials to change them. The connection stays until they are saved.
 func (s *session) ask() {
-	back := s.view.GetUntracked()
-	if back.phase == asking {
-		return
-	}
 	store, memory := s.a.secrets, map[string]bool{}
 	for _, n := range s.target.Needs {
 		if _, ok := s.a.memory[s.memoryKey(n)]; ok {
@@ -484,7 +487,14 @@ func (s *session) ask() {
 				memory[n.Account] = true
 			}
 		}
-		cx.Post(func() { s.show(sessionView{phase: asking, saved: memory, back: &back}) })
+		cx.Post(func() {
+			// The store can take long to answer, and the user may have gone on: the credentials must not cover a plan being applied, as saving them ends the connection.
+			back := s.view.GetUntracked()
+			if back.phase == asking || core.Untracked(cx, s.applying) {
+				return
+			}
+			s.show(sessionView{phase: asking, saved: memory, back: &back})
+		})
 	}()
 }
 
@@ -509,12 +519,15 @@ func (s *session) forget(n need) {
 // save keeps what the user typed, by account, and connects with it. Fields left empty keep what was there.
 func (s *session) save(typed map[string]string, kubeconfig string) {
 	a := s.a
+	if core.Untracked(a.cx, s.applying) {
+		return
+	}
 	if kubeconfig != a.kept.Kubeconfigs[s.place()] {
 		a.kept.Kubeconfigs[s.place()] = kubeconfig
 		a.keep()
 	}
 	cx, store := s.cx, a.secrets
-	s.show(sessionView{phase: connecting})
+	s.show(sessionView{phase: connecting, back: s.view.GetUntracked().back})
 	values := map[need]string{}
 	for _, n := range s.target.Needs {
 		if v := typed[n.Account]; v == "" {
@@ -526,21 +539,18 @@ func (s *session) save(typed map[string]string, kubeconfig string) {
 		}
 	}
 	go func() {
-		unkept := map[need]string{}
 		for n, v := range values {
-			err := store.Set(n.Account, v)
-			if errors.Is(err, core.ErrSecretsUnavailable) {
-				unkept[n] = v
-			} else if err != nil {
+			switch err := store.Set(n.Account, v); {
+			case err == nil:
+				// One held since the store was away would win over the one just saved.
+				a.cx.Post(func() { delete(a.memory, s.memoryKey(n)) })
+			case errors.Is(err, core.ErrSecretsUnavailable):
+				a.cx.Post(func() { a.memory[s.memoryKey(n)] = deployer.NewSecret(v) })
+			default:
 				cx.Post(func() { s.show(sessionView{phase: broken, err: storeError{err}}) })
 				return
 			}
 		}
-		cx.Post(func() {
-			for n, v := range unkept {
-				a.memory[s.memoryKey(n)] = deployer.NewSecret(v)
-			}
-			s.connect()
-		})
+		cx.Post(s.connect)
 	}()
 }
