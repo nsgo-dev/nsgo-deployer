@@ -20,6 +20,8 @@ const (
 	healthTimeout = 5 * time.Minute
 	// steady is how long a Machine without a health check has to stay up, the same ten seconds flyctl watches for.
 	steady = 10 * time.Second
+	// eventMetadata is an event that has the status "started" without being a start.
+	eventMetadata = "metadata_update"
 	// maxStart covers a check's grace period, interval and timeout when the config does not name them.
 	maxStart = 30 * time.Second
 )
@@ -42,6 +44,26 @@ func passing(m *machine) (n int, problems []string) {
 func ready(m *machine) bool {
 	n, problems := passing(m)
 	return m.State == "started" && len(problems) == 0 && n >= len(checks(m.Config))
+}
+
+// justMarked reports whether a started Machine only lacks check results because its metadata was edited, as markHealthy does after a rollout. Fly then shows every check as a warning for about 25 seconds, with the very time of the edit, and brings the old results back. The release must be known to have worked, so this never makes a new one healthy.
+func justMarked(m *machine) bool {
+	release := m.meta(metaRelease)
+	if m.State != "started" || release == "" || len(m.Checks) == 0 || !contains(recorded[[]string](m.Config, metaHealthy), release) {
+		return false
+	}
+	edited := map[int64]bool{}
+	for _, e := range m.Events {
+		if e != nil && e.Type == eventMetadata {
+			edited[e.Timestamp] = true
+		}
+	}
+	for _, c := range m.Checks {
+		if c.Status != fly.Passing && (c.Status != fly.Warning || c.UpdatedAt == nil || !edited[c.UpdatedAt.UnixMilli()]) {
+			return false
+		}
+	}
+	return true
 }
 
 // crash returns the last exit the Machine was not asked for, among the few recent events Fly sends along.
@@ -71,7 +93,7 @@ func describeExit(x *fly.MachineExitEvent) string {
 
 func lastStart(m *machine) (at time.Time, id string) {
 	for _, e := range m.Events {
-		if e != nil && e.Status == "started" && e.Time().After(at) {
+		if e != nil && e.Type != eventMetadata && e.Status == "started" && e.Time().After(at) {
 			at, id = e.Time(), e.ID
 		}
 	}
@@ -252,7 +274,7 @@ func (w *watch) unhealthy(ctx context.Context, reason string) error {
 			text += "; " + p
 		}
 	}
-	if lines := w.j.t.tail(ctx, w.j.app, w.st.machine.ID); len(lines) > 0 {
+	if lines := w.j.t.tail(ctx, w.j.app, w.st.machine); len(lines) > 0 {
 		text += "\nlast log lines:\n" + strings.Join(lines, "\n")
 	}
 	return fmt.Errorf("%w: %w", deployer.ErrUnhealthy, errors.New(text))

@@ -1107,6 +1107,25 @@ func TestUnhealthy(t *testing.T) {
 	}
 }
 
+// TestLastLinesAreOfThisDeploy fails twice in a row for different reasons. Fly keeps the lines of both, and sends the oldest first.
+func TestLastLinesAreOfThisDeploy(t *testing.T) {
+	inBoth(t, func(t *testing.T, f *fake) {
+		f.push("example/web:bad", "crash")
+		target, _ := f.target(nil)
+		for _, greeting := range []string{"one", "two"} {
+			app := web(func(a *deployer.App) { a.Image, a.Env["GREETING"] = "example/web:bad", greeting })
+			err := mustPlan(t, target, app).Apply(t.Context(), nil)
+			wantError(t, err, deployer.ErrUnhealthy, "started "+greeting)
+			if n := strings.Count(err.Error(), "panic: no config"); n < 2 {
+				t.Errorf("the lines have %d of the crashes: %v", n, err)
+			}
+			if greeting == "two" && strings.Contains(err.Error(), "started one") {
+				t.Errorf("the lines are of the deploy before: %v", err)
+			}
+		}
+	})
+}
+
 // TestFirstMachineFails checks that a broken first deploy stops after one Machine.
 func TestFirstMachineFails(t *testing.T) {
 	inBoth(t, func(t *testing.T, f *fake) {

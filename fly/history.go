@@ -92,8 +92,9 @@ func (t *Target) status(ctx context.Context, app string) (st deployer.Status, er
 			case stopped:
 				busy++
 				problem("is still running")
-			case ready(m):
+			case ready(m), justMarked(m):
 				st.Ready++
+				failing = nil
 			case len(failing) > 0 && time.Since(at) > maxStart:
 				broken++
 			default:
