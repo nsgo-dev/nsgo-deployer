@@ -1,7 +1,6 @@
 package dockerhost
 
 import (
-	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -511,11 +510,21 @@ func (b *builder) resolve(ctx context.Context, old release, want *release) error
 	return nil
 }
 
+const dockerHub = "docker.io"
+
+// registryName gives every spelling of a registry the same name. Docker Hub has several, and the project package accepts them all.
+func registryName(server string) string {
+	switch server = strings.ToLower(server); server {
+	case "", "index.docker.io", "registry-1.docker.io":
+		return dockerHub
+	}
+	return server
+}
+
 // registryAuth returns the login for the registry of an image, and nothing for any other registry.
 func (t *Target) registryAuth(named reference.Named) (string, error) {
-	const hub = "docker.io"
 	r, server := t.cfg.Registry, reference.Domain(named)
-	if r == nil || server != cmp.Or(r.Server, hub) {
+	if r == nil || registryName(server) != registryName(r.Server) {
 		return "", nil
 	}
 	password, ok := r.Password.Reveal()
@@ -523,7 +532,7 @@ func (t *Target) registryAuth(named reference.Named) (string, error) {
 		return "", nil
 	}
 	auth := registry.AuthConfig{Username: r.Username, Password: password}
-	if server != hub {
+	if registryName(server) != dockerHub {
 		auth.ServerAddress = server
 	}
 	return authconfig.Encode(auth)

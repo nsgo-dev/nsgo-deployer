@@ -256,8 +256,8 @@ func (r *run) start(ctx context.Context, c replica) error {
 func (r *run) wait(ctx context.Context, names []string, rel release, fresh bool) error {
 	r.say("waiting until " + strings.Join(names, ", ") + " is healthy")
 	deadline := time.Now().Add(r.t.timeout)
-	// One good answer to GET /, or a worker that runs, says little: many programs fail a moment later. So unless there is a real health check, all of them must go on for a while without a restart. This is measured by our own clock, because the server's may differ.
-	settling := fresh && rel.HealthPath == ""
+	// One good answer to GET /, or a worker that runs, says little: many programs fail a moment later. So unless there is a real health check, all of them must go on for a while without a restart. A container that has crashed before, or that did not work a moment ago, is watched in the same way, because one look may fall between two crashes. This is measured by our own clock, because the server's may differ.
+	settling := fresh
 	var steady time.Time
 	var starts string
 	restarts := map[string]int{} // by name, when we first looked; the count goes back to the start of the container's life
@@ -273,6 +273,7 @@ func (r *run) wait(ctx context.Context, names []string, rel release, fresh bool)
 				return err
 			}
 			now += res.Container.State.StartedAt + " "
+			settling = settling || res.Container.RestartCount > 0
 			if _, seen := restarts[name]; !seen {
 				restarts[name] = res.Container.RestartCount
 			}
@@ -289,8 +290,8 @@ func (r *run) wait(ctx context.Context, names []string, rel release, fresh bool)
 		}
 		switch {
 		case waiting != nil:
-			starts = ""
-		case !settling:
+			starts, settling = "", true
+		case !settling || rel.HealthPath != "":
 			return nil
 		case now != starts:
 			starts, steady = now, time.Now()
