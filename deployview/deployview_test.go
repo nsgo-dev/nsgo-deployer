@@ -608,3 +608,20 @@ func TestImportsNoPlatform(t *testing.T) {
 		}
 	}
 }
+
+// TestLongValuesStayInThePlan shows a digest, longer than a line, in a window as narrow as the app allows.
+func TestLongValuesStayInThePlan(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	digest := "registry.test/web@sha256:" + strings.Repeat("0123456789abcdef", 4)
+	f.changes = []deployer.Change{{Action: deployer.Update, Resource: "Deployment/web", Fields: []deployer.FieldChange{{Path: "spec.image", Old: "registry.test/web:v3", New: digest}}}}
+	app := start(t, f, nsgotest.Size(458, 480))
+	openPlan(t, app)
+	card, value := app.Find("id:change-Deployment/web").Bounds(), app.Find("id:value-spec.image").Bounds()
+	if end, edge := value.Origin.X+value.Size.Width, card.Origin.X+card.Size.Width; end > edge {
+		t.Errorf("the value ends at %v, past the plan's edge at %v", end, edge)
+	}
+	if value.Size.Height < 30 {
+		t.Errorf("the value is %v high, too low to show %d characters", value.Size.Height, len(digest))
+	}
+}

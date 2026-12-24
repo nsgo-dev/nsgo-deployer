@@ -203,7 +203,7 @@ func (v *view) field(f deployer.FieldChange) core.Node {
 	default:
 		spans = []core.Span{old, arrow, {Content: after}}
 	}
-	value := []core.Node{core.Text{Spans: spans, Style: ui.TypeCode, StyleFunc: ui.Colored(v.colors.Text), Selectable: core.SelectableOn}}
+	value := []core.Node{core.Text{Spans: spans, TestID: "value-" + f.Path, Style: ui.TypeCode.Merge(core.Style{FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}), StyleFunc: ui.Colored(v.colors.Text), Selectable: core.SelectableOn}}
 	if f.Drift {
 		value = append(value, ui.Badge{Text: v.msgs.Drift(), Variant: ui.BadgeWarn})
 	}

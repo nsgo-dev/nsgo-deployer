@@ -591,3 +591,25 @@ func TestSpeaksChinese(t *testing.T) {
 	connectFly(t, app)
 	waitText(t, app, "运行中", "查看变更")
 }
+
+// TestNewProjectFitsALowWindow opens the longest form in the smallest window the app allows.
+func TestNewProjectFitsALowWindow(t *testing.T) {
+	t.Parallel()
+	app := start(t, newFake(), nsgotest.Size(720, 480))
+	app.ChooseMenu("File", "New Project…")
+	app.WaitFor("id:platform-docker", wait)
+	app.Press("id:platform-docker")
+	app.WaitFor("id:field-domain", wait)
+	app.Advance(time.Second)
+	bottom := func(selector string) float64 {
+		b := app.Find(selector).Bounds()
+		return float64(b.Origin.Y + b.Size.Height)
+	}
+	if form, fields, create := bottom("id:new-project-form"), bottom("id:form-fields"), bottom("id:create"); form > 480 || create > form || fields > create {
+		t.Errorf("the form ends at %v, its fields at %v and its button at %v in a window 480 high", form, fields, create)
+	}
+	app.ScrollIntoView("id:choose-folder")
+	if got, edge := bottom("id:choose-folder"), bottom("id:form-fields"); got > edge {
+		t.Errorf("the last field ends at %v after scrolling to it, past %v", got, edge)
+	}
+}

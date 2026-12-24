@@ -164,7 +164,12 @@ func (v *view) newProject() core.Node {
 			a.form.Set(nil)
 		}
 	}, NoCloseOnBackdropPress: true, Title: m.FormTitle(), TestID: "new-project-form", Style: core.Style{Width: core.Pt(520)},
-		Children: []core.Node{form(v.projectFields)},
+		Children: []core.Node{
+			// Scrolls in a window too low for every field. The room at the sides keeps the focus rings whole, which the scroll's edges would cut.
+			core.Scroll{TestID: "form-fields", Style: core.Style{FlexShrink: core.Shrink(1), MinHeight: core.Pt(0), Margin: core.Edges{Left: -4, Right: -4}}, Children: []core.Node{
+				core.View{Style: core.Style{Padding: core.Edges{Left: 4, Right: 4, Top: 2, Bottom: 2}}, Children: []core.Node{form(v.projectFields)}},
+			}},
+		},
 		Footer: []core.Node{
 			ui.Button{Text: m.Cancel(), Variant: ui.ButtonSecondary, OnPress: func() { a.form.Set(nil) }, TestID: "cancel-create"},
 			form(func(f *projectForm) core.Node {
