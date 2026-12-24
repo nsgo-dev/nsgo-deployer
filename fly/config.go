@@ -355,7 +355,7 @@ func mayStop(cfg map[string]any) bool {
 	})
 }
 
-// comparable returns cfg in the one spelling used to compare and show it: without our records, without empty values Fly may add or leave out, and with one form of each duration and autostop value. autostart is kept when false, because leaving it out means true.
+// comparable returns cfg in the one spelling used to compare and show it: without our records, without empty values Fly may add or leave out or what it knows about a mounted volume, and with one form of each duration and autostop value. autostart is kept when false, because leaving it out means true.
 func comparable(cfg map[string]any) map[string]any {
 	var walk func(key string, v any) any
 	walk = func(key string, v any) any {
@@ -389,6 +389,14 @@ func comparable(cfg map[string]any) map[string]any {
 		return v
 	}
 	out, _ := walk("", cfg).(map[string]any)
+	// Fly writes these about the volume into the config; they set nothing.
+	for _, m := range objects(out["mounts"]) {
+		if m["volume"] != nil {
+			delete(m, "name")
+			delete(m, "encrypted")
+			delete(m, "size_gb")
+		}
+	}
 	if meta, ok := out["metadata"].(map[string]any); ok {
 		meta = maps.Clone(meta)
 		for _, k := range recordKeys {

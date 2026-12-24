@@ -470,6 +470,11 @@ func (f *fake) showMachine(m *fakeMachine, cfg map[string]any, digest string) ma
 // showConfig returns the config "as provided when it was created or last updated" [spec]. With normalised it is what fly-go's own types would print, in case Fly passes configs through them: [go] machine_types.go has init, force_instance_key and autostop without omitempty or with a marshaller of their own.
 func (f *fake) showConfig(cfg map[string]any) map[string]any {
 	out, _ := clone(cfg)
+	for _, m := range objects(out["mounts"]) {
+		if m["volume"] != nil {
+			m["name"], m["encrypted"], m["size_gb"] = "data", true, 1. // [live]
+		}
+	}
 	if !f.normalised {
 		return out
 	}

@@ -83,6 +83,19 @@ func crash(m *machine) (event *fly.MachineEvent, exit *fly.MachineExitEvent) {
 	return event, exit
 }
 
+// looping returns the last exit of a Machine that keeps ending and being started again, or nil. Between two exits such a Machine is starting, or started like any other, so without a health check it has to stay up for a while before it counts as over it.
+func looping(m *machine) *fly.MachineExitEvent {
+	event, exit := crash(m)
+	// flyctl's rule for a crash loop.
+	if event == nil || !exit.Restarting || event.Request.RestartCount < 2 {
+		return nil
+	}
+	if at, _ := lastStart(m); ready(m) && (len(checks(m.Config)) > 0 || time.Since(at) >= steady) {
+		return nil
+	}
+	return exit
+}
+
 func describeExit(x *fly.MachineExitEvent) string {
 	s := fmt.Sprintf("the container exited with code %d", x.ExitCode)
 	if x.OOMKilled {
