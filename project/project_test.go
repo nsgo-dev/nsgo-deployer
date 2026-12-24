@@ -1,6 +1,8 @@
 package project
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -111,12 +113,51 @@ func TestDestination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range map[string]string{
-		"box": "Docker on deploy@box.example.com:22", "production": "Fly.io organization personal, region nrt", "staging": "Kubernetes context kind-dev, namespace web",
-	} {
-		if got := f.Targets[name].Destination(); got != want {
+	for name, want := range map[string]string{"box": "Docker on deploy@box.example.com:22", "production": "Fly.io organization personal, region nrt"} {
+		opened, _, err := f.Open(name, Credentials{FlyToken: deployer.NewSecret("token"), SSHPassword: deployer.NewSecret("p"), SSHHost: "box.example.com"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := f.Targets[name].Destination(opened); got != want {
 			t.Errorf("%s: %q", name, got)
 		}
+	}
+}
+
+// A target without a context follows the kubeconfig. What a person confirms has to name the cluster the target is really bound to, also after the current context has moved on.
+func TestDestinationNamesTheRealCluster(t *testing.T) {
+	f, err := Parse([]byte("app: {name: web, image: nginx}\ntargets: {t: {k8s: {}}}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "config")
+	use := func(context string) {
+		config := `{apiVersion: v1, kind: Config, current-context: ` + context + `, users: [{name: u, user: {token: hidden-token}}],
+clusters: [{name: s, cluster: {server: "https://staging.invalid"}}, {name: p, cluster: {server: "https://production.invalid"}}],
+contexts: [{name: staging, context: {cluster: s, user: u, namespace: shop}}, {name: production, context: {cluster: p, user: u}}]}`
+		if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open := func() deployer.Target {
+		opened, _, err := f.Open("t", Credentials{Kubeconfig: path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return opened
+	}
+	if got := f.Targets["t"].Destination(nil); got != "the current Kubernetes context, its default namespace" {
+		t.Errorf("unopened it says %q", got)
+	}
+	use("staging")
+	first := open()
+	use("production")
+	const staging, production = "Kubernetes context staging at https://staging.invalid, namespace shop", "Kubernetes context production at https://production.invalid, namespace default"
+	if got := f.Targets["t"].Destination(first); got != staging {
+		t.Errorf("the open target says %q", got)
+	}
+	if got := f.Targets["t"].Destination(open()); got != production {
+		t.Errorf("opened again it says %q", got)
 	}
 }
 

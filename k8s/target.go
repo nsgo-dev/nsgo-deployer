@@ -4,12 +4,14 @@
 package k8s
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -65,11 +67,12 @@ type Config struct {
 
 // Target deploys to one namespace of one cluster. Each caller needs to read and write Deployments, Services and Secrets and to read Pods, ReplicaSets and Events there.
 type Target struct {
-	cfg       Config
-	namespace string
-	client    dynamic.Interface
-	core      *rest.RESTClient // only for logs, which are not objects
-	private   []string         // credentials from the configuration, removed from all output
+	context, server string // for Destination
+	cfg             Config
+	namespace       string
+	client          dynamic.Interface
+	core            *rest.RESTClient // only for logs, which are not objects
+	private         []string         // credentials from the configuration, removed from all output
 
 	poll time.Duration
 	// grace is how long a container may be in trouble before the release counts as failed. One failed pull or crash often fixes itself.
@@ -101,11 +104,11 @@ func New(cfg Config) (*Target, error) {
 		}
 		t.private = envValues(patch)
 	}
-	conn, namespace, err := connect(cfg)
+	conn, context, namespace, err := connect(cfg)
 	if err != nil {
 		return nil, err
 	}
-	t.namespace = namespace
+	t.namespace, t.context, t.server = namespace, context, conn.Host
 	t.private = append(t.private, conn.BearerToken, conn.Password)
 	if t.client, err = dynamic.NewForConfig(conn); err != nil {
 		return nil, err
@@ -122,8 +125,22 @@ func New(cfg Config) (*Target, error) {
 	return t, nil
 }
 
-func connect(cfg Config) (*rest.Config, string, error) {
-	conn, namespace := cfg.REST, metav1.NamespaceDefault
+// Destination names the cluster and namespace this target is bound to. A Config may leave the context to the kubeconfig, whose current context can move at any time, so this is what to show a person, and not the Config. It makes no request.
+func (t *Target) Destination() string {
+	server := t.server
+	if u, err := url.Parse(server); err == nil && u.User != nil {
+		u.User = nil
+		server = u.String()
+	}
+	if t.context == "" {
+		return fmt.Sprintf("Kubernetes at %s, namespace %s", server, t.namespace)
+	}
+	return fmt.Sprintf("Kubernetes context %s at %s, namespace %s", t.context, server, t.namespace)
+}
+
+// connect also returns the name of the context, which is empty for a caller's own connection and inside a cluster.
+func connect(cfg Config) (conn *rest.Config, context, namespace string, err error) {
+	conn, namespace = cfg.REST, metav1.NamespaceDefault
 	if conn != nil {
 		conn = rest.CopyConfig(conn)
 	} else {
@@ -131,16 +148,20 @@ func connect(cfg Config) (*rest.Config, string, error) {
 		standard := cfg.Kubeconfig == "" || slices.ContainsFunc(rules.Precedence, func(p string) bool { return sameFile(p, cfg.Kubeconfig) })
 		rules.ExplicitPath = cfg.Kubeconfig
 		loader := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, &clientcmd.ConfigOverrides{CurrentContext: cfg.Context})
-		var err error
 		if conn, err = loader.ClientConfig(); err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
 		if namespace, _, err = loader.Namespace(); err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
+		raw, err := loader.RawConfig() // the same reading of the files as above
+		if err != nil {
+			return nil, "", "", err
+		}
+		context = cmp.Or(cfg.Context, raw.CurrentContext)
 		// A helper runs as the user, so a kubeconfig from somewhere else must not start one unasked.
 		if conn.ExecProvider != nil && !standard && !cfg.AllowExec {
-			return nil, "", fmt.Errorf("kubeconfig %s gets its credentials by running the program %q; set AllowExec if you trust this file", cfg.Kubeconfig, conn.ExecProvider.Command)
+			return nil, "", "", fmt.Errorf("kubeconfig %s gets its credentials by running the program %q; set AllowExec if you trust this file", cfg.Kubeconfig, conn.ExecProvider.Command)
 		}
 	}
 	if cfg.Namespace != "" {
@@ -157,7 +178,7 @@ func connect(cfg Config) (*rest.Config, string, error) {
 	if conn.QPS == 0 && conn.RateLimiter == nil {
 		conn.QPS, conn.Burst = 50, 100
 	}
-	return conn, namespace, nil
+	return conn, context, namespace, nil
 }
 
 func sameFile(a, b string) bool {

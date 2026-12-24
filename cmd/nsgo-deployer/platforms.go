@@ -38,7 +38,7 @@ func loadTargets(file string) ([]target, error) {
 	var out []target
 	for _, name := range f.TargetNames() {
 		t := f.Targets[name]
-		out = append(out, target{Name: name, Platform: platformTitle(t), App: f.App.Name, Destination: t.Destination(), Needs: needs(f, t)})
+		out = append(out, target{Name: name, Platform: platformTitle(t), App: f.App.Name, Destination: t.Destination(nil), Needs: needs(f, t)})
 	}
 	return out, nil
 }
@@ -130,7 +130,7 @@ func openTarget(ctx context.Context, file, name string, with connection) (deploy
 		return fail(err)
 	}
 	t := f.Targets[name]
-	if to := t.Destination(); to != with.Destination {
+	if to := t.Destination(nil); to != with.Destination {
 		return fail(fmt.Errorf("the project file changed: %s now deploys to %q", name, to))
 	}
 	creds := projectfile.Credentials{Kubeconfig: with.Kubeconfig, Secret: func(name string) (string, bool) { return with.Secrets[name].Reveal() }}

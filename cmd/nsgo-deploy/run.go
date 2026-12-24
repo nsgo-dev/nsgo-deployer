@@ -36,10 +36,10 @@ var errUsage = errors.New("usage")
 // project is what the commands need from a project file.
 type targets interface {
 	Targets() []string
-	// Destination says in words where the target called name deploys to.
-	Destination(name string) string
 	// Open returns the target called name and the app as it should run there.
 	Open(name string) (deployer.Target, deployer.App, error)
+	// Destination says in words where the opened target called name deploys to.
+	Destination(name string, opened deployer.Target) string
 }
 
 type command struct {
@@ -119,7 +119,7 @@ func (c command) run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	destination := p.Destination(pos[0])
+	destination := p.Destination(pos[0], target)
 	if *image != "" {
 		app.Image = *image
 	}
