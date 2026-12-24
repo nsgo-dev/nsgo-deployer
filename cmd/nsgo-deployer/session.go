@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/nsgo-dev/nsgo-deployer/deployview"
+	"github.com/nsgo-dev/nsgo-deployer/internal/printable"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 	"github.com/nsgo-dev/nsgo/ui"
@@ -36,7 +37,7 @@ func (v *view) session(s *session) core.Node {
 		case askHelper:
 			return v.askHelper(s, sv.helper)
 		case askHostKey:
-			return v.askHostKey(s, sv.hostKey)
+			return hostKeyPage{v, s, sv.hostKey}
 		case refused:
 			title := m.HelperDenied()
 			if sv.hostKey != nil {
@@ -48,7 +49,7 @@ func (v *view) session(s *session) core.Node {
 			if errors.As(sv.err, new(storeError)) {
 				title = m.StoreFailed()
 			}
-			return v.page(v.banner(lucide.CircleX, v.colors.Danger, v.tints.Danger, title, sv.err.Error()), row(8, again(m.TryAgain()), change()))
+			return v.page(v.banner(lucide.CircleX, v.colors.Danger, v.tints.Danger, title, printable.Text(sv.err.Error(), "\n\t")), row(8, again(m.TryAgain()), change()))
 		}
 		return core.View{}
 	})
@@ -78,7 +79,7 @@ func (v *view) unreadable(p *project) core.Node {
 	actions = append(actions,
 		ui.Button{Text: v.msgs.Reload(), Variant: ui.ButtonSecondary, OnPress: func() { v.a.read(p, true) }, TestID: "reload-broken"},
 		ui.Button{Text: v.msgs.RemoveProject(), Variant: ui.ButtonSecondary, OnPress: func() { v.a.remove(p) }, TestID: "remove-broken"})
-	return v.page(v.banner(lucide.CircleX, v.colors.Danger, v.tints.Danger, title, err.Error()), row(8, actions...))
+	return v.page(v.banner(lucide.CircleX, v.colors.Danger, v.tints.Danger, title, printable.Text(err.Error(), "\n\t")), row(8, actions...))
 }
 
 // page is a column of a readable width at the top of the main area.
@@ -145,24 +146,41 @@ func lines(values []string, none string) string {
 func (v *view) askHelper(s *session, q *helperQuestion) core.Node {
 	m := v.msgs
 	return v.page(v.heading(m.HelperTitle(), m.HelperDetail()),
-		v.exact([2]string{m.HelperCommand(), lines([]string{q.Command}, "")}, [2]string{m.HelperArgs(), lines(q.Args, m.None())}, [2]string{m.HelperEnv(), lines(q.Env, m.None())}),
+		v.exact([2]string{m.Kubeconfig(), lines([]string{q.Kubeconfig}, "")}, [2]string{m.HelperCommand(), lines([]string{q.Command}, "")}, [2]string{m.HelperArgs(), lines(q.Args, m.None())}, [2]string{m.HelperEnv(), lines(q.Env, m.None())}),
 		row(8,
 			ui.Button{Text: m.HelperAllow(), OnPress: func() { s.allow(q) }, TestID: "allow"},
 			ui.Button{Text: m.HelperDeny(), Variant: ui.ButtonSecondary, OnPress: func() { s.show(sessionView{phase: refused, helper: q}) }, TestID: "deny"}))
 }
 
-// askHostKey shows a server's fingerprint. A changed key asks for the riskier of the two answers with a danger button.
-func (v *view) askHostKey(s *session, q *hostKeyQuestion) core.Node {
-	m := v.msgs
-	head, accept := v.heading(m.HostKeyTitle(), m.HostKeyDetail(q.Host)), ui.ButtonPrimary
-	if q.Changed {
-		head, accept = v.banner(lucide.TriangleAlert, v.colors.Danger, v.tints.Danger, m.HostKeyChangedTitle(q.Host), m.HostKeyChangedDetail()), ui.ButtonDanger
+// hostKeyPage shows a server's fingerprint to compare with the real one. A key that changed takes more than a press, as it may be the sign of another server in between.
+type hostKeyPage struct {
+	v *view
+	s *session
+	q *hostKeyQuestion
+}
+
+// Render implements core.Node.
+func (h hostKeyPage) Render(cx *core.Scope) core.Node {
+	v, s, q, m := h.v, h.s, h.q, h.v.msgs
+	server := printable.Text(q.Server, "")
+	refuse := ui.Button{Text: m.HostKeyRefuse(), Variant: ui.ButtonSecondary, OnPress: func() { s.show(sessionView{phase: refused, hostKey: q}) }, TestID: "refuse"}
+	fingerprint := v.exact([2]string{m.Host(), server}, [2]string{m.Fingerprint(), printable.Text(q.Fingerprint, "")})
+	if !q.Changed {
+		return v.page(v.heading(m.HostKeyTitle(), m.HostKeyDetail()), fingerprint,
+			row(8, ui.Button{Text: m.HostKeyAccept(), OnPress: func() { s.accept(q) }, TestID: "accept"}, refuse))
 	}
-	return v.page(head,
-		v.exact([2]string{m.Fingerprint(), q.Fingerprint}),
-		row(8,
-			ui.Button{Text: m.HostKeyAccept(), Variant: accept, OnPress: func() { s.accept(q) }, TestID: "accept"},
-			ui.Button{Text: m.HostKeyRefuse(), Variant: ui.ButtonSecondary, OnPress: func() { s.show(sessionView{phase: refused, hostKey: q}) }, TestID: "refuse"}))
+	warning := func(detail string) core.Node {
+		return v.banner(lucide.TriangleAlert, v.colors.Danger, v.tints.Danger, m.HostKeyChangedTitle(server), detail)
+	}
+	if q.Pinned {
+		return v.page(warning(m.HostKeyPinnedDetail()), fingerprint,
+			row(8, ui.Button{Text: m.OpenInEditor(), Variant: ui.ButtonSecondary, OnPress: func() { v.a.edit(s.p) }, TestID: "edit-host-key"}, refuse))
+	}
+	typed := core.NewSignal(cx, "")
+	ask := m.HostKeyType(server)
+	return v.page(warning(m.HostKeyChangedDetail()), fingerprint,
+		ui.Input{Value: typed.Get, OnChange: typed.Set, Placeholder: ask, Label: ask, NoAutoCorrect: true, AutoCapitalize: core.AutoCapitalizeNone, TestID: "confirm-server"},
+		row(8, refuse, ui.Button{Text: m.HostKeyAccept(), Variant: ui.ButtonDanger, Disabled: func() bool { return typed.Get() != server }, OnPress: func() { s.accept(q) }, TestID: "accept"}))
 }
 
 // credentials is where the user supplies what the project file cannot hold. What was typed goes with the page.
@@ -176,7 +194,7 @@ type credentials struct {
 func (c credentials) Render(cx *core.Scope) core.Node {
 	v, s, m := c.v, c.s, c.v.msgs
 	typed := map[string]*core.Signal[string]{}
-	kubeconfig := core.NewSignal(cx, v.a.kept.Kubeconfigs[s.id()])
+	kubeconfig := core.NewSignal(cx, v.a.kept.Kubeconfigs[s.place()])
 	connect := func() {
 		values := map[string]string{}
 		for account, sig := range typed {
@@ -185,12 +203,9 @@ func (c credentials) Render(cx *core.Scope) core.Node {
 		s.save(values, kubeconfig.GetUntracked())
 	}
 	missing := func() bool {
-		for _, n := range s.target.Needs {
-			if sig := typed[n.Account]; sig != nil && !n.Optional && !c.sv.saved[n.Account] && sig.Get() == "" {
-				return true
-			}
-		}
-		return false
+		return lacks(s.target.Needs, func(n need) bool {
+			return c.sv.saved[n.Account] || typed[n.Account] != nil && typed[n.Account].Get() != ""
+		})
 	}
 
 	var platform, app []core.Node
@@ -208,6 +223,8 @@ func (c credentials) Render(cx *core.Scope) core.Node {
 			hint = m.Saved()
 		case n.Kind == needAppSecret:
 			hint = m.Unchanged()
+		case n.Or:
+			hint = m.Either()
 		case n.Optional:
 			hint = m.Optional()
 		}
@@ -215,8 +232,14 @@ func (c credentials) Render(cx *core.Scope) core.Node {
 		switch n.Kind {
 		case needToken:
 			title = m.Token()
+		case needProjectToken:
+			title = m.ProjectToken()
+		case needAccountToken:
+			title = m.AccountToken()
 		case needPassword:
 			title = m.Password()
+		case needRegistry:
+			title = m.RegistryPassword(printable.Text(n.For, ""))
 		case needPassphrase:
 			title = m.Passphrase()
 		case needKeyFile:
@@ -244,10 +267,15 @@ func (c credentials) Render(cx *core.Scope) core.Node {
 		}
 	}
 
-	children := []core.Node{v.heading(m.ConnectTo(s.target.Platform), ""),
+	// The project file chose where the credentials go, so the user sees the place before typing any.
+	children := []core.Node{v.heading(m.ConnectTo(s.target.Platform), printable.Text(s.target.Destination, ""))}
+	if c.sv.moved {
+		children = append(children, v.banner(lucide.TriangleAlert, v.colors.Warn, v.tints.Warn, m.DestinationChanged(), ""))
+	}
+	children = append(children,
 		core.Show{When: v.a.noStore.Get, Then: func(*core.Scope) core.Node {
 			return v.banner(lucide.TriangleAlert, v.colors.Warn, v.tints.Warn, m.NoSecretStore(), "")
-		}}}
+		}})
 	if len(platform) > 0 {
 		children = append(children, core.View{Style: core.Style{Gap: 10}, Children: platform})
 	}
@@ -280,7 +308,7 @@ func (v *view) kubeconfigRow(path *core.Signal[string]) core.Node {
 	return v.formRow(m.Kubeconfig(),
 		v.chosen(func() string {
 			if p := path.Get(); p != "" {
-				return p
+				return printable.Text(p, "")
 			}
 			return m.KubeconfigDefault()
 		}, "kubeconfig"),
@@ -290,7 +318,7 @@ func (v *view) kubeconfigRow(path *core.Signal[string]) core.Node {
 		ui.Button{Text: m.Choose(), Variant: ui.ButtonSecondary, TestID: "choose-kubeconfig", OnPress: func() {
 			v.a.cx.PickFiles(core.PickFilesOptions{Title: m.Kubeconfig()}, func(files []core.File, err error) {
 				if err != nil {
-					v.a.notice.Set(err.Error())
+					v.a.notice.Set(printable.Text(err.Error(), "\n\t"))
 				} else if len(files) > 0 {
 					path.Set(files[0].Path)
 				}
@@ -308,7 +336,7 @@ func (v *view) keyFileRow(cx *core.Scope, title, hint string, n need, content *c
 		ui.Button{Text: v.msgs.Choose(), Variant: ui.ButtonSecondary, TestID: "choose-" + n.Account, OnPress: func() {
 			v.a.cx.PickFiles(core.PickFilesOptions{Title: title}, func(files []core.File, err error) {
 				if err != nil {
-					v.a.notice.Set(err.Error())
+					v.a.notice.Set(printable.Text(err.Error(), "\n\t"))
 					return
 				}
 				if len(files) == 0 {
@@ -319,7 +347,7 @@ func (v *view) keyFileRow(cx *core.Scope, title, hint string, n need, content *c
 					key, err := readKey(file)
 					cx.Post(func() {
 						if err != nil {
-							v.a.notice.Set(err.Error())
+							v.a.notice.Set(printable.Text(err.Error(), "\n\t"))
 							return
 						}
 						content.Set(key)

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/printable"
 	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
@@ -41,6 +42,7 @@ type field struct {
 var platformFields = map[string][]field{
 	platformFly:        {{name: "org", placeholder: "personal"}, {name: "region", placeholder: "nrt"}},
 	platformKubernetes: {{name: "context", optional: true}, {name: "namespace", optional: true}},
+	platformRailway:    {{name: "project"}, {name: "environment", placeholder: "production"}},
 	platformDocker:     {{name: "host"}, {name: "user", placeholder: "root"}, {name: "domain", placeholder: "app.example.com", optional: true}},
 }
 
@@ -80,6 +82,16 @@ func (f *projectForm) port() (int, bool) {
 	return n, err == nil && n > 0 && n < 65536
 }
 
+// canBePublic reports whether the platform can give the app an address, which needs a port to send its visitors to; the caller follows it.
+func (f *projectForm) canBePublic() bool {
+	port, ok := f.port()
+	return ok && port > 0 && offersAddress(f.platform.Get())
+}
+
+func offersAddress(platform string) bool {
+	return platform == platformFly || platform == platformRailway
+}
+
 // complete reports whether every value that is needed is there; the caller follows it.
 func (f *projectForm) complete() bool {
 	if _, ok := f.port(); !ok || f.folder.Get() == "" {
@@ -109,7 +121,7 @@ func (f *projectForm) project() newProject {
 			p.Settings[d.name] = v
 		}
 	}
-	if p.Platform == platformFly && f.public.Get() {
+	if f.canBePublic() && f.public.Get() {
 		p.Settings["public"] = "true"
 	}
 	return p
@@ -165,7 +177,7 @@ func (v *view) projectFields(f *projectForm) core.Node {
 	a, m := v.a, v.msgs
 	titles := map[string]string{
 		fieldTarget: m.TargetName(), fieldApp: m.AppName(), fieldImage: m.Image(), fieldPort: m.Port(), fieldHealth: m.HealthPath(),
-		"org": m.Organization(), "region": m.Region(), "context": m.Context(), "namespace": m.Namespace(), "host": m.Host(), "user": m.User(), "domain": m.Domain(),
+		"org": m.Organization(), "region": m.Region(), "context": m.Context(), "namespace": m.Namespace(), "project": m.Project(), "environment": m.Environment(), "host": m.Host(), "user": m.User(), "domain": m.Domain(),
 	}
 	input := func(d field) core.Node {
 		sig, title := f.fields[d.name], titles[d.name]
@@ -189,7 +201,7 @@ func (v *view) projectFields(f *projectForm) core.Node {
 		group(m.FormTarget(),
 			input(field{name: fieldTarget}),
 			v.formRow(m.Platform(), ui.Tabs[string]{Label: m.Platform(), Value: f.platform.Get, OnChange: f.platform.Set, TestID: "platform", Options: []ui.Option[string]{
-				{Value: platformFly, Label: "Fly", TestID: "platform-fly"}, {Value: platformKubernetes, Label: "Kubernetes", TestID: "platform-kubernetes"}, {Value: platformDocker, Label: "Docker", TestID: "platform-docker"},
+				{Value: platformFly, Label: "Fly", TestID: "platform-fly"}, {Value: platformKubernetes, Label: "Kubernetes", TestID: "platform-kubernetes"}, {Value: platformRailway, Label: "Railway", TestID: "platform-railway"}, {Value: platformDocker, Label: "Docker", TestID: "platform-docker"},
 			}}),
 			core.Dynamic(func(*core.Scope) core.Node {
 				platform := f.platform.Get()
@@ -197,8 +209,8 @@ func (v *view) projectFields(f *projectForm) core.Node {
 				for _, d := range platformFields[platform] {
 					rows = append(rows, input(d))
 				}
-				if platform == platformFly {
-					rows = append(rows, v.formRow(m.PublicAddress(), ui.Switch{Checked: f.public.Get, OnChange: f.public.Set, Label: m.PublicAddress(), TestID: "field-public"}))
+				if offersAddress(platform) {
+					rows = append(rows, v.formRow(m.PublicAddress(), ui.Switch{Checked: func() bool { return f.public.Get() && f.canBePublic() }, Disabled: func() bool { return !f.canBePublic() }, OnChange: f.public.Set, Label: m.PublicAddress(), TestID: "field-public"}))
 				}
 				return core.View{Style: core.Style{Gap: 8}, Children: rows}
 			})),
@@ -227,7 +239,7 @@ func (v *view) projectFields(f *projectForm) core.Node {
 					}}),
 				}}
 			}
-			return v.banner(lucide.CircleX, v.colors.Danger, v.tints.Danger, err.Error(), "")
+			return v.banner(lucide.CircleX, v.colors.Danger, v.tints.Danger, printable.Text(err.Error(), "\n\t"), "")
 		}),
 	}}
 }

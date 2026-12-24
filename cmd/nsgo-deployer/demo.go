@@ -20,13 +20,13 @@ func platforms() backend {
 	live := deployer.App{Name: "web", Image: "ghcr.io/acme/web:2.8.1", Env: map[string]string{"LOG_LEVEL": "debug"}, Port: 8080, HealthPath: "/healthz", Replicas: new(3)}
 	next := deployer.App{Name: "web", Image: "ghcr.io/acme/web:2.9.0", Env: map[string]string{"LOG_LEVEL": "info", "FEATURE_CART": "on"}, Port: 8080, HealthPath: "/healthz", Replicas: new(3)}
 	targets := []target{
-		{Name: "production", Platform: "Fly", App: "web", Needs: []need{{Kind: needToken, Account: "fly/acme"}, {Kind: needAppSecret, Account: "DATABASE_URL", Optional: true}}},
-		{Name: "staging", Platform: "Kubernetes", App: "web", Needs: []need{{Kind: needKubeconfig, Account: "kubeconfig", Optional: true}}},
-		{Name: "office", Platform: "Docker", App: "web", Needs: []need{{Kind: needKeyFile, Account: "ssh/deploy@192.0.2.10/key", Optional: true}, {Kind: needPassword, Account: "ssh/deploy@192.0.2.10/password", Optional: true}}},
-		{Name: "canary", Platform: "Kubernetes", App: "web"},
+		{Name: "production", Platform: "Fly", App: "web", Destination: "Fly.io organization acme, region nrt", Needs: []need{{Kind: needToken, Account: "fly/acme"}, {Kind: needAppSecret, Account: "DATABASE_URL", Optional: true}}},
+		{Name: "staging", Platform: "Kubernetes", App: "web", Destination: "Kubernetes context acme-staging, namespace web", Needs: []need{{Kind: needKubeconfig, Account: "kubeconfig", Optional: true}}},
+		{Name: "office", Platform: "Docker", App: "web", Destination: "Docker on deploy@192.0.2.10:22", Needs: []need{{Kind: needKeyFile, Account: "ssh/deploy@192.0.2.10:22/key", Or: true}, {Kind: needPassphrase, Account: "ssh/deploy@192.0.2.10:22/passphrase", Optional: true}, {Kind: needPassword, Account: "ssh/deploy@192.0.2.10:22/password", Or: true}}},
+		{Name: "canary", Platform: "Kubernetes", App: "web", Destination: "Kubernetes context acme-canary, namespace web"},
 	}
-	helper := &helperQuestion{Command: "aws", Args: []string{"eks", "get-token", "--cluster-name", "acme-staging", "--output", "json"}, Env: []string{"AWS_PROFILE=staging"}}
-	hostKey := &hostKeyQuestion{Host: "192.0.2.10", Key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoDemoDemoDemoDemoDemoDemoDemoDemoDemoDemo", Fingerprint: "SHA256:uNiVztksCsDhcc0u9e8BrsJ9qfTqGJQqMvvZ5GJ4z9w"}
+	helper := &helperQuestion{Kubeconfig: "~/.kube/config", Command: "aws", Args: []string{"eks", "get-token", "--cluster-name", "acme-staging", "--output", "json"}, Env: []string{"AWS_PROFILE=staging"}}
+	hostKey := &hostKeyQuestion{Server: "deploy@192.0.2.10:22", Key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoDemoDemoDemoDemoDemoDemoDemoDemoDemoDemo", Fingerprint: "SHA256:uNiVztksCsDhcc0u9e8BrsJ9qfTqGJQqMvvZ5GJ4z9w"}
 
 	var mu sync.Mutex
 	open := map[string]*demo.Target{}
@@ -47,9 +47,9 @@ func platforms() backend {
 			case <-time.After(400 * time.Millisecond):
 			}
 			switch {
-			case name == "staging" && with.Helper != helper.digest():
+			case name == "staging" && !with.Helpers[helper.digest()]:
 				return nil, deployer.App{}, helper
-			case name == "office" && with.HostKeys[hostKey.Host] != hostKey.Key:
+			case name == "office" && with.HostKeys[hostKey.Server] != hostKey.Key:
 				return nil, deployer.App{}, hostKey
 			}
 			mu.Lock()

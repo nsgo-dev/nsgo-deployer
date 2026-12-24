@@ -136,7 +136,7 @@ func (v *view) shell() core.Node {
 				return core.View{}
 			}
 			return core.View{TestID: "place", Style: core.Style{Direction: core.Row, Gap: 6, Margin: core.Edges{Left: 12}}, Children: []core.Node{
-				ui.Text(p.name(), 13, ui.Regular, v.colors.Muted), ui.Text("/", 13, ui.Regular, v.colors.Faint), ui.Text(s.target.Name, 13, ui.Medium, v.colors.Text)}}
+				ui.Text(p.name(), 13, ui.Regular, v.colors.Muted), ui.Text("/", 13, ui.Regular, v.colors.Faint), ui.Text(s.title(), 13, ui.Medium, v.colors.Text)}}
 		})},
 		Actions: []core.Node{core.Dynamic(func(*core.Scope) core.Node {
 			_, s := a.current()
@@ -177,7 +177,7 @@ func (v *view) sections() []ui.SidebarSection {
 			section.Note = ui.Text(v.msgs.NoTargets(), 12, ui.Regular, v.colors.Muted)
 		}
 		for _, s := range st.sessions {
-			section.Items = append(section.Items, ui.SidebarItem{ID: s.id(), Text: s.target.Name, Leading: v.mark(s.id()), TestID: "target-" + s.target.Name,
+			section.Items = append(section.Items, ui.SidebarItem{ID: s.id(), Text: s.title(), Leading: v.mark(s.id()), TestID: "target-" + s.target.Name,
 				Trailing: ui.Text(s.target.Platform, 12, ui.Regular, v.colors.Muted)})
 		}
 		out = append(out, section)

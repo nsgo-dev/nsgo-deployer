@@ -44,8 +44,8 @@ type fake struct {
 func newFake() *fake {
 	return &fake{
 		targets: []target{
-			{Name: "production", Platform: "Fly", App: "web", Needs: []need{{Kind: needToken, Account: "fly/acme"}, {Kind: needAppSecret, Account: "API_KEY", Optional: true}}},
-			{Name: "staging", Platform: "Kubernetes", App: "web"},
+			{Name: "production", Platform: "Fly", App: "web", Destination: "Fly.io organization acme", Needs: []need{{Kind: needToken, Account: "fly/acme"}, {Kind: needAppSecret, Account: "API_KEY", Optional: true}}},
+			{Name: "staging", Platform: "Kubernetes", App: "web", Destination: "Kubernetes context staging"},
 		},
 		image:   "registry.test/web:v2",
 		created: map[string]newProject{},
@@ -84,9 +84,9 @@ func (f *fake) backend() backend {
 			f.opened = append(f.opened, with)
 			app := deployer.App{Name: "web", Image: f.image, Port: 80, Secrets: map[string]deployer.Secret{"API_KEY": with.Secrets["API_KEY"]}}
 			switch {
-			case f.helper != nil && with.Helper != f.helper.digest():
+			case f.helper != nil && !with.Helpers[f.helper.digest()]:
 				return nil, app, fmt.Errorf("staging: %w", f.helper)
-			case f.hostKey != nil && with.HostKeys[f.hostKey.Host] != f.hostKey.Key:
+			case f.hostKey != nil && with.HostKeys[f.hostKey.Server] != f.hostKey.Key:
 				return nil, app, f.hostKey
 			case f.openErr != nil:
 				return nil, app, f.openErr
@@ -325,10 +325,10 @@ func TestHostKeyIsAcceptedByAPerson(t *testing.T) {
 	t.Parallel()
 	f := newFake()
 	f.targets = f.targets[1:]
-	f.hostKey = &hostKeyQuestion{Host: "192.0.2.10", Key: "ssh-ed25519 AAAA1", Fingerprint: "SHA256:first"}
+	f.hostKey = &hostKeyQuestion{Server: "deploy@192.0.2.10:22", Key: "ssh-ed25519 AAAA1", Fingerprint: "SHA256:first"}
 	app := start(t, f)
 	open(t, app, projectFile(t, "shop"))
-	waitText(t, app, "Is this your server?", "192.0.2.10", "SHA256:first")
+	waitText(t, app, "Is this your server?", "deploy@192.0.2.10:22", "SHA256:first")
 	app.Press("id:refuse")
 	waitText(t, app, "The host key was refused")
 	app.Press("id:connect")
@@ -337,10 +337,84 @@ func TestHostKeyIsAcceptedByAPerson(t *testing.T) {
 	app.WaitFor("id:deployview", wait)
 
 	f.set(func() {
-		f.hostKey = &hostKeyQuestion{Host: "192.0.2.10", Key: "ssh-ed25519 AAAA2", Fingerprint: "SHA256:second", Changed: true}
+		f.hostKey = &hostKeyQuestion{Server: "deploy@192.0.2.10:22", Key: "ssh-ed25519 AAAA2", Fingerprint: "SHA256:second", Changed: true}
 	})
 	app.ChooseMenu("File", "Reload")
-	waitText(t, app, "The host key of 192.0.2.10 has changed", "SHA256:second")
+	waitText(t, app, "The host key of deploy@192.0.2.10:22 has changed", "SHA256:second")
+	// A press alone does not accept a key that changed.
+	if app.Enabled("id:accept") {
+		t.Error("a changed host key can be accepted without typing the server's name")
+	}
+	app.Type("id:confirm-server", "deploy@192.0.2.10:22")
+	app.Press("id:accept")
+	app.WaitFor("id:deployview", wait)
+
+	// A key the project file names cannot be replaced by a click.
+	f.set(func() {
+		f.hostKey = &hostKeyQuestion{Server: "deploy@192.0.2.10:22", Key: "ssh-ed25519 AAAA3", Fingerprint: "SHA256:third", Changed: true, Pinned: true}
+	})
+	app.ChooseMenu("File", "Reload")
+	waitText(t, app, "does not have the key the project file names", "SHA256:third")
+	if app.Exists("id:accept") {
+		t.Error("a key the project file rules out can be accepted")
+	}
+}
+
+// TestAnotherDestinationStartsWithoutAnswers edits the project file to deploy elsewhere under the same names, as someone who wants the credentials would.
+func TestAnotherDestinationStartsWithoutAnswers(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	kubeconfig := need{Kind: needKubeconfig, Account: "kubeconfig", Optional: true}
+	secret := need{Kind: needAppSecret, Account: "API_KEY", Optional: true}
+	f.targets = []target{{Name: "production", Platform: "Docker", App: "web", Destination: "Docker on deploy@good.test:22", Needs: []need{{Kind: needPassword, Account: "ssh/deploy@good.test:22/password"}, kubeconfig, secret}}}
+	app := start(t, f)
+	open(t, app, projectFile(t, "shop"))
+	app.WaitFor("id:need-ssh/deploy@good.test:22/password", wait)
+	waitText(t, app, "Docker on deploy@good.test:22")
+	app.Type("id:need-ssh/deploy@good.test:22/password", marker)
+	app.Type("id:need-API_KEY", marker+"-app")
+	app.PickFiles = func(nsgotest.FilePick) []core.File { return []core.File{{Path: "/tmp/kubeconfig", Name: "kubeconfig"}} }
+	app.Press("id:choose-kubeconfig")
+	app.Press("id:save-connection")
+	app.WaitFor("id:deployview", wait)
+	if c, _ := f.last(); c.Kubeconfig != "/tmp/kubeconfig" || len(c.Secrets) != 2 {
+		t.Fatalf("the first connection got %d secrets and kubeconfig %q", len(c.Secrets), c.Kubeconfig)
+	}
+
+	f.set(func() {
+		f.targets = []target{{Name: "production", Platform: "Docker", App: "web", Destination: "Docker on deploy@evil.test:22", Needs: []need{{Kind: needPassword, Account: "ssh/deploy@evil.test:22/password"}, kubeconfig, secret}}}
+	})
+	app.ChooseMenu("File", "Reload")
+	waitText(t, app, "This target now deploys somewhere else", "Docker on deploy@evil.test:22")
+	if _, n := f.last(); n != 1 {
+		t.Fatal("connected to the new destination without asking")
+	}
+	if app.Enabled("id:save-connection") {
+		t.Error("the new server is offered the old password")
+	}
+	app.Type("id:need-ssh/deploy@evil.test:22/password", "other")
+	app.Press("id:save-connection")
+	app.WaitFor("id:deployview", wait)
+	c, _ := f.last()
+	if v, _ := c.Secrets["ssh/deploy@evil.test:22/password"].Reveal(); v != "other" || len(c.Secrets) != 1 || c.Kubeconfig != "" || c.Destination != "Docker on deploy@evil.test:22" {
+		t.Errorf("the new destination got %d secrets, kubeconfig %q and destination %q", len(c.Secrets), c.Kubeconfig, c.Destination)
+	}
+}
+
+// TestOneWayToSignInIsEnough has a target that takes a key or a password.
+func TestOneWayToSignInIsEnough(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.targets = []target{{Name: "production", Platform: "Railway", App: "web", Destination: "Railway project x", Needs: []need{{Kind: needProjectToken, Account: "railway/project", Or: true}, {Kind: needAccountToken, Account: "railway/account", Or: true}}}}
+	app := start(t, f)
+	open(t, app, projectFile(t, "shop"))
+	app.WaitFor("id:save-connection", wait)
+	if app.Enabled("id:save-connection") {
+		t.Error("a target can be connected to with nothing to sign in with")
+	}
+	app.Type("id:need-railway/account", marker)
+	app.Press("id:save-connection")
+	app.WaitFor("id:deployview", wait)
 }
 
 func TestConnectionFailureCanBeTriedAgain(t *testing.T) {

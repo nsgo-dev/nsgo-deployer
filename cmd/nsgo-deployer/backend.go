@@ -28,16 +28,21 @@ type target struct {
 	Name     string
 	Platform string // the platform's own name, such as "Fly"
 	App      string
-	Needs    []need
+	// Destination says where it deploys to, in words for a person to check. What the user supplied for one destination is never used for another.
+	Destination string
+	Needs       []need
 }
 
 type needKind uint8
 
 const (
-	needToken needKind = iota
+	needToken        needKind = iota
+	needProjectToken          // Railway's token for one project
+	needAccountToken          // Railway's token for everything the user has there
 	needPassword
 	needKeyFile // the content of a private key file
 	needPassphrase
+	needRegistry   // the password of a registry account
 	needKubeconfig // a path, which is no secret
 	needAppSecret  // a value for the app itself, sent to the platform with the next deploy
 )
@@ -45,24 +50,43 @@ const (
 // need is something a project file cannot hold.
 type need struct {
 	Kind needKind
-	// Account names the credential in the secret store, such as "fly/personal", so targets that sign in alike share it. For needAppSecret it is the secret's name.
+	// Account names the credential in the secret store by the place it is sent to, such as "ssh/deploy@192.0.2.10:22/password". A project file is untrusted, so one that names another server finds nothing under that server's name and the user is asked. For needAppSecret it is the secret's name, which never has a slash.
 	Account  string
+	For      string // needRegistry: the user and the registry, as "acme@ghcr.io"
 	Optional bool
+	Or       bool // one of the needs with Or is enough
+}
+
+// lacks reports whether something is missing without which the target cannot be reached.
+func lacks(needs []need, has func(need) bool) bool {
+	or, found := false, false
+	for _, n := range needs {
+		switch {
+		case n.Optional:
+		case n.Or:
+			or, found = true, found || has(n)
+		case !has(n):
+			return true
+		}
+	}
+	return or && !found
 }
 
 // connection is what the user supplied for one target.
 type connection struct {
-	Secrets    map[string]deployer.Secret // by need.Account
-	Kubeconfig string                     // empty is kubectl's own choice
-	Helper     string                     // the digest of the helper program the user allowed
-	HostKeys   map[string]string          // the accepted key by host
+	Destination string                     // the one the user saw; Open refuses any other
+	Secrets     map[string]deployer.Secret // by need.Account
+	Kubeconfig  string                     // empty is kubectl's own choice
+	Helpers     map[string]bool            // the digests of the helper programs the user allowed
+	HostKeys    map[string]string          // the accepted key by server
 }
 
 // helperQuestion says that the kubeconfig signs in with a program the user has not allowed, or allowed in another form.
 type helperQuestion struct {
-	Command string
-	Args    []string
-	Env     []string // NAME=value
+	Kubeconfig string // the file that names it
+	Command    string
+	Args       []string
+	Env        []string // NAME=value
 }
 
 func (q *helperQuestion) Error() string {
@@ -71,27 +95,29 @@ func (q *helperQuestion) Error() string {
 
 // digest changes with anything the user was shown, so an edited kubeconfig asks again.
 func (q *helperQuestion) digest() string {
-	shown, _ := json.Marshal([]any{q.Command, q.Args, q.Env}) // strings always marshal
+	shown, _ := json.Marshal([]any{q.Kubeconfig, q.Command, q.Args, q.Env}) // strings always marshal
 	sum := sha256.Sum256(shown)
 	return hex.EncodeToString(sum[:])
 }
 
-// hostKeyQuestion says that a server sent a key the user has not accepted.
+// hostKeyQuestion says that a server has a key the user has not accepted. The project file may name that key, but whoever wrote the file chose the server too, so the user decides all the same.
 type hostKeyQuestion struct {
-	Host        string
+	Server      string // user@host:port
 	Key         string
 	Fingerprint string
 	Changed     bool // another key was accepted before
+	Pinned      bool // the project file names another key than the server sent, so accepting this one changes nothing
 }
 
 func (q *hostKeyQuestion) Error() string {
-	return fmt.Sprintf("the host key of %s is not accepted: %s", q.Host, q.Fingerprint)
+	return fmt.Sprintf("the host key of %s is not accepted: %s", q.Server, q.Fingerprint)
 }
 
 // The platforms a new project can name.
 const (
 	platformFly        = "fly"
 	platformKubernetes = "kubernetes"
+	platformRailway    = "railway"
 	platformDocker     = "docker"
 )
 

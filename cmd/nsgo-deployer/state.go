@@ -12,6 +12,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/deployview"
+	"github.com/nsgo-dev/nsgo-deployer/internal/printable"
 	"github.com/nsgo-dev/nsgo/core"
 )
 
@@ -38,9 +39,9 @@ type app struct {
 
 // kept is what the user answered in earlier runs. None of it is secret.
 type kept struct {
-	Kubeconfigs map[string]string `json:"kubeconfigs,omitempty"` // a path by session
-	Helpers     map[string]string `json:"helpers,omitempty"`     // the digest of the allowed program by session
-	HostKeys    map[string]string `json:"hostKeys,omitempty"`    // the accepted key by host
+	Kubeconfigs map[string]string `json:"kubeconfigs,omitempty"` // a path by session.place
+	Helpers     map[string]bool   `json:"helpers,omitempty"`     // the digests of the allowed programs
+	HostKeys    map[string]string `json:"hostKeys,omitempty"`    // the accepted key by server, as user@host:port
 }
 
 // project is a file in the list.
@@ -58,7 +59,7 @@ type projectState struct {
 }
 
 // name is the folder's, as every project file has the same one.
-func (p *project) name() string { return filepath.Base(filepath.Dir(p.file)) }
+func (p *project) name() string { return printable.Text(filepath.Base(filepath.Dir(p.file)), "") }
 
 // id is what selects the project itself, which its row offers when the file cannot be read.
 func (p *project) id() string { return p.file }
@@ -90,6 +91,7 @@ type session struct {
 type sessionView struct {
 	phase   phase
 	saved   map[string]bool // asking: the credentials there already, by account
+	moved   bool            // asking: the file names another destination than when the user answered
 	back    *sessionView    // asking: what cancelling returns to
 	err     error           // refused and broken
 	helper  *helperQuestion
@@ -97,7 +99,32 @@ type sessionView struct {
 	model   *deployview.Model
 }
 
+// title is the target's name as it is safe to show.
+func (s *session) title() string { return printable.Text(s.target.Name, "") }
+
 func (s *session) id() string { return s.p.file + "\n" + s.target.Name }
+
+// place is what this project's own answers are kept under: a kubeconfig, and the values of the app's secrets. It has the destination in it, so that a project file naming another one starts without them.
+func (s *session) place() string { return s.id() + "\n" + s.target.Destination }
+
+// moved forgets what the user supplied for this target while its file named another destination, and reports whether there was anything.
+func (s *session) moved() bool {
+	a, found := s.a, false
+	for key := range a.memory {
+		if strings.HasPrefix(key, s.id()+"\n") && !strings.HasPrefix(key, s.place()+"\n") {
+			delete(a.memory, key)
+			found = true
+		}
+	}
+	for key := range a.kept.Kubeconfigs {
+		if strings.HasPrefix(key, s.id()+"\n") && key != s.place() {
+			delete(a.kept.Kubeconfigs, key)
+			a.keep()
+			found = true
+		}
+	}
+	return found
+}
 
 func (s *session) show(v sessionView) { s.view.Set(v) }
 
@@ -124,7 +151,10 @@ func newApp(cx *core.Scope, b backend, secrets core.Secrets) *app {
 		sidebar:     core.NewSignal(cx, true),
 	}
 	a.kept = a.keptStored.GetUntracked()
-	for _, m := range []*map[string]string{&a.kept.Kubeconfigs, &a.kept.Helpers, &a.kept.HostKeys} {
+	if a.kept.Helpers = maps.Clone(a.kept.Helpers); a.kept.Helpers == nil {
+		a.kept.Helpers = map[string]bool{}
+	}
+	for _, m := range []*map[string]string{&a.kept.Kubeconfigs, &a.kept.HostKeys} {
 		if *m = maps.Clone(*m); *m == nil {
 			*m = map[string]string{}
 		}
@@ -333,10 +363,10 @@ func (s *session) close() {
 	s.show(sessionView{})
 }
 
-// memoryKey is where a value of n is held while the app runs. A credential is shared by the targets that sign in with it, an app's secret is not.
+// memoryKey is where a value of n is held while the app runs. A credential is shared by the targets that send it to the same place, an app's secret is not.
 func (s *session) memoryKey(n need) string {
 	if n.Kind == needAppSecret {
-		return s.id() + "\n" + n.Account
+		return s.place() + "\n" + n.Account
 	}
 	return n.Account
 }
@@ -350,7 +380,8 @@ func (s *session) connect() {
 	s.cx.Run(func() { ctx = s.cx.Context() })
 	s.show(sessionView{phase: connecting})
 
-	with := connection{Secrets: map[string]deployer.Secret{}, Kubeconfig: a.kept.Kubeconfigs[s.id()], Helper: a.kept.Helpers[s.id()], HostKeys: maps.Clone(a.kept.HostKeys)}
+	moved := s.moved()
+	with := connection{Destination: s.target.Destination, Secrets: map[string]deployer.Secret{}, Kubeconfig: a.kept.Kubeconfigs[s.place()], Helpers: maps.Clone(a.kept.Helpers), HostKeys: maps.Clone(a.kept.HostKeys)}
 	var look []need
 	for _, n := range s.target.Needs {
 		if v, ok := a.memory[s.memoryKey(n)]; ok {
@@ -361,7 +392,7 @@ func (s *session) connect() {
 	}
 	cx, store := s.cx, a.secrets
 	go func() {
-		saved, missing := map[string]bool{}, false
+		saved := map[string]bool{}
 		for account := range with.Secrets {
 			saved[account] = true
 		}
@@ -378,13 +409,11 @@ func (s *session) connect() {
 			if ok {
 				with.Secrets[n.Account] = deployer.NewSecret(value)
 				saved[n.Account] = true
-			} else if !n.Optional {
-				missing = true
 			}
 		}
 		cx.Post(func() { a.noStore.Set(noStore) })
-		if missing {
-			cx.Post(func() { s.show(sessionView{phase: asking, saved: saved}) })
+		if moved || lacks(s.target.Needs, func(n need) bool { return saved[n.Account] }) {
+			cx.Post(func() { s.show(sessionView{phase: asking, saved: saved, moved: moved}) })
 			return
 		}
 		t, about, err := a.backend.Open(ctx, s.p.file, s.target.Name, with)
@@ -406,20 +435,25 @@ func (s *session) opened(t deployer.Target, about deployer.App, err error) {
 	case err != nil:
 		s.show(sessionView{phase: broken, err: err})
 	default:
-		s.show(sessionView{phase: connected, model: deployview.Bind(s.cx, t, about)})
+		model := deployview.Bind(s.cx, t, about)
+		model.Destination = s.target.Destination
+		if path := s.a.kept.Kubeconfigs[s.place()]; path != "" {
+			model.Destination += " (" + path + ")"
+		}
+		s.show(sessionView{phase: connected, model: model})
 	}
 }
 
 // allow remembers the helper program on screen as allowed and goes on.
 func (s *session) allow(q *helperQuestion) {
-	s.a.kept.Helpers[s.id()] = q.digest()
+	s.a.kept.Helpers[q.digest()] = true
 	s.a.keep()
 	s.connect()
 }
 
 // accept remembers the host key on screen and goes on.
 func (s *session) accept(q *hostKeyQuestion) {
-	s.a.kept.HostKeys[q.Host] = q.Key
+	s.a.kept.HostKeys[q.Server] = q.Key
 	s.a.keep()
 	s.connect()
 }
@@ -475,8 +509,8 @@ func (s *session) forget(n need) {
 // save keeps what the user typed, by account, and connects with it. Fields left empty keep what was there.
 func (s *session) save(typed map[string]string, kubeconfig string) {
 	a := s.a
-	if kubeconfig != a.kept.Kubeconfigs[s.id()] {
-		a.kept.Kubeconfigs[s.id()] = kubeconfig
+	if kubeconfig != a.kept.Kubeconfigs[s.place()] {
+		a.kept.Kubeconfigs[s.place()] = kubeconfig
 		a.keep()
 	}
 	cx, store := s.cx, a.secrets

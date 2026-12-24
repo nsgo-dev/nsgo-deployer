@@ -62,8 +62,9 @@ var Parameters = map[string][]string{
 	"ProjectActions":      {"project"},
 	"Connecting":          {"platform"},
 	"ConnectTo":           {"platform"},
-	"HostKeyDetail":       {"host"},
+	"RegistryPassword":    {"account"},
 	"HostKeyChangedTitle": {"host"},
+	"HostKeyType":         {"server"},
 }
 
 // Translation is a language's messages another package supplies:
@@ -75,8 +76,9 @@ type Translation struct {
 	ProjectActions      func(project string) string
 	Connecting          func(platform string) string
 	ConnectTo           func(platform string) string
-	HostKeyDetail       func(host string) string
+	RegistryPassword    func(account string) string
 	HostKeyChangedTitle func(host string) string
+	HostKeyType         func(server string) string
 }
 
 var supplyMu sync.Mutex
@@ -114,6 +116,10 @@ const (
 	textConnect
 	textCancel
 	textToken
+	textProjectToken
+	textAccountToken
+	textEither
+	textDestinationChanged
 	textPassword
 	textPassphrase
 	textPrivateKey
@@ -137,7 +143,9 @@ const (
 	textHelperDeny
 	textHelperDenied
 	textHostKeyTitle
+	textHostKeyDetail
 	textHostKeyChangedDetail
+	textHostKeyPinnedDetail
 	textFingerprint
 	textHostKeyAccept
 	textHostKeyRefuse
@@ -155,6 +163,8 @@ const (
 	textOrganization
 	textRegion
 	textPublicAddress
+	textProject
+	textEnvironment
 	textContext
 	textNamespace
 	textHost
@@ -206,6 +216,10 @@ var keyOfText = [numTexts]string{
 	"connect",
 	"cancel",
 	"token",
+	"projectToken",
+	"accountToken",
+	"either",
+	"destinationChanged",
 	"password",
 	"passphrase",
 	"privateKey",
@@ -229,7 +243,9 @@ var keyOfText = [numTexts]string{
 	"helperDeny",
 	"helperDenied",
 	"hostKeyTitle",
+	"hostKeyDetail",
 	"hostKeyChangedDetail",
+	"hostKeyPinnedDetail",
 	"fingerprint",
 	"hostKeyAccept",
 	"hostKeyRefuse",
@@ -247,6 +263,8 @@ var keyOfText = [numTexts]string{
 	"organization",
 	"region",
 	"publicAddress",
+	"project",
+	"environment",
 	"context",
 	"namespace",
 	"host",
@@ -266,25 +284,25 @@ var keyOfText = [numTexts]string{
 }
 
 // textsEn are the messages without arguments in en.
-var textsEn = i18n.NewTexts("FileEditViewWindowShow SidebarToggle SidebarResize SidebarOpen Project…New Project…Open…New…Choose an nsgo-deployer.yaml fileYAML filesNo projects yetSelect a targetNo targetsCannot be readOpen in EditorShow in FolderReloadRemove from ListThe project file is goneThe project file cannot be readTry againConnectionCould not connectConnectCancelAccess tokenPasswordKey passphrasePrivate keyKubeconfigDefaultSecrets for the next deploySavedUnchangedOptionalChoose…RemoveThis computer has no secret store. Credentials are kept until you quit.The secret store did not answerAllow this program to run?The kubeconfig signs in with a program. It runs with your user's rights.CommandArgumentsEnvironmentNoneAllow and connectDo not allowThe sign-in program was not allowed to runIs this your server?The server was reinstalled, or this is another server. Accept the new key only if you know why it changed.FingerprintAcceptRefuseThe host key was refusedNew ProjectTargetAppPlatformNameNameImagePortThe port must be a number from 1 to 65535.Health check pathOrganizationRegionPublic addressContextNamespaceServerUserDomainFolderCreateThis folder already has an nsgo-deployer.yaml.Open itA deploy is still runningQuitting stops it. Changes already made stay, and a rollout that started keeps running.QuitKeep runningOKCould not open the fileThe project file changed",
+var textsEn = i18n.NewTexts("FileEditViewWindowShow SidebarToggle SidebarResize SidebarOpen Project…New Project…Open…New…Choose an nsgo-deployer.yaml fileYAML filesNo projects yetSelect a targetNo targetsCannot be readOpen in EditorShow in FolderReloadRemove from ListThe project file is goneThe project file cannot be readTry againConnectionCould not connectConnectCancelAccess tokenProject tokenAccount tokenOne is enoughThis target now deploys somewhere elsePasswordKey passphrasePrivate keyKubeconfigDefaultSecrets for the next deploySavedUnchangedOptionalChoose…RemoveThis computer has no secret store. Credentials are kept until you quit.The secret store did not answerAllow this program to run?The kubeconfig signs in with a program. It runs with your user's rights.CommandArgumentsEnvironmentNoneAllow and connectDo not allowThe sign-in program was not allowed to runIs this your server?Compare the fingerprint with the one on the server itself, not with the project file.The server was reinstalled, or this is another server. Accept the new key only if you know why it changed.The server does not have the key the project file names. Correct the file only if you know why it changed.FingerprintAcceptRefuseThe host key was refusedNew ProjectTargetAppPlatformNameNameImagePortThe port must be a number from 1 to 65535.Health check pathOrganizationRegionPublic addressProject IDEnvironmentContextNamespaceServerUserDomainFolderCreateThis folder already has an nsgo-deployer.yaml.Open itA deploy is still runningQuitting stops it. Changes already made stay, and a rollout that started keeps running.QuitKeep runningOKCould not open the fileThe project file changed",
 	[]uint16{
 		4, 4, 4, 6, 12, 14, 14, 15, 14, 7, 6, 33, 10, 15, 15, 10,
-		14, 14, 14, 6, 16, 24, 31, 9, 10, 17, 7, 6, 12, 8, 14, 11,
-		10, 7, 27, 5, 9, 8, 9, 6, 71, 31, 26, 72, 7, 9, 11, 4,
-		17, 12, 42, 20, 106, 11, 6, 6, 24, 11, 6, 3, 8, 4, 4, 5,
-		4, 42, 17, 12, 6, 14, 7, 9, 6, 4, 6, 6, 6, 46, 7, 25,
-		87, 4, 12, 2, 23, 24,
+		14, 14, 14, 6, 16, 24, 31, 9, 10, 17, 7, 6, 12, 13, 13, 13,
+		38, 8, 14, 11, 10, 7, 27, 5, 9, 8, 9, 6, 71, 31, 26, 72,
+		7, 9, 11, 4, 17, 12, 42, 20, 85, 106, 106, 11, 6, 6, 24, 11,
+		6, 3, 8, 4, 4, 5, 4, 42, 17, 12, 6, 14, 10, 11, 7, 9,
+		6, 4, 6, 6, 6, 46, 7, 25, 87, 4, 12, 2, 23, 24,
 	})
 
 // textsZhHans are the messages without arguments in zh-Hans.
-var textsZhHans = i18n.NewTexts("文件编辑显示窗口显示边栏切换边栏调整边栏宽度打开项目…新建项目…打开…新建…选择 nsgo-deployer.yaml 文件YAML 文件还没有项目选择一个目标没有目标无法读取在编辑器中打开在文件夹中显示重新加载从列表中移除项目文件不存在了无法读取项目文件重试连接无法连接连接取消访问令牌密码密钥口令私钥Kubeconfig默认下次部署使用的密钥已保存保持不变可选选择…移除这台电脑没有密钥存储。凭据只保留到退出应用。密钥存储没有响应允许运行这个程序吗？这个 kubeconfig 通过一个程序登录。它以你的用户权限运行。命令参数环境变量无允许并连接不允许登录程序未被允许运行这是你的服务器吗？服务器可能重装过，也可能是另一台服务器。只有清楚改变的原因时才接受新密钥。指纹接受拒绝主机密钥已被拒绝新建项目目标应用平台名称名称镜像端口端口必须是 1 到 65535 之间的数字。健康检查路径组织区域公开地址上下文命名空间服务器用户域名文件夹创建这个文件夹里已经有 nsgo-deployer.yaml。打开它部署仍在进行退出会停止部署。已做的变更会保留，已经开始的发布会继续进行。退出继续部署好无法打开文件项目文件已更改",
+var textsZhHans = i18n.NewTexts("文件编辑显示窗口显示边栏切换边栏调整边栏宽度打开项目…新建项目…打开…新建…选择 nsgo-deployer.yaml 文件YAML 文件还没有项目选择一个目标没有目标无法读取在编辑器中打开在文件夹中显示重新加载从列表中移除项目文件不存在了无法读取项目文件重试连接无法连接连接取消访问令牌项目令牌账户令牌填一项即可这个目标的部署位置变了密码密钥口令私钥Kubeconfig默认下次部署使用的密钥已保存保持不变可选选择…移除这台电脑没有密钥存储。凭据只保留到退出应用。密钥存储没有响应允许运行这个程序吗？这个 kubeconfig 通过一个程序登录。它以你的用户权限运行。命令参数环境变量无允许并连接不允许登录程序未被允许运行这是你的服务器吗？请与服务器本身的指纹核对，不要以项目文件为准。服务器可能重装过，也可能是另一台服务器。只有清楚改变的原因时才接受新密钥。服务器的密钥与项目文件中写的不同。只有清楚改变的原因时才修改文件。指纹接受拒绝主机密钥已被拒绝新建项目目标应用平台名称名称镜像端口端口必须是 1 到 65535 之间的数字。健康检查路径组织区域公开地址项目 ID环境上下文命名空间服务器用户域名文件夹创建这个文件夹里已经有 nsgo-deployer.yaml。打开它部署仍在进行退出会停止部署。已做的变更会保留，已经开始的发布会继续进行。退出继续部署好无法打开文件项目文件已更改",
 	[]uint16{
 		6, 6, 6, 6, 12, 12, 18, 15, 15, 9, 9, 32, 11, 15, 18, 12,
-		12, 21, 21, 12, 18, 24, 24, 6, 6, 12, 6, 6, 12, 6, 12, 6,
-		10, 6, 27, 9, 12, 6, 9, 6, 66, 24, 30, 78, 6, 6, 12, 3,
-		15, 9, 30, 27, 111, 6, 6, 6, 24, 12, 6, 6, 6, 6, 6, 6,
-		6, 46, 18, 6, 6, 12, 9, 12, 9, 6, 6, 9, 6, 49, 9, 18,
-		90, 6, 12, 3, 18, 21,
+		12, 21, 21, 12, 18, 24, 24, 6, 6, 12, 6, 6, 12, 12, 12, 15,
+		33, 6, 12, 6, 10, 6, 27, 9, 12, 6, 9, 6, 66, 24, 30, 78,
+		6, 6, 12, 3, 15, 9, 30, 27, 69, 111, 99, 6, 6, 6, 24, 12,
+		6, 6, 6, 6, 6, 6, 6, 46, 18, 6, 6, 12, 9, 6, 9, 12,
+		9, 6, 6, 9, 6, 49, 9, 18, 90, 6, 12, 3, 18, 21,
 	})
 
 // texts returns the messages without arguments in lang, nil for a
@@ -360,8 +378,9 @@ func init() {
 		i18n.MessageSpec{Key: "projectActions", Params: []i18n.Param{{Name: "project", Kind: i18n.ParamString}}},
 		i18n.MessageSpec{Key: "connecting", Params: []i18n.Param{{Name: "platform", Kind: i18n.ParamString}}},
 		i18n.MessageSpec{Key: "connectTo", Params: []i18n.Param{{Name: "platform", Kind: i18n.ParamString}}},
-		i18n.MessageSpec{Key: "hostKeyDetail", Params: []i18n.Param{{Name: "host", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "registryPassword", Params: []i18n.Param{{Name: "account", Kind: i18n.ParamString}}},
 		i18n.MessageSpec{Key: "hostKeyChangedTitle", Params: []i18n.Param{{Name: "host", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "hostKeyType", Params: []i18n.Param{{Name: "server", Kind: i18n.ParamString}}},
 	)
 }
 
@@ -404,11 +423,14 @@ func Supply(lang string, t Translation) {
 	if t.ConnectTo != nil {
 		s.ConnectTo = t.ConnectTo
 	}
-	if t.HostKeyDetail != nil {
-		s.HostKeyDetail = t.HostKeyDetail
+	if t.RegistryPassword != nil {
+		s.RegistryPassword = t.RegistryPassword
 	}
 	if t.HostKeyChangedTitle != nil {
 		s.HostKeyChangedTitle = t.HostKeyChangedTitle
+	}
+	if t.HostKeyType != nil {
+		s.HostKeyType = t.HostKeyType
 	}
 	next[lang] = s
 	supplied.Store(&next)
@@ -766,6 +788,83 @@ func Token(cx *core.Scope) string { return textFor(cx, textToken) }
 // Token is the package's Token in the language of msgs.
 func (msgs Messages) Token() string { return msgs.text(textToken) }
 
+// ProjectToken says "Project token"
+// in the language the app shows under cx.
+func ProjectToken(cx *core.Scope) string { return textFor(cx, textProjectToken) }
+
+// ProjectToken is the package's ProjectToken in the language of msgs.
+func (msgs Messages) ProjectToken() string { return msgs.text(textProjectToken) }
+
+// AccountToken says "Account token"
+// in the language the app shows under cx.
+func AccountToken(cx *core.Scope) string { return textFor(cx, textAccountToken) }
+
+// AccountToken is the package's AccountToken in the language of msgs.
+func (msgs Messages) AccountToken() string { return msgs.text(textAccountToken) }
+
+// RegistryPassword says "Password for {account}"
+// in the language the app shows under cx.
+//
+// The account is a user at an image registry, such as acme@ghcr.io.
+func RegistryPassword(cx *core.Scope, account string) string {
+	return For(cx).RegistryPassword(account)
+}
+
+// RegistryPassword is the package's RegistryPassword in the language of msgs.
+func (msgs Messages) RegistryPassword(account string) string {
+	if i18n.IsPseudo(msgs.lang) {
+		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.RegistryPassword(account))
+	}
+	s := supplied.Load()
+	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "registryPassword", account); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].RegistryPassword; f != nil {
+					return f(account)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "registryPassword", account); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].RegistryPassword; f != nil {
+					return f(account)
+				}
+			}
+		}
+		switch lang {
+		case "", "en":
+			return "Password for " + msgs.arg(account)
+		case "zh-Hans":
+			return account + " 的密码"
+		}
+	}
+}
+
+// Either says "One is enough"
+// in the language the app shows under cx.
+//
+// In place of a credential, where any one of several signs in.
+func Either(cx *core.Scope) string { return textFor(cx, textEither) }
+
+// Either is the package's Either in the language of msgs.
+func (msgs Messages) Either() string { return msgs.text(textEither) }
+
+// DestinationChanged says "This target now deploys somewhere else"
+// in the language the app shows under cx.
+func DestinationChanged(cx *core.Scope) string { return textFor(cx, textDestinationChanged) }
+
+// DestinationChanged is the package's DestinationChanged in the language of msgs.
+func (msgs Messages) DestinationChanged() string { return msgs.text(textDestinationChanged) }
+
 // Password says "Password"
 // in the language the app shows under cx.
 func Password(cx *core.Scope) string { return textFor(cx, textPassword) }
@@ -937,48 +1036,12 @@ func HostKeyTitle(cx *core.Scope) string { return textFor(cx, textHostKeyTitle) 
 // HostKeyTitle is the package's HostKeyTitle in the language of msgs.
 func (msgs Messages) HostKeyTitle() string { return msgs.text(textHostKeyTitle) }
 
-// HostKeyDetail says "{host} is not known yet. Compare its fingerprint with the one on the server."
+// HostKeyDetail says "Compare the fingerprint with the one on the server itself, not with the project file."
 // in the language the app shows under cx.
-func HostKeyDetail(cx *core.Scope, host string) string { return For(cx).HostKeyDetail(host) }
+func HostKeyDetail(cx *core.Scope) string { return textFor(cx, textHostKeyDetail) }
 
 // HostKeyDetail is the package's HostKeyDetail in the language of msgs.
-func (msgs Messages) HostKeyDetail(host string) string {
-	if i18n.IsPseudo(msgs.lang) {
-		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.HostKeyDetail(host))
-	}
-	s := supplied.Load()
-	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if lang != "" {
-			if msgs.overlay != nil {
-				if t, ok := msgs.overlay.Format(lang, msgs.hc, "hostKeyDetail", host); ok {
-					return t
-				}
-			}
-			if s != nil {
-				if f := (*s)[lang].HostKeyDetail; f != nil {
-					return f(host)
-				}
-			}
-		} else {
-			if msgs.overlay != nil {
-				if t, ok := msgs.overlay.Format(Source, msgs.hc, "hostKeyDetail", host); ok {
-					return t
-				}
-			}
-			if s != nil {
-				if f := (*s)[Source].HostKeyDetail; f != nil {
-					return f(host)
-				}
-			}
-		}
-		switch lang {
-		case "", "en":
-			return msgs.arg(host) + " is not known yet. Compare its fingerprint with the one on the server."
-		case "zh-Hans":
-			return "第一次连接 " + host + "。请将指纹与服务器上的指纹核对。"
-		}
-	}
-}
+func (msgs Messages) HostKeyDetail() string { return msgs.text(textHostKeyDetail) }
 
 // HostKeyChangedTitle says "The host key of {host} has changed"
 // in the language the app shows under cx.
@@ -1031,6 +1094,58 @@ func HostKeyChangedDetail(cx *core.Scope) string { return textFor(cx, textHostKe
 
 // HostKeyChangedDetail is the package's HostKeyChangedDetail in the language of msgs.
 func (msgs Messages) HostKeyChangedDetail() string { return msgs.text(textHostKeyChangedDetail) }
+
+// HostKeyPinnedDetail says "The server does not have the key the project file names. Correct the file only if you know why it changed."
+// in the language the app shows under cx.
+func HostKeyPinnedDetail(cx *core.Scope) string { return textFor(cx, textHostKeyPinnedDetail) }
+
+// HostKeyPinnedDetail is the package's HostKeyPinnedDetail in the language of msgs.
+func (msgs Messages) HostKeyPinnedDetail() string { return msgs.text(textHostKeyPinnedDetail) }
+
+// HostKeyType says "Type {server} to accept the new key"
+// in the language the app shows under cx.
+//
+// In an empty field; the button stays off until the text matches.
+func HostKeyType(cx *core.Scope, server string) string { return For(cx).HostKeyType(server) }
+
+// HostKeyType is the package's HostKeyType in the language of msgs.
+func (msgs Messages) HostKeyType(server string) string {
+	if i18n.IsPseudo(msgs.lang) {
+		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.HostKeyType(server))
+	}
+	s := supplied.Load()
+	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "hostKeyType", server); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].HostKeyType; f != nil {
+					return f(server)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "hostKeyType", server); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].HostKeyType; f != nil {
+					return f(server)
+				}
+			}
+		}
+		switch lang {
+		case "", "en":
+			return "Type " + msgs.arg(server) + " to accept the new key"
+		case "zh-Hans":
+			return "输入 " + server + " 以接受新密钥"
+		}
+	}
+}
 
 // Fingerprint says "Fingerprint"
 // in the language the app shows under cx.
@@ -1150,6 +1265,20 @@ func PublicAddress(cx *core.Scope) string { return textFor(cx, textPublicAddress
 
 // PublicAddress is the package's PublicAddress in the language of msgs.
 func (msgs Messages) PublicAddress() string { return msgs.text(textPublicAddress) }
+
+// Project says "Project ID"
+// in the language the app shows under cx.
+func Project(cx *core.Scope) string { return textFor(cx, textProject) }
+
+// Project is the package's Project in the language of msgs.
+func (msgs Messages) Project() string { return msgs.text(textProject) }
+
+// Environment says "Environment"
+// in the language the app shows under cx.
+func Environment(cx *core.Scope) string { return textFor(cx, textEnvironment) }
+
+// Environment is the package's Environment in the language of msgs.
+func (msgs Messages) Environment() string { return msgs.text(textEnvironment) }
 
 // Context says "Context"
 // in the language the app shows under cx.
