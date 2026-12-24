@@ -41,7 +41,7 @@ const (
 
 	// releaseAnnotation sits in the pod template, so every release gets its own ReplicaSet.
 	releaseAnnotation = "nsgo-deployer/release"
-	// templateAnnotation records the pod template as we sent it. The Deployment controller copies it to the ReplicaSet, where a rollback finds which fields were ours and which were defaults or someone else's.
+	// templateAnnotation records the pod template as we sent it and the app's port. The Deployment controller copies it to the ReplicaSet, where a rollback finds which fields were ours and which were defaults or someone else's.
 	templateAnnotation = "nsgo-deployer/template"
 	// healthyAnnotation is put on a ReplicaSet once its release was healthy.
 	healthyAnnotation = "nsgo-deployer/healthy"

@@ -35,7 +35,7 @@ type live struct {
 	env       []corev1.EnvVar  // of that container
 	envFrom   []string         // Secrets and ConfigMaps it takes whole
 	ports     []map[string]any // of that container
-	record    map[string]any   // the pod template as this library last sent it, nil if unknown
+	record    map[string]any   // the pod template as this library last sent it, plus the app's port; nil if unknown
 	current   *corev1.Secret   // the Secret in use, nil if there is none
 }
 
@@ -201,6 +201,7 @@ type want struct {
 	secretData map[string][]byte
 	shownEnv   map[string]any // names whose values may be printed
 	replicas   *int           // nil: leave alone
+	port       int
 	warnings   []string
 }
 
@@ -315,11 +316,8 @@ func (t *Target) PlanRollback(ctx context.Context, app, release string) (*deploy
 		env = append(env, e)
 	}
 	c["env"] = append(env, secretEnv(w.secret, w.secretData)...)
-	port := 0
-	if ports := elements(c["ports"]); len(ports) > 0 {
-		p, _ := ports[0]["containerPort"].(int64)
-		port = int(p)
-	}
+	port, _ := template["port"].(int64)
+	delete(template, "port")
 	if port != 0 {
 		// Whether the Service is needed was not known when it was read.
 		if err := refuse(l.service, app, false); err != nil {
@@ -330,7 +328,7 @@ func (t *Target) PlanRollback(ctx context.Context, app, release string) (*deploy
 	if err != nil {
 		return nil, err
 	}
-	if err := t.build(w, l, template, port, patch); err != nil {
+	if err := t.build(w, l, template, int(port), patch); err != nil {
 		return nil, red.Error(err)
 	}
 	return t.finish(ctx, l, w, nil)
@@ -445,6 +443,7 @@ func (t *Target) build(w *want, l *live, template map[string]any, port int, patc
 		// Without a health check a container is ready the moment it starts, even if it crashes a second later.
 		spec["minReadySeconds"] = int64(5)
 	}
+	w.port = port
 	w.deployment = document(deployments, w.app, spec)
 	if len(patch) > 0 {
 		patched, err := applyPatch(w.deployment, patch, l.container)
@@ -555,7 +554,10 @@ func (t *Target) finish(ctx context.Context, l *live, w *want, given []string) (
 	}
 	shown.red = t.redactor(l.secrets, more...)
 
-	record, err := json.Marshal(podTemplate(w.deployment))
+	// The port is kept too, because a patch may have added others to the container.
+	sent := maps.Clone(podTemplate(w.deployment))
+	sent["port"] = w.port
+	record, err := json.Marshal(sent)
 	if err != nil {
 		return nil, err
 	}

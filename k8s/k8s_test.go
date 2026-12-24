@@ -542,6 +542,28 @@ func TestReleasesAndRollback(t *testing.T) {
 	}
 }
 
+// A patch may add ports of its own. The Service must still follow the app's port when a rollback changes it.
+func TestRollbackFindsThePort(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	target := c.target(func(cfg *Config) {
+		cfg.DeploymentPatch = json.RawMessage(`{"spec":{"template":{"spec":{"containers":[{"name":"web","ports":[{"name":"metrics","containerPort":9100}]}]}}}}`)
+	})
+	c.apply(target.Plan(t.Context(), web()))
+	first := c.deployment().Spec.Template.Annotations[releaseAnnotation]
+	c.apply(target.Plan(t.Context(), web(func(a *deployer.App) { a.Port = 9090 })))
+	c.apply(target.PlanRollback(t.Context(), "web", first))
+	if p := c.service().Spec.Ports; len(p) != 1 || p[0].Port != 8080 {
+		t.Errorf("Service ports %+v", p)
+	}
+	if p := c.deployment().Spec.Template.Spec.Containers[0].Ports; len(p) != 2 {
+		t.Errorf("container ports %+v", p)
+	}
+	if p := c.plan(target, web()); !p.Empty() {
+		t.Errorf("the original app then plans %+v", p.Changes)
+	}
+}
+
 func TestDestroy(t *testing.T) {
 	c := newCluster(t)
 	c.controllers()
