@@ -64,7 +64,7 @@ func (p fakeProject) Open(name string) (deployer.Target, deployer.App, error) {
 func runWith(t *testing.T, f *fakeTarget, tty bool, in string, args ...string) (string, error) {
 	t.Helper()
 	var out strings.Builder
-	c := command{in: strings.NewReader(in), out: &out, err: &out, tty: tty, load: func(string) (project, error) { return fakeProject{f}, nil }}
+	c := command{in: strings.NewReader(in), out: &out, err: &out, tty: tty, load: func(string) (targets, error) { return fakeProject{f}, nil }}
 	err := c.run(t.Context(), args)
 	return out.String(), err
 }

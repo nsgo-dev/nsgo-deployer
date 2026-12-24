@@ -1,4 +1,73 @@
 // Command nsgo-deploy deploys the app described in nsgo-deployer.yaml.
+//
+// Credentials come from the environment and never from the project file: FLY_API_TOKEN for Fly.io, RAILWAY_TOKEN (one project) or RAILWAY_API_TOKEN (an account) for Railway, the normal kubeconfig for Kubernetes, and DEPLOY_SSH_KEY_FILE (with DEPLOY_SSH_KEY_PASSPHRASE if it is encrypted) or DEPLOY_SSH_PASSWORD for a Docker host. REGISTRY_PASSWORD goes with the registry user named in the file. The app's own secrets are read from environment variables of the same name; one that is not set keeps the value already on the platform.
 package main
 
-func main() {}
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/project"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	stat, err := os.Stdin.Stat()
+	c := command{
+		in: os.Stdin, out: os.Stdout, err: os.Stderr,
+		tty:  err == nil && stat.Mode()&os.ModeCharDevice != 0,
+		load: func(file string) (targets, error) { return load(file) },
+	}
+	switch err := c.run(ctx, os.Args[1:]); {
+	case errors.Is(err, errUsage):
+		os.Exit(2)
+	case err != nil:
+		fmt.Fprintln(os.Stderr, "nsgo-deploy:", err)
+		os.Exit(1)
+	}
+}
+
+type file struct{ *project.File }
+
+func load(path string) (file, error) {
+	f, err := project.Load(path)
+	return file{f}, err
+}
+
+func (f file) Targets() []string { return f.TargetNames() }
+
+func (f file) Open(name string) (deployer.Target, deployer.App, error) {
+	creds := project.Credentials{Secret: os.LookupEnv}
+	if v, ok := os.LookupEnv("FLY_API_TOKEN"); ok {
+		creds.FlyToken = deployer.NewSecret(v)
+	}
+	// The names are those of Railway's own CLI. The narrower token wins.
+	if v, ok := os.LookupEnv("RAILWAY_TOKEN"); ok {
+		creds.RailwayToken, creds.RailwayProjectToken = deployer.NewSecret(v), true
+	} else if v, ok := os.LookupEnv("RAILWAY_API_TOKEN"); ok {
+		creds.RailwayToken = deployer.NewSecret(v)
+	}
+	if v, ok := os.LookupEnv("REGISTRY_PASSWORD"); ok {
+		creds.RegistryPassword = deployer.NewSecret(v)
+	}
+	if v, ok := os.LookupEnv("DEPLOY_SSH_KEY_PASSPHRASE"); ok {
+		creds.SSHPassphrase = deployer.NewSecret(v)
+	}
+	if v, ok := os.LookupEnv("DEPLOY_SSH_PASSWORD"); ok {
+		creds.SSHPassword = deployer.NewSecret(v)
+	}
+	if path, ok := os.LookupEnv("DEPLOY_SSH_KEY_FILE"); ok && f.File.Targets[name].DockerHost != nil {
+		key, err := os.ReadFile(path)
+		if err != nil {
+			return nil, deployer.App{}, fmt.Errorf("DEPLOY_SSH_KEY_FILE: %w", err)
+		}
+		creds.SSHKey = deployer.NewSecret(string(key))
+	}
+	return f.File.Open(name, creds)
+}

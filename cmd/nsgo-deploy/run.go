@@ -33,7 +33,7 @@ Flags:
 var errUsage = errors.New("usage")
 
 // project is what the commands need from a project file.
-type project interface {
+type targets interface {
 	Targets() []string
 	// Open returns the target called name and the app as it should run there.
 	Open(name string) (deployer.Target, deployer.App, error)
@@ -44,7 +44,7 @@ type command struct {
 	out  io.Writer
 	err  io.Writer
 	tty  bool // in is a person who can answer a question
-	load func(file string) (project, error)
+	load func(file string) (targets, error)
 }
 
 func (c command) run(ctx context.Context, args []string) error {
