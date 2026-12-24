@@ -1,0 +1,116 @@
+package deployer
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Plan is a set of changes nobody has made yet. It holds secret values, so it lives in memory only, and it can be applied once.
+type Plan struct {
+	Changes  []Change // empty: already up to date
+	Warnings []string
+
+	run  func(ctx context.Context, emit func(Event)) error
+	used atomic.Bool
+}
+
+// NewPlan is for Target implementations. run makes the changes in order, emits an Event with Done set after each one, and then waits until the app is healthy.
+func NewPlan(changes []Change, warnings []string, run func(ctx context.Context, emit func(Event)) error) *Plan {
+	return &Plan{Changes: changes, Warnings: warnings, run: run}
+}
+
+// Empty reports whether the platform already matches.
+func (p *Plan) Empty() bool { return len(p.Changes) == 0 }
+
+// Apply makes the changes and waits for the release to be healthy. With an empty plan it only waits, which is how to re-attach to a running deploy. Cancelling ctx stops the wait and leaves a started rollout running. emit may be nil; it is never called concurrently.
+//
+// If anything fails, the error is an [*ApplyError] listing the changes already made.
+func (p *Plan) Apply(ctx context.Context, emit func(Event)) error {
+	if !p.used.CompareAndSwap(false, true) {
+		return ErrPlanUsed
+	}
+	var (
+		mu   sync.Mutex
+		done = make([]bool, len(p.Changes))
+	)
+	err := p.run(ctx, func(e Event) {
+		mu.Lock()
+		defer mu.Unlock()
+		if e.Done && e.Change >= 0 && e.Change < len(done) {
+			done[e.Change] = true
+		}
+		if e.Time.IsZero() {
+			e.Time = time.Now()
+		}
+		if emit != nil {
+			emit(e)
+		}
+	})
+	if err == nil {
+		return nil
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	failed := &ApplyError{Err: err}
+	for i, ok := range done {
+		if ok {
+			failed.Done = append(failed.Done, p.Changes[i])
+		}
+	}
+	return failed
+}
+
+// Action is what a Change does.
+type Action string
+
+const (
+	Create Action = "create"
+	Update Action = "update"
+	Delete Action = "delete"
+)
+
+// Change is one resource a plan touches.
+type Change struct {
+	Action   Action
+	Resource string // native name, such as "Deployment/web"
+	Fields   []FieldChange
+	Native   json.RawMessage // the object sent to the platform, with secrets masked
+}
+
+// FieldChange is one field that differs. Values that may be secret are masked.
+type FieldChange struct {
+	Path, Old, New string
+	Drift          bool // the live value was changed outside this library
+}
+
+// Event is progress during Apply.
+type Event struct {
+	Time    time.Time
+	Change  int // index into Plan.Changes, or -1 while waiting for health
+	Done    bool
+	Message string
+}
+
+// ApplyError wraps the cause of a failed Apply and lists the changes already made.
+type ApplyError struct {
+	Done []Change
+	Err  error
+}
+
+func (e *ApplyError) Error() string {
+	if len(e.Done) == 0 {
+		return e.Err.Error()
+	}
+	names := make([]string, len(e.Done))
+	for i, c := range e.Done {
+		names[i] = string(c.Action) + " " + c.Resource
+	}
+	return fmt.Sprintf("%v (already done: %s)", e.Err, strings.Join(names, ", "))
+}
+
+func (e *ApplyError) Unwrap() error { return e.Err }

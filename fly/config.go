@@ -1,0 +1,490 @@
+package fly
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"reflect"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+
+	jsonpatch "github.com/evanphx/json-patch/v5"
+	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/diff"
+	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
+	"github.com/superfly/fly-go"
+)
+
+// Our record of what we did lives in the Machine's metadata, inside the config, because Fly keeps that with every version. It holds names and Fly's digests, never a value.
+const (
+	metaApp     = "nsgo_deployer"    // the app name; marks a Machine as ours
+	metaRelease = "nsgo_release"     // the release ID
+	metaWrite   = "nsgo_write"       // one random ID per create or update, to find it again when the answer was lost
+	metaEnv     = "nsgo_env"         // names of the env variables we set
+	metaPatch   = "nsgo_patch"       // paths MachinePatch set, so they can be removed again
+	metaSecrets = "nsgo_secrets"     // digests of the declared secrets the Machine started with
+	metaSet     = "nsgo_secrets_set" // digests of the secrets we wrote; only these are ever deleted
+	metaHealthy = "nsgo_healthy"     // releases that were healthy at least once
+	metaPaused  = "nsgo_paused"      // present while stopped by Replicas 0; the services whose autostart we turned off
+	healthCheck = "nsgo_deployer"    // our check in config.checks, for apps without a public service
+	maxHealthy  = 50                 // releases remembered in metaHealthy
+)
+
+// recordKeys change with every write and say nothing about how the Machine runs, so they are never a reason for an update.
+var recordKeys = []string{metaRelease, metaWrite, metaEnv, metaPatch, metaSecrets, metaSet, metaHealthy, metaPaused}
+
+func metaOf(cfg map[string]any, key string) string {
+	meta, _ := cfg["metadata"].(map[string]any)
+	s, _ := meta[key].(string)
+	return s
+}
+
+func setMeta(cfg map[string]any, key, value string) {
+	meta, _ := cfg["metadata"].(map[string]any)
+	if meta == nil {
+		meta = map[string]any{}
+		cfg["metadata"] = meta
+	}
+	if value == "" {
+		delete(meta, key)
+		return
+	}
+	meta[key] = value
+}
+
+// record encodes a list or map for one metadata value.
+func record(v any) string {
+	if reflect.ValueOf(v).Len() == 0 {
+		return ""
+	}
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+func recorded[T any](cfg map[string]any, key string) (v T) {
+	_ = json.Unmarshal([]byte(metaOf(cfg, key)), &v)
+	return v
+}
+
+// clone copies v through JSON, which also turns typed values into the plain ones a decoded config has.
+func clone(v any) (map[string]any, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{}
+	err = json.Unmarshal(b, &out)
+	if out == nil {
+		out = map[string]any{}
+	}
+	return out, err
+}
+
+// overlay puts want over live. Keys of live that want does not name survive, and a nil in want removes a key. Arrays of equal length are combined element by element, so a setting added elsewhere to a service we also manage survives too.
+func overlay(live, want any) any {
+	switch want := want.(type) {
+	case map[string]any:
+		out := map[string]any{}
+		if l, ok := live.(map[string]any); ok {
+			out = maps.Clone(l)
+		}
+		for k, v := range want {
+			if v == nil {
+				delete(out, k)
+			} else {
+				out[k] = overlay(out[k], v)
+			}
+		}
+		return out
+	case []any:
+		l, _ := live.([]any)
+		out := make([]any, len(want))
+		for i, v := range want {
+			var old any
+			if len(l) == len(want) {
+				old = l[i]
+			}
+			out[i] = overlay(old, v)
+		}
+		return out
+	}
+	return want
+}
+
+// render returns the Machine config for app, starting from the live config of the Machine, or nil for a new one.
+func (t *Target) render(app deployer.App, live map[string]any) (map[string]any, error) {
+	base, err := clone(live)
+	if err != nil {
+		return nil, err
+	}
+	for _, path := range recorded[[]string](live, metaPatch) {
+		remove(base, strings.Split(path, "/"))
+	}
+	env := app.RuntimeEnv()
+	setEnv := map[string]any{}
+	for _, name := range recorded[[]string](live, metaEnv) {
+		setEnv[name] = nil
+	}
+	// Fly does not say which one wins if a name is both, so a plain value goes when the name is declared as a secret, whoever set it.
+	for name := range app.Secrets {
+		setEnv[name] = nil
+	}
+	for k, v := range env {
+		setEnv[k] = v
+	}
+	want := map[string]any{
+		"image":    app.Image,
+		"env":      setEnv,
+		"guest":    t.guest(base["guest"]),
+		"restart":  map[string]any{"policy": "always"},
+		"services": nil,
+		"checks":   map[string]any{healthCheck: nil},
+		"metadata": map[string]any{metaApp: app.Name},
+	}
+	// The canonical forms Fly returns: false for "off", and Go's own spelling of durations.
+	var check map[string]any
+	if app.HealthPath != "" {
+		check = map[string]any{"type": "http", "method": "GET", "path": app.HealthPath, "interval": "10s", "timeout": "5s", "grace_period": "5s"}
+	}
+	switch {
+	case t.cfg.Public && app.Port != 0:
+		service := map[string]any{
+			"protocol": "tcp", "internal_port": app.Port, "autostart": true, "autostop": false, "checks": nil,
+			"ports": []any{
+				map[string]any{"port": 80, "handlers": []any{"http"}, "force_https": true},
+				map[string]any{"port": 443, "handlers": []any{"tls", "http"}},
+			},
+		}
+		if check != nil {
+			service["checks"] = []any{check}
+		}
+		want["services"] = []any{service}
+	case check != nil:
+		check["port"] = app.Port
+		want["checks"] = map[string]any{healthCheck: check}
+	}
+	before, err := clone(overlay(base, want))
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := t.patch(before)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range sortedKeys(app.Secrets) {
+		if _, both := object(cfg["env"])[name]; both {
+			return nil, fmt.Errorf("MachinePatch must not set env.%s, which is declared as a secret", name)
+		}
+	}
+	setMeta(cfg, metaEnv, record(sortedKeys(env)))
+	setMeta(cfg, metaPatch, record(patchPaths(t.cfg.MachinePatch)))
+	return cfg, nil
+}
+
+// guest fills in the size. Whatever Config leaves at zero stays as it is on the Machine, and starts as Fly's smallest.
+func (t *Target) guest(live any) map[string]any {
+	g, _ := live.(map[string]any)
+	cpus, mem := number(g["cpus"]), number(g["memory_mb"])
+	kind, _ := g["cpu_kind"].(string)
+	if kind == "" {
+		kind = "shared"
+	}
+	if t.cfg.CPUs > 0 {
+		cpus = t.cfg.CPUs
+	}
+	cpus = max(cpus, 1)
+	// Fly refuses less than this much memory for each CPU.
+	perCPU := 256
+	if kind == "performance" {
+		perCPU = 2048
+	}
+	if t.cfg.MemoryMB > 0 {
+		mem = t.cfg.MemoryMB
+	} else {
+		mem = max(mem, cpus*perCPU)
+	}
+	return map[string]any{"cpu_kind": kind, "cpus": cpus, "memory_mb": mem}
+}
+
+func number(v any) int {
+	f, _ := v.(float64)
+	return int(f)
+}
+
+// patch applies MachinePatch and refuses one that would make App or our ownership record untrue.
+func (t *Target) patch(cfg map[string]any) (map[string]any, error) {
+	if len(t.cfg.MachinePatch) == 0 {
+		return cfg, nil
+	}
+	doc, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	merged, err := jsonpatch.MergePatch(doc, t.cfg.MachinePatch)
+	if err != nil {
+		return nil, fmt.Errorf("MachinePatch: %w", err)
+	}
+	out := map[string]any{}
+	if err := json.Unmarshal(merged, &out); err != nil {
+		return nil, fmt.Errorf("MachinePatch: %w", err)
+	}
+	if out["image"] != cfg["image"] {
+		return nil, errors.New("MachinePatch must not change image; set App.Image")
+	}
+	if out["containers"] != nil {
+		return nil, errors.New("MachinePatch must not set containers; they would run other images than App.Image")
+	}
+	for _, key := range append([]string{metaApp}, recordKeys...) {
+		if metaOf(out, key) != metaOf(cfg, key) {
+			return nil, fmt.Errorf("MachinePatch must not change metadata.%s", key)
+		}
+	}
+	return out, nil
+}
+
+// patchWarnings says what MachinePatch took away from the generated config.
+func (t *Target) patchWarnings(app deployer.App, cfg map[string]any) (out []string) {
+	if app.HealthPath != "" && !slices.Contains(checkPaths(cfg), app.HealthPath) {
+		out = append(out, "MachinePatch removes the health check on "+app.HealthPath+"; a release that does not answer there will count as healthy")
+	}
+	if t.cfg.Public && app.Port != 0 && !slices.ContainsFunc(objects(cfg["services"]), func(s map[string]any) bool { return number(s["internal_port"]) == app.Port }) {
+		out = append(out, fmt.Sprintf("MachinePatch removes the public service on port %d", app.Port))
+	}
+	return out
+}
+
+func object(v any) map[string]any { m, _ := v.(map[string]any); return m }
+
+func objects(v any) (out []map[string]any) {
+	list, _ := v.([]any)
+	for _, e := range list {
+		if m, ok := e.(map[string]any); ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// checks returns every check the config defines, on services and on the Machine.
+func checks(cfg map[string]any) (out []map[string]any) {
+	for _, s := range objects(cfg["services"]) {
+		out = append(out, objects(s["checks"])...)
+	}
+	top, _ := cfg["checks"].(map[string]any)
+	for _, k := range sortedKeys(top) {
+		if c, ok := top[k].(map[string]any); ok {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func checkPaths(cfg map[string]any) (out []string) {
+	for _, c := range checks(cfg) {
+		p, _ := c["path"].(string)
+		out = append(out, p)
+	}
+	return out
+}
+
+// patchPaths lists the values a merge patch sets, as slash-separated paths. Arrays are replaced whole, so they count as one value.
+func patchPaths(patch json.RawMessage) (out []string) {
+	var walk func(prefix string, v any)
+	walk = func(prefix string, v any) {
+		m, ok := v.(map[string]any)
+		if !ok {
+			out = append(out, prefix)
+			return
+		}
+		for _, k := range sortedKeys(m) {
+			// A key with a slash cannot be recorded this way; removing it from the patch later leaves it in place.
+			if !strings.Contains(k, "/") {
+				walk(strings.TrimPrefix(prefix+"/"+k, "/"), m[k])
+			}
+		}
+	}
+	var v any
+	if json.Unmarshal(patch, &v) == nil && v != nil {
+		walk("", v)
+	}
+	return out
+}
+
+func remove(cfg map[string]any, path []string) {
+	if len(path) == 1 {
+		delete(cfg, path[0])
+	} else if next, ok := cfg[path[0]].(map[string]any); ok {
+		remove(next, path[1:])
+	}
+}
+
+// pause turns off autostart, so Fly Proxy does not wake a Machine that was stopped with Replicas 0.
+func pause(cfg map[string]any) {
+	touched := []int{}
+	for i, s := range objects(cfg["services"]) {
+		if on, set := s["autostart"].(bool); on || !set {
+			s["autostart"] = false
+			touched = append(touched, i)
+		}
+	}
+	b, _ := json.Marshal(touched)
+	setMeta(cfg, metaPaused, string(b))
+}
+
+func unpause(cfg map[string]any) {
+	services := objects(cfg["services"])
+	for _, i := range recorded[[]int](cfg, metaPaused) {
+		if i < len(services) {
+			services[i]["autostart"] = true
+		}
+	}
+	setMeta(cfg, metaPaused, "")
+}
+
+// mayStop reports whether the config lets a Machine stop by itself without that being a fault.
+func mayStop(cfg map[string]any) bool {
+	restart, _ := cfg["restart"].(map[string]any)
+	if schedule, _ := cfg["schedule"].(string); schedule != "" || restart["policy"] != "always" {
+		return true
+	}
+	return slices.ContainsFunc(objects(cfg["services"]), func(s map[string]any) bool {
+		return s["autostop"] == true || s["autostop"] == "stop" || s["autostop"] == "suspend"
+	})
+}
+
+// comparable returns cfg in the one spelling used to compare and show it: without our records, without empty values Fly may add or leave out, and with one form of each duration and autostop value. autostart is kept when false, because leaving it out means true.
+func comparable(cfg map[string]any) map[string]any {
+	var walk func(key string, v any) any
+	walk = func(key string, v any) any {
+		switch v := v.(type) {
+		case map[string]any:
+			out := map[string]any{}
+			for k, c := range v {
+				if key == "env" || key == "metadata" {
+					out[k] = c
+				} else if c = walk(k, c); !empty(c) || (k == "autostart" && c == false) {
+					out[k] = c
+				}
+			}
+			return out
+		case []any:
+			out := make([]any, len(v))
+			for i, c := range v {
+				out[i] = walk("", c)
+			}
+			return out
+		case string:
+			switch key {
+			case "autostop":
+				return map[string]any{"off": false, "stop": true, "suspend": "suspend"}[v]
+			case "interval", "timeout", "grace_period":
+				if d, err := fly.ParseDuration(v); err == nil {
+					return d.String()
+				}
+			}
+		}
+		return v
+	}
+	out, _ := walk("", cfg).(map[string]any)
+	if meta, ok := out["metadata"].(map[string]any); ok {
+		meta = maps.Clone(meta)
+		for _, k := range recordKeys {
+			delete(meta, k)
+		}
+		out["metadata"] = meta
+	}
+	return out
+}
+
+func empty(v any) bool {
+	switch v := v.(type) {
+	case nil:
+		return true
+	case map[string]any:
+		return len(v) == 0
+	case []any:
+		return len(v) == 0
+	}
+	return reflect.ValueOf(v).IsZero()
+}
+
+// ownSetting matches the paths this package writes itself from App and Config. They are never secret. A header or an env variable someone else added is.
+var ownSetting = regexp.MustCompile(`^(image|state|region|name|guest\.(cpu_kind|cpus|memory_mb)|restart\.policy|metadata\.` + metaApp +
+	`|services\[\d+\]\.(protocol|internal_port|autostart|autostop)|services\[\d+\]\.ports\[\d+\]\.(port|force_https|handlers\[\d+\])` +
+	`|(services\[\d+\]\.checks\[\d+\]|checks\.` + healthCheck + `)\.(type|method|path|port|interval|timeout|grace_period))$`)
+
+// visible returns which paths of a config may be shown. env holds the names whose values came from App.Env, and patched the paths MachinePatch set.
+func visible(env []string, patched []string) func(path string) bool {
+	return func(path string) bool {
+		for _, p := range patched {
+			p = strings.ReplaceAll(p, "/", ".")
+			if path == p || strings.HasPrefix(path, p+".") || strings.HasPrefix(path, p+"[") {
+				return false
+			}
+		}
+		name, isEnv := strings.CutPrefix(path, "env.")
+		return ownSetting.MatchString(path) || isEnv && slices.Contains(env, name)
+	}
+}
+
+// compare returns the fields that differ between two configs.
+func compare(before, after map[string]any, show func(string) bool) ([]deployer.FieldChange, error) {
+	return diff.Fields(comparable(before), comparable(after), show)
+}
+
+// masked returns the object as it is sent to Fly, with every value that may be secret hidden and our own records left out.
+func masked(cfg map[string]any, show func(string) bool) json.RawMessage {
+	var walk func(path string, v any) any
+	walk = func(path string, v any) any {
+		switch v := v.(type) {
+		case map[string]any:
+			out := map[string]any{}
+			for k, c := range v {
+				out[k] = walk(strings.TrimPrefix(path+"."+k, "."), c)
+			}
+			return out
+		case []any:
+			out := make([]any, len(v))
+			for i, c := range v {
+				out[i] = walk(path+"["+strconv.Itoa(i)+"]", c)
+			}
+			return out
+		}
+		if show(path) {
+			return v
+		}
+		return redact.Mask
+	}
+	b, _ := json.Marshal(map[string]any{"config": walk("", comparable(cfg))})
+	return b
+}
+
+// patchSecrets returns the patch's string values that could be secret, for the redactor. Words from Fly's own vocabulary stay readable in Fly's messages.
+func patchSecrets(patch json.RawMessage) (out []string) {
+	words := []string{"cpu_kind", "policy", "autostop", "type", "protocol", "schedule", "persist_rootfs", "method", "interval", "timeout", "grace_period"}
+	var walk func(key string, v any)
+	walk = func(key string, v any) {
+		switch v := v.(type) {
+		case map[string]any:
+			for k, c := range v {
+				walk(k, c)
+			}
+		case []any:
+			for _, c := range v {
+				walk(key, c)
+			}
+		case string:
+			if !slices.Contains(words, key) {
+				out = append(out, v)
+			}
+		}
+	}
+	var v any
+	if json.Unmarshal(patch, &v) == nil {
+		walk("", v)
+	}
+	return out
+}

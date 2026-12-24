@@ -1,0 +1,86 @@
+//go:build demo
+
+package main
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/demo"
+)
+
+// platforms is a build of the app for trying it out: go run -tags demo ./cmd/nsgo-deployer. It reads any project file as one with the targets below, and deploys to memory.
+func platforms() backend {
+	live := deployer.App{Name: "web", Image: "ghcr.io/acme/web:2.8.1", Env: map[string]string{"LOG_LEVEL": "debug"}, Port: 8080, HealthPath: "/healthz", Replicas: new(3)}
+	next := deployer.App{Name: "web", Image: "ghcr.io/acme/web:2.9.0", Env: map[string]string{"LOG_LEVEL": "info", "FEATURE_CART": "on"}, Port: 8080, HealthPath: "/healthz", Replicas: new(3)}
+	targets := []target{
+		{Name: "production", Platform: "Fly", App: "web", Destination: "Fly.io organization acme, region nrt", Needs: []need{{Kind: needToken, Account: "fly/acme"}, {Kind: needAppSecret, Account: "DATABASE_URL", Optional: true}}},
+		{Name: "staging", Platform: "Kubernetes", App: "web", Destination: "Kubernetes context arn:aws:eks:eu-central-1:123456789012:cluster/staging-main at https://0123456789ABCDEF0123456789ABCDEF.gr7.eu-central-1.eks.amazonaws.com, namespace acme-storefront-staging", Needs: []need{{Kind: needKubeconfig, Account: "kubeconfig", Optional: true}, {Kind: needAppSecret, Account: "DATABASE_URL", Optional: true}}},
+		{Name: "office", Platform: "Docker", App: "web", Destination: "Docker on deploy@192.0.2.10:22", Needs: []need{{Kind: needKeyFile, Account: "ssh/deploy@192.0.2.10:22/key", Or: true}, {Kind: needPassphrase, Account: "ssh/deploy@192.0.2.10:22/passphrase", Optional: true}, {Kind: needPassword, Account: "ssh/deploy@192.0.2.10:22/password", Or: true}}},
+		{Name: "canary", Platform: "Kubernetes", App: "web", Destination: "Kubernetes context acme-canary at https://canary.k8s.example.com, namespace web"},
+	}
+	helper := &helperQuestion{Destination: targets[1].Destination, Kubeconfig: "~/.kube/config", Command: "aws", Args: []string{"--region", "eu-central-1", "eks", "get-token", "--cluster-name", "staging-main", "--output", "json"}, Env: []string{"AWS_PROFILE=staging"}}
+	hostKey := &hostKeyQuestion{Server: "deploy@192.0.2.10:22", Key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoDemoDemoDemoDemoDemoDemoDemoDemoDemoDemo", Fingerprint: "SHA256:uNiVztksCsDhcc0u9e8BrsJ9qfTqGJQqMvvZ5GJ4z9w"}
+
+	var mu sync.Mutex
+	open := map[string]*demo.Target{}
+	return backend{
+		Load: func(file string) ([]target, error) {
+			if _, err := os.Stat(file); err != nil {
+				return nil, err
+			}
+			if filepath.Base(filepath.Dir(file)) == "broken" {
+				return nil, errors.New(`nsgo-deployer.yaml: targets.production: unknown field "regoin"`)
+			}
+			return slices.Clone(targets), nil
+		},
+		Resolve: func(_, name, _ string) (string, error) {
+			i := slices.IndexFunc(targets, func(t target) bool { return t.Name == name })
+			return targets[i].Destination, nil
+		},
+		Open: func(ctx context.Context, file, name string, with connection) (deployer.Target, deployer.App, error) {
+			select {
+			case <-ctx.Done():
+				return nil, deployer.App{}, ctx.Err()
+			case <-time.After(400 * time.Millisecond):
+			}
+			switch {
+			case name == "staging" && !with.Helpers[helper.digest()]:
+				return nil, deployer.App{}, helper
+			case name == "office" && with.HostKeys[hostKey.Server] != hostKey.Key:
+				return nil, deployer.App{}, hostKey
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			t := open[file+name]
+			if t == nil {
+				t = demo.New(live, 900*time.Millisecond)
+				if name == "production" {
+					t.Drift(5)
+				}
+				open[file+name] = t
+			}
+			app := next
+			if name == "canary" {
+				app.Image = "ghcr.io/acme/web:2.9.1-broken"
+			}
+			if name == "production" || name == "staging" {
+				app.Secrets = map[string]deployer.Secret{"DATABASE_URL": with.Secrets["DATABASE_URL"]}
+			}
+			return t, app, nil
+		},
+		Create: func(file string, _ newProject) error {
+			f, err := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+			if err != nil {
+				return err
+			}
+			return f.Close()
+		},
+	}
+}

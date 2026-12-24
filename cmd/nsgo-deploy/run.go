@@ -1,0 +1,290 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/printable"
+)
+
+const usage = `Usage: nsgo-deploy <command> [flags] <target>
+
+Commands:
+  plan       show what would change, and change nothing
+  apply      show the plan, ask, then deploy and wait until healthy
+  status     show what is running
+  releases   list releases, newest first
+  rollback   go back to an earlier release: nsgo-deploy rollback <target> [release]
+  logs       print logs; -follow keeps going
+  destroy    remove everything this tool created for the app
+  targets    list the targets in the project file
+
+Flags:
+`
+
+// errUsage asks main for exit code 2. The message is already printed.
+var errUsage = errors.New("usage")
+
+// project is what the commands need from a project file.
+type targets interface {
+	Targets() []string
+	// Open returns the target called name and the app as it should run there.
+	Open(name string) (deployer.Target, deployer.App, error)
+	// Destination says in words where the opened target called name deploys to.
+	Destination(name string, opened deployer.Target) string
+}
+
+type command struct {
+	in   io.Reader
+	out  io.Writer
+	err  io.Writer
+	tty  bool // in is a person who can answer a question
+	load func(file string) (targets, error)
+}
+
+func (c command) run(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("nsgo-deploy", flag.ContinueOnError)
+	flags.SetOutput(c.err)
+	var (
+		file   = flags.String("f", "nsgo-deployer.yaml", "project `file`")
+		image  = flags.String("image", "", "deploy this `image` instead of the one in the project file")
+		yes    = flags.Bool("yes", false, "do not ask before changing anything")
+		follow = flags.Bool("follow", false, "keep printing new log lines")
+		since  = flags.Duration("since", 0, "only logs newer than this `duration`, such as 10m")
+	)
+	flags.Usage = func() {
+		fmt.Fprint(c.err, usage)
+		flags.PrintDefaults()
+	}
+	if len(args) == 0 {
+		flags.Usage()
+		return errUsage
+	}
+	verb := args[0]
+	// Flags may come before or after the target, because "apply prod -yes" is what people type.
+	var pos []string
+	for rest := args[1:]; ; {
+		if err := flags.Parse(rest); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return errUsage
+		}
+		if flags.NArg() == 0 {
+			break
+		}
+		pos, rest = append(pos, flags.Arg(0)), flags.Args()[1:]
+	}
+	if slices.Contains([]string{"help", "-h", "-help", "--help"}, verb) {
+		flags.Usage()
+		return nil
+	}
+	want := 1
+	switch verb {
+	case "targets":
+		want = 0
+	case "rollback":
+		want = max(1, min(2, len(pos)))
+	case "plan", "apply", "status", "releases", "logs", "destroy":
+	default:
+		fmt.Fprintf(c.err, "unknown command %q\n\n", verb)
+		flags.Usage()
+		return errUsage
+	}
+	if len(pos) != want {
+		fmt.Fprintf(c.err, "%s takes %d argument(s), got %d\n\n", verb, want, len(pos))
+		flags.Usage()
+		return errUsage
+	}
+
+	p, err := c.load(*file)
+	if err != nil {
+		return err
+	}
+	if verb == "targets" {
+		for _, name := range p.Targets() {
+			c.println(name)
+		}
+		return nil
+	}
+	target, app, err := p.Open(pos[0])
+	if err != nil {
+		return err
+	}
+	destination := p.Destination(pos[0], target)
+	if *image != "" {
+		app.Image = *image
+	}
+
+	switch verb {
+	case "plan":
+		plan, err := target.Plan(ctx, app)
+		if err != nil {
+			return err
+		}
+		c.show(plan, destination)
+		return nil
+	case "apply":
+		plan, err := target.Plan(ctx, app)
+		return c.apply(ctx, plan, err, destination, *yes)
+	case "rollback":
+		release := ""
+		if len(pos) == 2 {
+			release = pos[1]
+		} else if release, err = lastHealthy(ctx, target, app.Name); err != nil {
+			return err
+		}
+		plan, err := target.PlanRollback(ctx, app.Name, release)
+		return c.apply(ctx, plan, err, destination, *yes)
+	case "destroy":
+		plan, err := target.PlanDestroy(ctx, app.Name)
+		return c.apply(ctx, plan, err, destination, *yes)
+	case "status":
+		return c.status(ctx, target, app.Name)
+	case "releases":
+		return c.releases(ctx, target, app.Name)
+	default:
+		opts := deployer.LogOptions{Follow: *follow}
+		if *since > 0 {
+			opts.Since = time.Now().Add(-*since)
+		}
+		for line, err := range target.Logs(ctx, app.Name, opts) {
+			if err != nil {
+				return err
+			}
+			c.println(line.Instance, line.Text)
+		}
+		return nil
+	}
+}
+
+// lastHealthy picks the release a person means by "go back": the newest one that worked before the current one.
+func lastHealthy(ctx context.Context, target deployer.Target, app string) (string, error) {
+	releases, err := target.Releases(ctx, app)
+	if err != nil {
+		return "", err
+	}
+	current := slices.IndexFunc(releases, func(r deployer.Release) bool { return r.Current })
+	for _, r := range releases[current+1:] {
+		if r.Healthy && r.NoRollback == "" {
+			return r.ID, nil
+		}
+	}
+	return "", errors.New("no earlier healthy release to go back to; run releases to see what there is and name one")
+}
+
+// println prints one line. Its parts come from project files, platforms and running apps, so anything that could move the cursor, start a new line or reorder text is shown as an escape. Otherwise a value could hide the part of a plan a person is about to approve.
+func (c command) println(parts ...string) {
+	fmt.Fprintln(c.out, printable.Text(strings.Join(parts, " "), "\t"))
+}
+
+func (c command) show(plan *deployer.Plan, destination string) {
+	c.println("target:", destination)
+	for _, w := range plan.Warnings {
+		c.println("warning:", w)
+	}
+	if plan.Empty() {
+		fmt.Fprintln(c.out, "Nothing to change.")
+		return
+	}
+	for _, change := range plan.Changes {
+		c.println(string(change.Action), change.Resource)
+		for _, f := range change.Fields {
+			line := "  " + f.Path + ": "
+			switch {
+			case f.Old == "":
+				line += f.New
+			case f.New == "":
+				line += f.Old + " -> (removed)"
+			default:
+				line += f.Old + " -> " + f.New
+			}
+			if f.Drift {
+				line += "  (changed outside nsgo-deploy)"
+			}
+			c.println(line)
+		}
+	}
+}
+
+func (c command) apply(ctx context.Context, plan *deployer.Plan, err error, destination string, yes bool) error {
+	if err != nil {
+		return err
+	}
+	c.show(plan, destination)
+	if !plan.Empty() && !yes {
+		if !c.tty {
+			return errors.New("nothing was changed: pass -yes to apply without a terminal")
+		}
+		fmt.Fprint(c.out, "\nApply these changes? [y/N] ")
+		answer, _ := bufio.NewReader(c.in).ReadString('\n')
+		if a := strings.ToLower(strings.TrimSpace(answer)); a != "y" && a != "yes" {
+			return errors.New("nothing was changed")
+		}
+	}
+	err = plan.Apply(ctx, func(e deployer.Event) {
+		if e.Message != "" {
+			c.println(e.Message)
+		}
+	})
+	switch {
+	case errors.Is(err, deployer.ErrStale):
+		return fmt.Errorf("%w\nRun the command again to see the new plan", err)
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("%w\nA rollout that already started keeps running; run apply again to wait for it", err)
+	case err != nil:
+		return err
+	}
+	fmt.Fprintln(c.out, "Done.")
+	return nil
+}
+
+func (c command) status(ctx context.Context, target deployer.Target, app string) error {
+	s, err := target.Status(ctx, app)
+	if err != nil {
+		return err
+	}
+	if s.State == deployer.Absent {
+		c.println(app+":", string(s.State))
+		return nil
+	}
+	c.println(fmt.Sprintf("%s: %s, %d of %d ready", app, s.State, s.Ready, s.Wanted))
+	c.println("image   ", s.Image)
+	c.println("release ", s.Release)
+	for _, u := range s.URLs {
+		c.println("url     ", u)
+	}
+	for _, p := range s.Problems {
+		c.println("problem ", p)
+	}
+	return nil
+}
+
+func (c command) releases(ctx context.Context, target deployer.Target, app string) error {
+	releases, err := target.Releases(ctx, app)
+	if err != nil {
+		return err
+	}
+	for _, r := range releases {
+		mark, note := " ", ""
+		if r.Current {
+			mark = "*"
+		}
+		if r.Healthy {
+			note = "healthy"
+		}
+		if r.NoRollback != "" {
+			note = strings.TrimSpace(note + "  no rollback: " + r.NoRollback)
+		}
+		c.println(fmt.Sprintf("%s %s  %s  %s  %s", mark, r.ID, r.Time.Local().Format(time.DateTime), r.Image, note))
+	}
+	return nil
+}

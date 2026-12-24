@@ -1,0 +1,642 @@
+package deployview
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"iter"
+	"os/exec"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/deployview/locales"
+	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/i18n"
+	"github.com/nsgo-dev/nsgo/nsgotest"
+)
+
+// TestMain hands the main thread to the platform under nsgo test -target. The app's catalog decides which languages an app shows, so the tests stand for a host that speaks both.
+func TestMain(m *testing.M) {
+	i18n.SetApp(locales.Catalog)
+	nsgotest.Main(m)
+}
+
+// marker is in every secret the tests hand over, and must never be on screen.
+const marker = "MARKER-s3cr3t"
+
+// fake is a target whose answers a test sets. Its methods run on goroutines of their own, as a real target's do.
+type fake struct {
+	mu        sync.Mutex
+	status    deployer.Status
+	statusErr error
+	releases  []deployer.Release
+	changes   []deployer.Change
+	warnings  []string
+	planErr   error
+	apply     func(ctx context.Context, emit func(deployer.Event)) error
+	logs      []deployer.LogLine
+	logsErr   error
+	calls     []string
+	logOpts   []deployer.LogOptions
+	open      int // calls that have not returned
+}
+
+func (f *fake) set(fn func()) { f.mu.Lock(); defer f.mu.Unlock(); fn() }
+
+func (f *fake) call(name string) {
+	f.set(func() { f.calls = append(f.calls, name) })
+}
+
+func (f *fake) called(name string) (n int) {
+	f.set(func() {
+		for _, c := range f.calls {
+			if c == name {
+				n++
+			}
+		}
+	})
+	return n
+}
+
+func (f *fake) plan(name string) (*deployer.Plan, error) {
+	f.call(name)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.planErr != nil {
+		return nil, f.planErr
+	}
+	apply := f.apply
+	return deployer.NewPlan(slices.Clone(f.changes), f.warnings, func(ctx context.Context, emit func(deployer.Event)) error {
+		f.call("apply")
+		return apply(ctx, emit)
+	}), nil
+}
+
+func (f *fake) Plan(_ context.Context, app deployer.App) (*deployer.Plan, error) {
+	if v, _ := app.Secrets["TOKEN"].Reveal(); v != marker {
+		return nil, errors.New("the secret did not arrive")
+	}
+	return f.plan("plan")
+}
+func (f *fake) PlanRollback(_ context.Context, _, release string) (*deployer.Plan, error) {
+	return f.plan("rollback " + release)
+}
+func (f *fake) PlanDestroy(_ context.Context, app string) (*deployer.Plan, error) {
+	return f.plan("destroy " + app)
+}
+func (f *fake) Status(context.Context, string) (deployer.Status, error) {
+	f.call("status")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.status, f.statusErr
+}
+func (f *fake) Releases(context.Context, string) ([]deployer.Release, error) {
+	f.call("releases")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.releases), nil
+}
+func (f *fake) Logs(ctx context.Context, _ string, o deployer.LogOptions) iter.Seq2[deployer.LogLine, error] {
+	return func(yield func(deployer.LogLine, error) bool) {
+		var lines []deployer.LogLine
+		var err error
+		f.set(func() {
+			lines, err, f.open, f.logOpts = slices.Clone(f.logs), f.logsErr, f.open+1, append(f.logOpts, o)
+		})
+		defer f.set(func() { f.open-- })
+		for _, l := range lines {
+			if !yield(l, nil) {
+				return
+			}
+		}
+		if err != nil {
+			yield(deployer.LogLine{}, err)
+			return
+		}
+		if o.Follow {
+			<-ctx.Done()
+			yield(deployer.LogLine{}, ctx.Err())
+		}
+	}
+}
+
+func newFake() *fake {
+	at := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)
+	return &fake{
+		status: deployer.Status{State: deployer.Running, Release: "r3", Image: "registry.test/web:v3", Ready: 2, Wanted: 3, URLs: []string{"https://web.test"}},
+		releases: []deployer.Release{
+			{ID: "r3", Image: "registry.test/web:v3", Time: at, Current: true, Healthy: true},
+			{ID: "r2", Image: "registry.test/web:v2", Time: at.Add(-time.Hour)},
+			{ID: "r1", Image: "registry.test/web:v1", Time: at.Add(-2 * time.Hour), Healthy: true},
+			{ID: "r0", Image: "registry.test/web:v0", Time: at.Add(-3 * time.Hour), Healthy: true, NoRollback: "the image is gone"},
+		},
+		changes: []deployer.Change{
+			{Action: deployer.Create, Resource: "Secret/web", Fields: []deployer.FieldChange{{Path: "data.TOKEN", New: "[secret]"}}, Native: json.RawMessage(`{"kind":"Secret","data":{"TOKEN":"[secret]"}}`)},
+			{Action: deployer.Update, Resource: "Deployment/web", Fields: []deployer.FieldChange{
+				{Path: "spec.image", Old: "registry.test/web:v3", New: "registry.test/web:v4"},
+				{Path: "spec.replicas", Old: "5", New: "3", Drift: true},
+				{Path: "env.OLD", Old: "gone"},
+			}, Native: json.RawMessage(`{"kind":"Deployment"}`)},
+		},
+		warnings: []string{"the image is a tag and can move"},
+		apply: func(_ context.Context, emit func(deployer.Event)) error {
+			emit(deployer.Event{Change: 0, Done: true, Message: "created Secret/web"})
+			emit(deployer.Event{Change: 1, Done: true, Message: "updated Deployment/web"})
+			emit(deployer.Event{Change: -1, Message: "2 of 3 ready"})
+			return nil
+		},
+	}
+}
+
+func testApp() deployer.App {
+	return deployer.App{Name: "web", Image: "registry.test/web:v4", Secrets: map[string]deployer.Secret{"TOKEN": deployer.NewSecret(marker)}}
+}
+
+const wait = 5 * time.Second
+
+// start shows f and, when the test ends, looks for the secret in what is on screen then.
+func start(t *testing.T, f *fake, opts ...nsgotest.Option) *nsgotest.App {
+	t.Helper()
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{Panel{Model: Bind(cx, f, testApp())}}}
+	}, append([]nsgotest.Option{nsgotest.Size(900, 700), nsgotest.Idiom(core.IdiomDesktop)}, opts...)...)
+	app.WaitUntil(wait, func() bool { return f.called("status") > 0 && f.called("releases") > 0 })
+	app.WaitFor("id:release-r3", wait)
+	t.Cleanup(func() { noMarker(t, app) })
+	return app
+}
+
+func noMarker(t *testing.T, app *nsgotest.App) {
+	t.Helper()
+	if strings.Contains(app.Dump(), marker) || strings.Contains(strings.Join(app.Texts(), "\n"), marker) {
+		t.Errorf("the secret is on screen:\n%s", strings.Join(app.Texts(), "\n"))
+	}
+}
+
+func shows(app *nsgotest.App, s string) bool {
+	return strings.Contains(strings.Join(app.Texts(), "\n"), s)
+}
+
+func mustShow(t *testing.T, app *nsgotest.App, want ...string) {
+	t.Helper()
+	for _, w := range want {
+		if !shows(app, w) {
+			t.Errorf("%q is not on screen:\n%s", w, strings.Join(app.Texts(), "\n"))
+		}
+	}
+}
+
+// openPlan asks for the deploy's plan and waits for it.
+func openPlan(t *testing.T, app *nsgotest.App) {
+	t.Helper()
+	app.Press("id:review-changes")
+	app.WaitFor("id:changes", wait)
+}
+
+func TestShowsWhatRuns(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.status.State = deployer.Failing
+	f.status.Problems = []string{"ImagePullBackOff: not found"}
+	app := start(t, f)
+	mustShow(t, app, "web", "Failing", "2 of 3 ready", "registry.test/web:v3", "https://web.test", "ImagePullBackOff: not found")
+	if app.Exists("id:changes") || f.called("plan") != 0 {
+		t.Error("a plan was made before anyone asked")
+	}
+}
+
+func TestStatusFollowsAndKeepsTheLastAnswer(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	app := start(t, f)
+	f.set(func() { f.status.Ready = 3 })
+	app.Press("id:refresh")
+	app.WaitUntil(wait, func() bool { return shows(app, "3 of 3 ready") })
+
+	// A shown panel reads again by itself, and a failure keeps what was known.
+	f.set(func() { f.statusErr = errors.New("connection refused") })
+	app.Advance(pollStill + time.Second)
+	app.WaitUntil(wait, func() bool { return shows(app, "connection refused") })
+	mustShow(t, app, "Running", "3 of 3 ready", "Could not read what is running")
+}
+
+func TestPlanThenApply(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	app := start(t, f)
+	openPlan(t, app)
+	mustShow(t, app, "Deploy web", "2 changes", "the image is a tag and can move", "Secret/web", "registry.test/web:v3  \u2192  registry.test/web:v4", "Changed outside", "gone  \u2192  removed", "[secret]")
+	if f.called("apply") != 0 {
+		t.Fatal("applied without a confirmation")
+	}
+	if app.Exists("id:native-object") {
+		t.Error("the native object shows unasked")
+	}
+	app.Press("id:native-Deployment/web")
+	if got := app.Find("id:native-object").Text; !strings.Contains(got, `"kind": "Deployment"`) {
+		t.Errorf("native object %q", got)
+	}
+	noMarker(t, app)
+
+	f.set(func() { f.status.Image = "registry.test/web:v4" })
+	app.Press("role:button Apply 2 changes")
+	app.WaitFor("text:Deployed and healthy", wait)
+	mustShow(t, app, "created Secret/web", "2 of 3 ready")
+	if n := len(app.Query("id:steps >> label:Done")); n != 3 {
+		t.Errorf("%d steps are done, want both changes and the wait", n)
+	}
+	app.Press("role:button Close")
+	app.WaitUntil(wait, func() bool { return app.Exists("id:image") && app.Find("id:image").Text == "registry.test/web:v4" })
+}
+
+func TestCancelChangesNothing(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	app := start(t, f)
+	openPlan(t, app)
+	app.Press("role:button Cancel")
+	app.WaitFor("id:review-changes", wait)
+	if f.called("apply") != 0 {
+		t.Error("cancelling applied the plan")
+	}
+}
+
+func TestProgressAndStop(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	next := make(chan struct{})
+	f.apply = func(ctx context.Context, emit func(deployer.Event)) error {
+		emit(deployer.Event{Change: 0, Message: "creating Secret/web"})
+		<-next
+		emit(deployer.Event{Change: 0, Done: true, Message: "created Secret/web"})
+		<-ctx.Done()
+		return fmt.Errorf("client rate limiter: %w", errors.New("call ended"))
+	}
+	app := start(t, f)
+	openPlan(t, app)
+	app.Press("id:apply")
+	app.WaitFor("text:creating Secret/web", wait)
+	if n := len(app.Query("id:steps >> label:Applying")); n != 1 {
+		t.Errorf("%d steps are running, want 1", n)
+	}
+	if app.Exists("id:leave") || app.Exists("id:review-changes") {
+		t.Error("the user can leave a running apply without stopping it")
+	}
+	close(next)
+	app.WaitUntil(wait, func() bool { return len(app.Query("id:steps >> label:Done")) == 1 })
+	app.Press("role:button Stop")
+	app.WaitFor("role:button Plan again", wait)
+	mustShow(t, app, "Changes already made stay")
+	if n := len(app.Query("id:steps >> label:Done")); n != 1 {
+		t.Errorf("%d steps are done after stopping, want 1", n)
+	}
+	app.Press("role:button Plan again")
+	app.WaitFor("id:changes", wait)
+	if f.called("plan") != 2 {
+		t.Errorf("planned %d times", f.called("plan"))
+	}
+}
+
+func TestStalePlanOffersANewOne(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.apply = func(_ context.Context, emit func(deployer.Event)) error {
+		emit(deployer.Event{Change: 0, Done: true})
+		return fmt.Errorf("Deployment/web: %w", deployer.ErrStale)
+	}
+	app := start(t, f)
+	openPlan(t, app)
+	app.Press("id:apply")
+	app.WaitFor("text:The live state changed after this plan was made", wait)
+	mustShow(t, app, "Deployment/web: live state changed")
+	f.set(func() { f.changes = f.changes[1:] })
+	app.Press("role:button Plan again")
+	app.WaitFor("role:button Apply 1 change", wait)
+	if f.called("apply") != 1 {
+		t.Error("planning again applied the plan")
+	}
+}
+
+func TestFailures(t *testing.T) {
+	t.Parallel()
+	t.Run("plan", func(t *testing.T) {
+		t.Parallel()
+		f := newFake()
+		f.planErr = fmt.Errorf("Service/web: %w", deployer.ErrNotOwned)
+		app := start(t, f)
+		app.Press("id:review-changes")
+		app.WaitFor("text:Could not plan", wait)
+		mustShow(t, app, "Service/web: resource exists and was not created by this library")
+		f.set(func() { f.planErr = nil })
+		app.Press("role:button Try again")
+		app.WaitFor("id:changes", wait)
+	})
+	for name, tc := range map[string]struct {
+		err  error
+		want string
+	}{
+		"unhealthy": {fmt.Errorf("%w: CrashLoopBackOff", deployer.ErrUnhealthy), "The new release did not become healthy"},
+		"other":     {errors.New("403 forbidden"), "Could not finish"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFake()
+			f.apply = func(_ context.Context, emit func(deployer.Event)) error {
+				emit(deployer.Event{Change: 0, Done: true})
+				return tc.err
+			}
+			app := start(t, f)
+			openPlan(t, app)
+			app.Press("id:apply")
+			app.WaitFor("text:"+tc.want, wait)
+			// What was already changed is part of the error, as the user has to know it.
+			mustShow(t, app, tc.err.Error(), "already done: create Secret/web")
+			app.Press("role:button Close")
+			app.WaitFor("id:review-changes", wait)
+		})
+	}
+}
+
+func TestEmptyPlan(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.changes = nil
+	app := start(t, f)
+	app.Press("id:review-changes")
+	app.WaitFor("text:Already up to date", wait)
+	if app.Exists("id:apply") {
+		t.Error("there is something to apply in an empty plan")
+	}
+	app.Press("role:button Close")
+
+	// A rollout that is still moving can be followed through an empty plan.
+	f.set(func() { f.status.State = deployer.Updating })
+	app.Press("id:refresh")
+	app.WaitUntil(wait, func() bool { return shows(app, "Updating") })
+	app.Press("id:review-changes")
+	app.WaitFor("role:button Wait until healthy", wait)
+	app.Press("role:button Wait until healthy")
+	app.WaitFor("text:Deployed and healthy", wait)
+}
+
+func TestRollback(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	app := start(t, f)
+	mustShow(t, app, "the image is gone", "Current", "Last healthy")
+	if app.Exists("id:release-r0 >> id:roll-back") || app.Exists("id:release-r3 >> id:roll-back") {
+		t.Error("a release that cannot come back offers to")
+	}
+
+	// The menu skips r2, which never worked.
+	app.Press("id:more")
+	app.Press("id:roll-back-last")
+	app.WaitFor("text:Roll back web to r1", wait)
+	app.WaitFor("id:changes", wait)
+	if f.called("rollback r1") != 1 || shows(app, "never seen healthy") {
+		t.Errorf("calls %v", f.calls)
+	}
+	app.Press("role:button Apply 2 changes")
+	app.WaitFor("text:Rolled back and healthy", wait)
+	app.Press("role:button Close")
+
+	app.WaitFor("id:release-r2 >> id:roll-back", wait)
+	app.Press("id:release-r2 >> id:roll-back")
+	app.WaitFor("id:changes", wait)
+	mustShow(t, app, "This release was never seen healthy.")
+}
+
+func TestDestroyNeedsTheName(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.changes = []deployer.Change{{Action: deployer.Delete, Resource: "Deployment/web"}}
+	f.apply = func(_ context.Context, emit func(deployer.Event)) error {
+		emit(deployer.Event{Change: 0, Done: true, Message: "deleted"})
+		return nil
+	}
+	app := start(t, f)
+	app.Press("id:more")
+	app.Press("id:destroy")
+	app.WaitFor("id:confirm-name", wait)
+	mustShow(t, app, "Destroy web", "Deployment/web")
+	if app.Enabled("id:apply") {
+		t.Fatal("destroy is allowed without the name")
+	}
+	app.Type("id:confirm-name", "we")
+	app.Submit("id:confirm-name")
+	if app.Enabled("id:apply") || f.called("apply") != 0 {
+		t.Fatal("half a name is enough to destroy")
+	}
+	app.Type("id:confirm-name", "b")
+	f.set(func() { f.status, f.releases = deployer.Status{State: deployer.Absent}, nil })
+	app.Press("id:apply")
+	app.WaitFor("text:Destroyed", wait)
+	app.Press("role:button Close")
+	app.WaitUntil(wait, func() bool { return shows(app, "Not deployed") && shows(app, "No releases yet") })
+	app.Press("id:more")
+	if app.Enabled("id:destroy") {
+		t.Error("an app that is not deployed can be destroyed")
+	}
+}
+
+func TestLogs(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.logs = []deployer.LogLine{{Instance: "web-1", Text: "listening on 8080"}, {Instance: "web-2", Text: "ready"}}
+	app := start(t, f)
+	if len(f.logOpts) != 0 {
+		t.Error("logs are read before anyone looks at them")
+	}
+	app.Press("id:tab-logs")
+	app.WaitFor("text:listening on 8080", wait)
+	mustShow(t, app, "web-1", "web-2")
+	reading := func() (n int, last deployer.LogOptions) {
+		f.set(func() { n, last = f.open, f.logOpts[len(f.logOpts)-1] })
+		return n, last
+	}
+	if n, o := reading(); n != 1 || !o.Follow || o.Since.IsZero() {
+		t.Errorf("%d streams, options %+v", n, o)
+	}
+	app.Press("id:copy")
+
+	app.Press("id:follow")
+	app.WaitUntil(wait, func() bool { n, o := reading(); return n == 0 && !o.Follow })
+	app.WaitFor("text:listening on 8080", wait)
+
+	f.set(func() { f.logs, f.logsErr = nil, errors.New("container is waiting") })
+	app.Press("id:reload-logs")
+	app.WaitFor("text:container is waiting", wait)
+	mustShow(t, app, "The log stream broke", "No log lines")
+
+	f.set(func() { f.logsErr = nil })
+	app.Press("id:follow")
+	app.WaitFor("text:Waiting for log lines", wait)
+	app.WaitUntil(wait, func() bool { n, _ := reading(); return n == 1 })
+	app.Press("id:tab-releases")
+	app.WaitUntil(wait, func() bool { n, _ := reading(); return n == 0 })
+}
+
+func TestLinesStayBounded(t *testing.T) {
+	t.Parallel()
+	var tl tail
+	asked := 0
+	for range 3 * maxLines {
+		if tl.add(deployer.LogLine{}) {
+			asked++
+		}
+	}
+	if asked != 1 {
+		t.Errorf("asked %d times for one take", asked)
+	}
+	k := lines{}.with(tl.take()).with([]deployer.LogLine{{Text: "last"}})
+	if len(k.all) != maxLines || k.all[maxLines-1].Text != "last" || k.first == 0 {
+		t.Errorf("%d lines from %d", len(k.all), k.first)
+	}
+}
+
+// TestStopsWithTheView takes the panel away in the middle of an apply and of a log stream.
+func TestStopsWithTheView(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	cancelled := make(chan struct{})
+	f.apply = func(ctx context.Context, _ func(deployer.Event)) error {
+		<-ctx.Done()
+		close(cancelled)
+		return ctx.Err()
+	}
+	var shown *core.Signal[bool]
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		shown = core.NewSignal(cx, true)
+		return core.Show{When: shown.Get, Then: func(cx *core.Scope) core.Node { return Panel{Model: Bind(cx, f, testApp())} }}
+	}, nsgotest.Size(900, 700))
+	app.WaitFor("id:release-r3", wait)
+	openPlan(t, app)
+	app.Press("id:apply")
+	app.WaitUntil(wait, func() bool { return f.called("apply") == 1 })
+	app.Post(func() { shown.Set(false) })
+	app.WaitUntil(wait, func() bool {
+		select {
+		case <-cancelled:
+			return true
+		default:
+			return false
+		}
+	})
+	n := f.called("status")
+	app.Advance(2 * pollStill)
+	if f.called("status") != n {
+		t.Error("the status is read without a view")
+	}
+}
+
+func TestSpeaksChinese(t *testing.T) {
+	t.Parallel()
+	app := start(t, newFake(), nsgotest.Locale("zh-CN"))
+	mustShow(t, app, "运行中", "2/3 就绪")
+	openPlan(t, app)
+	mustShow(t, app, "部署 web", "应用 2 项变更", "外部修改")
+}
+
+// TestImportsNoPlatform keeps the view embeddable: a host that deploys to one platform must not link the others.
+// TestShowsWhereAPlanGoes looks for the destination wherever a plan can be confirmed, and only there.
+func TestShowsWhereAPlanGoes(t *testing.T) {
+	t.Parallel()
+	const where = "Docker on deploy@192.0.2.10:22"
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		m := Bind(cx, newFake(), testApp())
+		m.Destination = where
+		return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{Panel{Model: m}}}
+	}, nsgotest.Size(900, 700), nsgotest.Idiom(core.IdiomDesktop))
+	app.WaitFor("id:release-r3", wait)
+	if shows(app, where) {
+		t.Error("the destination is on screen without a plan to confirm")
+	}
+	openPlan(t, app)
+	mustShow(t, app, where)
+	app.Press("id:leave")
+	app.Press("id:more")
+	app.Press("id:destroy")
+	app.WaitFor("id:confirm-name", wait)
+	mustShow(t, app, where)
+}
+
+// TestShowsHiddenCharacters uses text that a project file or a platform could send to reorder or hide part of a plan.
+func TestShowsHiddenCharacters(t *testing.T) {
+	t.Parallel()
+	const sent, shown = "a\u202eb\x1b[2Kc", `a\u202eb\x1b[2Kc`
+	f := newFake()
+	f.changes = []deployer.Change{{Action: deployer.Update, Resource: "R" + sent, Native: json.RawMessage("{\"n\":\"n\u202en\"}"), Fields: []deployer.FieldChange{{Path: "p" + sent, Old: "o" + sent, New: "n" + sent}}}}
+	f.warnings = []string{"w" + sent}
+	f.apply = func(_ context.Context, emit func(deployer.Event)) error {
+		emit(deployer.Event{Change: 0, Message: "e" + sent})
+		return errors.New("f" + sent)
+	}
+	f.logs = []deployer.LogLine{{Instance: "i" + sent, Text: "l" + sent}, {Instance: "other", Text: "x"}}
+	app := start(t, f)
+	openPlan(t, app)
+	mustShow(t, app, "R"+shown, "p"+shown, "o"+shown, "n"+shown, "w"+shown)
+	app.Press("id:native-R" + sent)
+	mustShow(t, app, `n\u202en`)
+	app.Press("id:apply")
+	app.WaitFor("id:plan-again", wait)
+	mustShow(t, app, "e"+shown, "f"+shown)
+	app.Press("id:leave")
+	app.Press("id:tab-logs")
+	app.WaitUntil(wait, func() bool { return shows(app, "l"+shown) })
+	mustShow(t, app, "i"+shown)
+	if text := strings.Join(app.Texts(), "\n"); strings.ContainsAny(text, "\u202e\x1b") {
+		t.Errorf("a hidden character is on screen: %q", text)
+	}
+}
+
+func TestImportsNoPlatform(t *testing.T) {
+	t.Parallel()
+	out, err := exec.Command("go", "list", "-deps", ".").Output()
+	if err != nil {
+		t.Skip("go list does not run here:", err)
+	}
+	const module = "github.com/nsgo-dev/nsgo-deployer"
+	for pkg := range strings.Lines(string(out)) {
+		pkg = strings.TrimSpace(pkg)
+		if strings.HasPrefix(pkg, module) && pkg != module && !strings.HasPrefix(pkg, module+"/deployview") && pkg != module+"/internal/printable" {
+			t.Errorf("deployview imports %s", pkg)
+		}
+	}
+}
+
+// TestLongValuesStayInThePlan shows a digest, longer than a line, in a window as narrow as the app allows.
+func TestLongValuesStayInThePlan(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	digest := "registry.test/web@sha256:" + strings.Repeat("0123456789abcdef", 4)
+	f.changes = []deployer.Change{{Action: deployer.Update, Resource: "Deployment/web", Fields: []deployer.FieldChange{{Path: "spec.image", Old: "registry.test/web:v3", New: digest}}}}
+	app := start(t, f, nsgotest.Size(458, 480))
+	openPlan(t, app)
+	card, value := app.Find("id:change-Deployment/web").Bounds(), app.Find("id:value-spec.image").Bounds()
+	if end, edge := value.Origin.X+value.Size.Width, card.Origin.X+card.Size.Width; end > edge {
+		t.Errorf("the value ends at %v, past the plan's edge at %v", end, edge)
+	}
+	if value.Size.Height < 30 {
+		t.Errorf("the value is %v high, too low to show %d characters", value.Size.Height, len(digest))
+	}
+}
+
+// TestCancelOutlivesTheArrivalOfThePlan looks for the same button before and after: one built anew in between a user's press and release never hears of the press.
+func TestCancelOutlivesTheArrivalOfThePlan(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	app := start(t, f)
+	f.mu.Lock() // the platform does not answer
+	app.Press("id:review-changes")
+	before := app.Find("id:leave").ID
+	f.mu.Unlock()
+	app.WaitFor("id:changes", wait)
+	if after := app.Find("id:leave").ID; after != before {
+		t.Errorf("Cancel was view %v while planning and is view %v with the plan", before, after)
+	}
+}
