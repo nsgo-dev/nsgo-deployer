@@ -34,7 +34,7 @@ type rollout struct {
 	release string
 	secret  *want
 	destroy bool
-	hide    []string // the secret values known when the plan was made
+	hide    []string // the secret values known so far
 	red     *redact.Redactor
 }
 
@@ -483,6 +483,9 @@ func (r *rollout) waitHealthy(ctx context.Context, emit func(deployer.Event)) er
 				failed = notReady(all, r.release)
 			}
 		}
+		if why != "" {
+			why += r.t.evidence(ctx, failed)
+		}
 		if why != "" || note != said {
 			if err := r.learn(ctx, &d, all); err != nil {
 				if why != "" {
@@ -492,17 +495,18 @@ func (r *rollout) waitHealthy(ctx context.Context, emit func(deployer.Event)) er
 			}
 		}
 		if why != "" {
-			return fmt.Errorf("%w: %s%s", deployer.ErrUnhealthy, why, r.t.evidence(ctx, failed))
+			return fmt.Errorf("%w: %s", deployer.ErrUnhealthy, why)
 		}
 		if s := d.Status; s.ObservedGeneration != last.ObservedGeneration || s.Replicas != last.Replicas || s.UpdatedReplicas != last.UpdatedReplicas || s.AvailableReplicas != last.AvailableReplicas {
 			last, moved = s, time.Now()
 		}
 		// Kubernetes only times a new pod template, not scaling or a release that was complete once, and it says nothing if its controller is down.
 		if limit := r.t.patience(&d); time.Since(moved) > limit {
+			note += r.t.evidence(ctx, notReady(all, r.release))
 			if err := r.learn(ctx, &d, all); err != nil {
 				return fmt.Errorf("%w: no progress for %s, but the reason cannot be shown: %w", deployer.ErrUnhealthy, limit, err)
 			}
-			return fmt.Errorf("%w: no progress for %s: %s%s", deployer.ErrUnhealthy, limit, note, r.t.evidence(ctx, notReady(all, r.release)))
+			return fmt.Errorf("%w: no progress for %s: %s", deployer.ErrUnhealthy, limit, note)
 		}
 		if note != said {
 			said = note
@@ -514,13 +518,14 @@ func (r *rollout) waitHealthy(ctx context.Context, emit func(deployer.Event)) er
 	}
 }
 
-// learn hides the values of all Secrets that the pods can see by now, before anything the cluster or the app says is passed on. Since the plan was made, one may have been rotated or added by an admission webhook.
+// learn hides the values of all Secrets that the pods can see by now, as well as those learned earlier. It is called after something the cluster or the app says was read and before it is passed on, because a Secret may be created, rotated or added by an admission webhook at any time.
 func (r *rollout) learn(ctx context.Context, d *appsv1.Deployment, all []corev1.Pod) error {
 	known, err := r.t.secretsOf(ctx, nil, podSpecs(d, all)...)
 	if err != nil {
 		return err
 	}
-	r.red = r.t.redactor(known, r.hide...)
+	r.hide = append(r.hide, values(known)...)
+	r.red = r.t.redactor(nil, r.hide...)
 	return nil
 }
 

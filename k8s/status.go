@@ -173,21 +173,10 @@ func (t *Target) status(ctx context.Context, app string) (deployer.Status, error
 		s.Release = history[i].ID
 	}
 
-	// The cluster's messages may repeat a secret, so without the right to read Secrets only the reasons can be shown.
 	all, err := t.pods(ctx, &d)
 	if err != nil {
 		return none, err
 	}
-	known, err := t.visibleSecrets(ctx, app, &d, all)
-	clean := t.redactor(known).String
-	if isForbidden(err) {
-		clean = func(text string) string {
-			return strings.Join(strings.SplitN(text, ": ", 3)[:min(2, strings.Count(text, ": ")+1)], ": ")
-		}
-	} else if err != nil {
-		return none, err
-	}
-
 	failing := false
 	for i := range all {
 		p := &all[i]
@@ -202,15 +191,27 @@ func (t *Target) status(ctx context.Context, app string) (deployer.Status, error
 			}
 		}
 		if tr.text != "" {
-			s.Problems = append(s.Problems, clean(tr.text))
+			s.Problems = append(s.Problems, tr.text)
 			failing = failing || tr.failing
 		}
 	}
 	for _, c := range d.Status.Conditions {
 		if c.Type == appsv1.DeploymentReplicaFailure && c.Status == corev1.ConditionTrue || c.Reason == "ProgressDeadlineExceeded" {
-			s.Problems = append(s.Problems, clean("Deployment "+app+": "+c.Reason+": "+c.Message))
+			s.Problems = append(s.Problems, "Deployment "+app+": "+c.Reason+": "+c.Message)
 			failing = true
 		}
+	}
+	// The cluster's messages may repeat a secret. The Secrets are read after them, so that one created in between is known. Without the right to read Secrets only the reasons can be shown.
+	known, err := t.visibleSecrets(ctx, app, &d, all)
+	if err != nil && !isForbidden(err) {
+		return none, err
+	}
+	red := t.redactor(known)
+	for i, text := range s.Problems {
+		if err != nil {
+			text = strings.Join(strings.SplitN(text, ": ", 3)[:min(2, strings.Count(text, ": ")+1)], ": ")
+		}
+		s.Problems[i] = red.String(text)
 	}
 	done, _ := progress(&d)
 	switch {

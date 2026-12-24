@@ -241,6 +241,10 @@ func (t *Target) recorded(ctx context.Context, m *logMask, d *appsv1.Deployment,
 			}
 		}
 	}
+	// Again, for a container that restarted before its log was opened.
+	if err := m.learn(ctx, d, all); err != nil {
+		return err
+	}
 	for len(sources) > 0 {
 		s := slices.MinFunc(sources, func(a, b *source) int { return a.line.Time.Compare(b.line.Time) })
 		if !yield(s.line) {
@@ -265,12 +269,19 @@ func (t *Target) follow(ctx context.Context, m *logMask, since time.Time, yield 
 	defer wg.Wait()
 	defer cancel()
 
-	lines := make(chan deployer.LogLine)
+	type item struct {
+		deployer.LogLine
+		first *corev1.Pod // set on the first line after a log was opened
+	}
+	lines := make(chan item)
 	ended := make(chan types.UID)
 	open := map[types.UID]bool{}
 	last := map[types.UID]time.Time{} // of the lines passed on, to continue after a restart
-	seen := map[string]bool{}
-	start := func(p *corev1.Pod) string { _, restarts, _ := run(p, m.app); return fmt.Sprint(p.UID, "/", restarts) }
+	// While a crashed container waits for its next run, the cluster serves the log of the last one.
+	opens := func(p corev1.Pod) bool {
+		_, restarts, started := run(&p, m.app)
+		return !open[p.UID] && (started || restarts > 0)
+	}
 	poll := time.NewTicker(t.poll)
 	defer poll.Stop()
 	for {
@@ -282,22 +293,18 @@ func (t *Target) follow(ctx context.Context, m *logMask, since time.Time, yield 
 		if err != nil {
 			return err
 		}
-		// Before the log of a new pod or container is opened, because a deploy during the follow may bring new secrets, and a restarted container reads them again.
-		if slices.ContainsFunc(all, func(p corev1.Pod) bool { return !seen[start(&p)] }) {
+		// Whenever a log is opened, because the container may have started long after its pod appeared, with a Secret that was not there before.
+		if slices.ContainsFunc(all, opens) {
 			if err := m.learn(ctx, d, all); err != nil {
 				return err
-			}
-			for i := range all {
-				seen[start(&all[i])] = true
 			}
 		}
 		for i := range all {
 			p := &all[i]
-			name, restarts, started := run(p, m.app)
-			// While a crashed container waits for its next run, the cluster serves the log of the last one.
-			if !started && restarts == 0 || open[p.UID] || !m.covers(p) {
+			if !opens(*p) || !m.covers(p) {
 				continue
 			}
+			name, _, _ := run(p, m.app)
 			from := since
 			if !last[p.UID].IsZero() {
 				from = last[p.UID]
@@ -317,6 +324,7 @@ func (t *Target) follow(ctx context.Context, m *logMask, since time.Time, yield 
 					return // the pod may be gone; the next look decides
 				}
 				defer s.body.Close()
+				first := p
 				for {
 					l, err := s.next()
 					if err != nil {
@@ -327,7 +335,8 @@ func (t *Target) follow(ctx context.Context, m *logMask, since time.Time, yield 
 						continue
 					}
 					select {
-					case lines <- l:
+					case lines <- item{l, first}:
+						first = nil
 					case <-ctx.Done():
 						return
 					}
@@ -341,12 +350,18 @@ func (t *Target) follow(ctx context.Context, m *logMask, since time.Time, yield 
 			case id := <-ended:
 				delete(open, id)
 			case l := <-lines:
+				if l.first != nil {
+					// The container may have restarted between the look at the Secrets and the opening. Once it has written something, it has read its own.
+					if err := m.learn(ctx, d, []corev1.Pod{*l.first}); err != nil {
+						return err
+					}
+				}
 				for i := range all {
 					if all[i].Name == l.Instance {
 						last[all[i].UID] = l.Time
 					}
 				}
-				if !yield(l) {
+				if !yield(l.LogLine) {
 					return errStopped
 				}
 			case <-poll.C:

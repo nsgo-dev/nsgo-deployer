@@ -1060,6 +1060,27 @@ func TestOtherSecretsAreHidden(t *testing.T) {
 		_, err = c.kube.CoreV1().Secrets(c.ns).Update(t.Context(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "theirs"}, StringData: map[string]string{"TOKEN": marker}}, metav1.UpdateOptions{})
 		check(c, p, err)
 	})
+	t.Run("rotated again during the rollout", func(t *testing.T) {
+		c := start(t, "the-value-before")
+		p, err := c.target(func(cfg *Config) {
+			cfg.DeploymentPatch = json.RawMessage(`{"spec":{"template":{"spec":{"containers":[{"name":"web","envFrom":[{"secretRef":{"name":"theirs"}}]}]}}}}`)
+		}).Plan(t.Context(), web(bad))
+		c.must(err)
+		put := func(value string) {
+			_, err := c.kube.CoreV1().Secrets(c.ns).Update(t.Context(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "theirs"}, StringData: map[string]string{"TOKEN": value}}, metav1.UpdateOptions{})
+			c.must(err)
+		}
+		// The pod starts with this value, and the next is there before the release has failed.
+		put(marker)
+		err = p.Apply(t.Context(), func(e deployer.Event) {
+			if strings.Contains(e.Message, "ImagePullBackOff") {
+				put("the-value-after")
+			}
+		})
+		if !errors.Is(err, deployer.ErrUnhealthy) || strings.Contains(err.Error(), marker) || !strings.Contains(err.Error(), "token=[secret]") {
+			t.Errorf("Apply: %v", err)
+		}
+	})
 	t.Run("back with a rollback", func(t *testing.T) {
 		c := start(t, "unused-value")
 		p, err := c.target(func(cfg *Config) {
