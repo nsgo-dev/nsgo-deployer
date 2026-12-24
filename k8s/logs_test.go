@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,7 +25,7 @@ import (
 )
 
 // fakeLogs serves one Deployment with two pods, which envtest cannot run. Pod a crashed once. Logs that are followed stay open.
-func fakeLogs(t *testing.T, secretsAllowed bool) *Target {
+func fakeLogs(t *testing.T, secretsAllowed bool, more ...corev1.Pod) *Target {
 	t.Helper()
 	secret := &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "theirs"}, Key: "k"}}
 	spec := corev1.PodSpec{Containers: []corev1.Container{{Name: "proxy"}, {Name: "web", Image: "web:1", Env: []corev1.EnvVar{{Name: "K", ValueFrom: secret}}}}}
@@ -40,6 +41,7 @@ func fakeLogs(t *testing.T, secretsAllowed bool) *Target {
 		pod("a", 1, corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff", Message: "saw " + marker}}),
 		pod("b", 0, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}),
 	}}
+	list.Items = append(list.Items, more...)
 	answers := map[string]any{
 		"/apis/apps/v1/namespaces/default/deployments/web": appsv1.Deployment{
 			TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"}, ObjectMeta: metav1.ObjectMeta{Name: "web"},
@@ -49,8 +51,18 @@ func fakeLogs(t *testing.T, secretsAllowed bool) *Target {
 		"/api/v1/namespaces/default/pods":              list,
 		"/api/v1/namespaces/default/secrets":           corev1.SecretList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "SecretList"}},
 		"/api/v1/namespaces/default/secrets/theirs":    corev1.Secret{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"}, ObjectMeta: metav1.ObjectMeta{Name: "theirs"}, Data: map[string][]byte{"k": []byte(marker)}},
+		"/api/v1/namespaces/default/secrets/before":    corev1.Secret{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"}, ObjectMeta: metav1.ObjectMeta{Name: "before"}, Data: map[string][]byte{"k": []byte("value-before")}},
 	}
+	var looks atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/namespaces/default/pods" && len(more) > 0 && looks.Add(1) == 1 {
+			// The additional pods come into view with the second look.
+			first := list
+			first.Items = list.Items[:len(list.Items)-len(more)]
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(first)
+			return
+		}
 		if name, ok := strings.CutPrefix(r.URL.Path, "/api/v1/namespaces/default/pods/"); ok {
 			q := r.URL.Query()
 			if q.Get("container") != "web" {
@@ -63,6 +75,8 @@ func fakeLogs(t *testing.T, secretsAllowed bool) *Target {
 				fmt.Fprint(w, "2026-01-01T00:00:02Z b1\n2026-01-01T00:00:03.6Z b2 no newline")
 			case "a":
 				fmt.Fprint(w, "2026-01-01T00:00:03.5Z a2\n")
+			case "old", "gone":
+				fmt.Fprintf(w, "2026-01-01T00:00:04Z %s has value-before\n", name)
 			}
 			if q.Get("follow") == "true" {
 				w.(http.Flusher).Flush()
@@ -71,6 +85,11 @@ func fakeLogs(t *testing.T, secretsAllowed bool) *Target {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/namespaces/default/secrets/"+secretPrefix("web")+"gone" {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Failure", Code: 404, Reason: metav1.StatusReasonNotFound})
+			return
+		}
 		answer := answers[r.URL.Path]
 		if answer == nil || strings.Contains(r.URL.Path, "/secrets") && !secretsAllowed {
 			w.WriteHeader(http.StatusForbidden)
@@ -118,6 +137,46 @@ func TestLogs(t *testing.T) {
 	}
 	if !errors.Is(last, context.DeadlineExceeded) {
 		t.Errorf("a cancelled follow ends with %v", last)
+	}
+}
+
+// During a rollout there are pods that see other Secrets than those the Deployment names.
+func TestLogsOfAnotherRelease(t *testing.T) {
+	t.Parallel()
+	pod := func(name, secret string) corev1.Pod {
+		return corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID("uid-" + name)}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "web", EnvFrom: []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: secret}}}}}}},
+			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "web", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}}}
+	}
+	// The Secret of the second is cleaned up already, so nobody can tell what to hide in its log.
+	target := fakeLogs(t, true, pod("gone", secretPrefix("web")+"gone"), pod("old", "before"))
+	target.poll = 20 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for l, err := range target.Logs(ctx, "web", deployer.LogOptions{Follow: true}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l.Instance == "gone" {
+			t.Errorf("following shows %q", l.Text)
+		}
+		if l.Instance == "old" {
+			if l.Text != "old/log has [secret]" {
+				t.Errorf("following shows %q", l.Text)
+			}
+			break
+		}
+	}
+	var got []string
+	for l, err := range target.Logs(t.Context(), "web", deployer.LogOptions{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l.Instance == "old" || l.Instance == "gone" {
+			got = append(got, l.Text)
+		}
+	}
+	if !slices.Equal(got, []string{"old/log has [secret]"}) {
+		t.Errorf("got %q", got)
 	}
 }
 

@@ -16,7 +16,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/nsgo-dev/nsgo-deployer"
-	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
 
 func condition(d *appsv1.Deployment, t appsv1.DeploymentConditionType) appsv1.DeploymentCondition {
@@ -175,8 +174,12 @@ func (t *Target) status(ctx context.Context, app string) (deployer.Status, error
 	}
 
 	// The cluster's messages may repeat a secret, so without the right to read Secrets only the reasons can be shown.
-	red, err := t.redactorFor(ctx, &d, app)
-	clean := red.String
+	all, err := t.pods(ctx, &d)
+	if err != nil {
+		return none, err
+	}
+	known, err := t.visibleSecrets(ctx, app, &d, all)
+	clean := t.redactor(known).String
 	if isForbidden(err) {
 		clean = func(text string) string {
 			return strings.Join(strings.SplitN(text, ": ", 3)[:min(2, strings.Count(text, ": ")+1)], ": ")
@@ -185,10 +188,6 @@ func (t *Target) status(ctx context.Context, app string) (deployer.Status, error
 		return none, err
 	}
 
-	all, err := t.pods(ctx, &d)
-	if err != nil {
-		return none, err
-	}
 	failing := false
 	for i := range all {
 		p := &all[i]
@@ -233,17 +232,21 @@ func shownContainer(t corev1.PodTemplateSpec, app string) corev1.Container {
 	return t.Spec.Containers[i]
 }
 
-// redactorFor hides every secret value the pods of d can see.
-func (t *Target) redactorFor(ctx context.Context, d *appsv1.Deployment, app string) (*redact.Redactor, error) {
+// visibleSecrets returns our Secrets and all others that the pods of d can see. During a rollout, all holds pods of another release than d names.
+func (t *Target) visibleSecrets(ctx context.Context, app string, d *appsv1.Deployment, all []corev1.Pod) ([]corev1.Secret, error) {
 	own, err := t.ownSecrets(ctx, app)
 	if err != nil {
 		return nil, unmaskable(err)
 	}
-	known, err := t.secretsOf(ctx, own, d.Spec.Template.Spec)
-	if err != nil {
-		return nil, err
+	return t.secretsOf(ctx, own, podSpecs(d, all)...)
+}
+
+func podSpecs(d *appsv1.Deployment, all []corev1.Pod) []corev1.PodSpec {
+	specs := []corev1.PodSpec{d.Spec.Template.Spec}
+	for i := range all {
+		specs = append(specs, all[i].Spec)
 	}
-	return t.redactor(known), nil
+	return specs
 }
 
 func unmaskable(err error) error {

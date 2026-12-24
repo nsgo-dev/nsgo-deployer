@@ -516,11 +516,7 @@ func (r *rollout) waitHealthy(ctx context.Context, emit func(deployer.Event)) er
 
 // learn hides the values of all Secrets that the pods can see by now, before anything the cluster or the app says is passed on. Since the plan was made, one may have been rotated or added by an admission webhook.
 func (r *rollout) learn(ctx context.Context, d *appsv1.Deployment, all []corev1.Pod) error {
-	specs := []corev1.PodSpec{d.Spec.Template.Spec}
-	for i := range all {
-		specs = append(specs, all[i].Spec)
-	}
-	known, err := r.t.secretsOf(ctx, nil, specs...)
+	known, err := r.t.secretsOf(ctx, nil, podSpecs(d, all)...)
 	if err != nil {
 		return err
 	}
