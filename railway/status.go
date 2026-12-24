@@ -13,6 +13,7 @@ import (
 	"github.com/nsgo-dev/nsgo-deployer"
 )
 
+// Status describes the deployment that serves now, even while a newer one starts or after it failed; State and Problems are about the newer one.
 func (t *Target) Status(ctx context.Context, app string) (deployer.Status, error) {
 	l, err := t.load(ctx, app, 20)
 	if err != nil {
@@ -272,8 +273,18 @@ func (t *Target) streamLogs(ctx context.Context, c client, env, id string, since
 	if err := take(backlog); err != nil || d.over() {
 		return d.over(), err
 	}
+	// The protocol does not confirm a subscription, so a line can be printed after that query and before Railway has started to listen. One more look finds it.
+	once := time.After(5 * c.unit)
 	for {
 		select {
+		case <-once:
+			missed, err := readLogs(ctx, c, id, since)
+			if err != nil {
+				return false, err
+			}
+			if err := take(missed); err != nil {
+				return false, err
+			}
 		case batch := <-lines:
 			if err := take(batch); err != nil {
 				return false, err

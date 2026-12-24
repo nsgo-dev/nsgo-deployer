@@ -114,13 +114,13 @@ func TestFollowLogs(t *testing.T) {
 			f.print(id, "old")
 			l := follow(t, target, deployer.LogOptions{})
 			l.want(t, "old")
+			eventually(t, "a subscription", func() bool { return f.count("WatchLogs") == 1 })
 			f.print(id, "new")
 			l.want(t, "new")
 
 			// What is printed while the connection is down is not lost, and nothing comes twice.
 			for i := range 3 {
-				f.dropStreams()
-				f.print(id, fmt.Sprint("during ", i))
+				f.printWhileDown(id, fmt.Sprint("during ", i))
 				l.want(t, fmt.Sprint("during ", i))
 			}
 			eventually(t, "a new stream", func() bool { return f.streams() == 1 })
@@ -132,6 +132,25 @@ func TestFollowLogs(t *testing.T) {
 			eventually(t, "the stream closes", func() bool { return f.streams() == 0 })
 		})
 	}
+}
+
+// TestLineBeforeSubscription is about a line that is too late for the query and too early for the stream.
+func TestLineBeforeSubscription(t *testing.T) {
+	t.Parallel()
+	f, target, id := deployed(t, func(f *fake) { f.pushNothing = true })
+	f.print(id, "old")
+	unlock := f.lock()
+	f.before["Logs"] = func(*fakeEnv) {
+		f.before["Logs"] = func(*fakeEnv) {
+			d := f.deployment(id)
+			d.logs = append(d.logs, logEntry{Timestamp: f.tick(), Message: "between"}) // not streamed
+		}
+	}
+	unlock()
+	l := follow(t, target, deployer.LogOptions{})
+	l.want(t, "old", "between")
+	l.cancel()
+	wantError(t, l.ended(t), context.Canceled)
 }
 
 func TestFollowMovesToNextDeployment(t *testing.T) {
@@ -163,10 +182,13 @@ func TestFollowNoticesAMissedEnd(t *testing.T) {
 	l := follow(t, target, deployer.LogOptions{})
 	f.print(id, "last")
 	l.want(t, "last")
-	f.dropStreams()
 	unlock := f.lock()
+	for c := range f.conns {
+		clear(c.subs)
+	}
 	f.setStatus(f.envs[prod].deployments[0], "REMOVED")
 	unlock()
+	f.dropStreams()
 	if err := l.ended(t); err != nil {
 		t.Errorf("ended with %v", err)
 	}
@@ -200,6 +222,8 @@ func TestLogsGiveUp(t *testing.T) {
 	before := len(f.requests)
 	unlock()
 	wantError(t, follow(t, target, deployer.LogOptions{}).ended(t), nil, "Not Authorized")
+	unlock = f.lock()
+	defer unlock()
 	if n := len(f.requests) - before; n > 10 {
 		t.Errorf("a refusal was tried again: %d requests", n)
 	}

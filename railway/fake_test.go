@@ -24,8 +24,9 @@ import (
 //
 // The project has two environments. Whatever a test does, the cleanup in newFake checks that every write named production and that staging did not change.
 type fake struct {
-	t   *testing.T
-	srv *httptest.Server
+	t    *testing.T
+	srv  *httptest.Server
+	http *http.Transport // its own, so that connections are reused
 
 	mu       sync.Mutex
 	envs     map[string]*fakeEnv
@@ -100,6 +101,7 @@ const (
 func newFake(t *testing.T) *fake {
 	f := &fake{
 		t:        t,
+		http:     &http.Transport{MaxIdleConnsPerHost: 10},
 		services: map[string]string{"svc-other": "other"},
 		clock:    time.Now().Add(-time.Minute),
 		conns:    map[*fakeConn]bool{},
@@ -114,6 +116,7 @@ func newFake(t *testing.T) *fake {
 	start := f.envs[staging].dump()
 	t.Cleanup(func() {
 		f.dropStreams()
+		f.http.CloseIdleConnections()
 		f.srv.Close()
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -225,7 +228,7 @@ func (f *fake) RoundTrip(r *http.Request) (*http.Response, error) {
 	to, _ := url.Parse(f.srv.URL)
 	r = r.Clone(r.Context())
 	r.URL.Scheme, r.URL.Host = "http", to.Host
-	return http.DefaultTransport.RoundTrip(r)
+	return f.http.RoundTrip(r)
 }
 
 func (f *fake) lock() func() { f.mu.Lock(); return f.mu.Unlock }
@@ -907,6 +910,10 @@ func (f *fake) show(d *fakeDeployment) map[string]any {
 // print adds a log line to a deployment and streams it.
 func (f *fake) print(id, text string) {
 	defer f.lock()()
+	f.write(id, text)
+}
+
+func (f *fake) write(id, text string) {
 	d := f.deployment(id)
 	line := logEntry{Timestamp: f.tick(), Message: text}
 	line.Tags = &struct {
@@ -1029,6 +1036,17 @@ func (f *fake) dropStreams() {
 	for _, c := range all {
 		c.conn.CloseNow()
 	}
+}
+
+// printWhileDown cuts every stream and prints a line nobody is listening to.
+func (f *fake) printWhileDown(id, text string) {
+	f.mu.Lock()
+	for c := range f.conns {
+		clear(c.subs)
+	}
+	f.write(id, text)
+	f.mu.Unlock()
+	f.dropStreams()
 }
 
 func (f *fake) streams() int { defer f.lock()(); return len(f.conns) }

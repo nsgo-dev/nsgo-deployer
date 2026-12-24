@@ -200,9 +200,11 @@ func (t *Target) verify(ctx context.Context, w *work, r applyResult, emit func(d
 				Patch environmentTouched `json:"patch"`
 			} `json:"environmentPatch"`
 		}
-		// The check is an extra: a token that may not read patches still deploys.
 		err := w.c.do(ctx, opPatch, map[string]any{"environment": w.env, "id": r.StagedPatchID}, &out)
-		if err != nil && !isDenied(err) {
+		if refused, ok := errors.AsType[*apiError](err); ok {
+			// The deploy itself went well, and a token that may not read patches must still be able to deploy.
+			emit(deployer.Event{Change: w.setIndex, Message: "could not check that nothing staged in the dashboard went along: " + refused.Error()})
+		} else if err != nil {
 			return err
 		}
 		if others := out.Patch.Patch.besides(w.id, w.app); others != nil {

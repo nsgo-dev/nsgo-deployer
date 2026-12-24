@@ -83,6 +83,7 @@ func (e *edits) field(path, old, new string) {
 	e.fields = append(e.fields, deployer.FieldChange{Path: path, Old: old, New: new})
 }
 
+// Plan compares app with the service in this environment. Preview requests aside, which change nothing, it only reads.
 func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, error) {
 	if err := app.Validate(); err != nil {
 		return nil, fmt.Errorf("railway: %w", err)
@@ -534,6 +535,7 @@ func (t *Target) finish(w *work, l *live) (*deployer.Plan, error) {
 	}), nil
 }
 
+// PlanRollback brings back the image of an earlier deployment. Variables and settings stay as they are today, because Railway's own rollback would restore old secrets too.
 func (t *Target) PlanRollback(ctx context.Context, app, release string) (*deployer.Plan, error) {
 	l, err := t.load(ctx, app, 10)
 	if err != nil {
@@ -582,6 +584,7 @@ func (t *Target) PlanRollback(ctx context.Context, app, release string) (*deploy
 	return t.finish(w, l)
 }
 
+// PlanDestroy removes the service from this environment. The project, its other environments and everything else in this one stay.
 func (t *Target) PlanDestroy(ctx context.Context, app string) (*deployer.Plan, error) {
 	l, err := t.load(ctx, app, 1)
 	if err != nil {

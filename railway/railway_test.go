@@ -374,6 +374,16 @@ func TestLostAnswer(t *testing.T) {
 	}
 }
 
+func TestTokenThatMayNotReadPatches(t *testing.T) {
+	t.Parallel()
+	f := newFake(t)
+	f.refuse["Patch"], f.refuse["Patches"] = "Not Authorized", "Not Authorized"
+	events := apply(t, plan(t, f.target(), webApp()))
+	if !slices.ContainsFunc(events, func(e deployer.Event) bool { return strings.Contains(e.Message, "could not check") }) {
+		t.Errorf("nothing says that a check is missing: %v", events)
+	}
+}
+
 func TestRequestThatNeverArrived(t *testing.T) {
 	t.Parallel()
 	f := newFake(t)
@@ -1030,11 +1040,21 @@ func TestProjectToken(t *testing.T) {
 	with := func(edit func(*Config)) *Target {
 		return f.target(func(c *Config) { c.Token, c.ProjectToken = secret(projectTokenVal), true }, edit)
 	}
-	f.script = append(slices.Repeat([]string{"BUILDING"}, 20), "SUCCESS") // long enough for a stream
+	f.script = []string{"BUILDING"}
 	target := with(func(*Config) {})
-	deploy(t, target, webApp()) // the fake refuses requests and streams without the right header
+	p := plan(t, target, webApp())
+	result := make(chan error, 1)
+	go func() { result <- p.Apply(testContext(t), nil) }()
+	// The fake refuses requests and streams without the right header.
+	eventually(t, "Apply opens a stream", func() bool { return f.count("WatchDeployment") > 0 })
+	unlock := f.lock()
+	f.setStatus(f.envs[prod].deployments[0], "SUCCESS")
+	unlock()
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
 	wantEmpty(t, with(func(c *Config) { c.Environment = prod }), webApp())
-	if f.count("Environments") != 0 || f.count("WatchDeployment") == 0 {
+	if f.count("Environments") != 0 {
 		t.Error("the token was not used as a project token")
 	}
 	_, err := with(func(c *Config) { c.Environment = "staging" }).Plan(testContext(t), webApp())
