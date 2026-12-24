@@ -27,16 +27,17 @@ import (
 
 // Config is one environment of one Railway project.
 type Config struct {
-	Token        deployer.Secret   `json:"-"`
-	ProjectToken bool              `json:"-"`                      // Token is a project token, which Railway takes in a different header
-	Project      string            `json:"project"`                // project ID
-	Environment  string            `json:"environment"`            // name or ID
-	Region       string            `json:"region,omitempty"`       // such as "us-west2"; empty keeps the current one, or Railway's default
-	Public       bool              `json:"public,omitempty"`       // give the app a generated Railway domain; needs App.Port
-	RegistryUser string            `json:"registryUser,omitempty"` // for a private image
-	RegistryPass deployer.Secret   `json:"-"`                      // left out, the one on Railway is kept, but never for another registry
-	Adopt        bool              `json:"-"`                      // take over a service nobody owns
-	Transport    http.RoundTripper `json:"-"`                      // nil is http.DefaultTransport
+	Token          deployer.Secret   `json:"-"`
+	ProjectToken   bool              `json:"-"`                      // Token is a project token, which Railway takes in a different header
+	Project        string            `json:"project"`                // project ID
+	Environment    string            `json:"environment"`            // name or ID
+	Region         string            `json:"region,omitempty"`       // such as "us-west2"; empty keeps the current one, or Railway's default
+	Public         bool              `json:"public,omitempty"`       // give the app a generated Railway domain; needs App.Port
+	RegistryUser   string            `json:"registryUser,omitempty"` // for a private image
+	RegistryServer string            `json:"-"`                      // the registry RegistryPass is for, such as "ghcr.io" or "docker.io"; required with it, and it is sent nowhere else
+	RegistryPass   deployer.Secret   `json:"-"`                      // left out, the one on Railway is kept, but never for another registry
+	Adopt          bool              `json:"-"`                      // take over a service nobody owns
+	Transport      http.RoundTripper `json:"-"`                      // nil is http.DefaultTransport
 }
 
 // Target deploys to one environment. It is safe for concurrent use.
@@ -63,8 +64,8 @@ func New(cfg Config) (*Target, error) {
 	if cfg.Environment == "" {
 		errs = append(errs, errors.New("an environment is required"))
 	}
-	if pass, ok := cfg.RegistryPass.Reveal(); ok && (pass == "" || cfg.RegistryUser == "") {
-		errs = append(errs, errors.New("a registry password needs a value and a registry user"))
+	if pass, ok := cfg.RegistryPass.Reveal(); ok && (pass == "" || cfg.RegistryUser == "" || cfg.RegistryServer == "") {
+		errs = append(errs, errors.New("a registry password needs a value, a registry user and the registry it is for"))
 	}
 	if err := errors.Join(errs...); err != nil {
 		return nil, fmt.Errorf("railway: %w", err)

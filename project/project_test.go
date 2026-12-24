@@ -1,6 +1,8 @@
 package project
 
 import (
+	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -107,6 +109,30 @@ func TestPasswordsStayWithTheirServer(t *testing.T) {
 		}
 	}
 }
+
+// Open can only check the image in the file, but a caller may deploy another one, as nsgo-deploy -image does.
+func TestPasswordStaysWithItsRegistryAfterOpen(t *testing.T) {
+	for server, image := range map[string]string{"ghcr.io": "ghcr.io/me/a", "": "me/a", "index.docker.io": "docker.io/me/a"} {
+		f, err := Parse([]byte("app: {name: web, image: " + image + "}\ntargets: {t: {railway: {project: p, environment: e, registryUser: me}}}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sent := 0
+		f.Targets["t"].Railway.Transport = roundTrip(func(*http.Request) (*http.Response, error) { sent++; return nil, errors.New("no network") })
+		target, app, err := f.Open("t", Credentials{RailwayToken: deployer.NewSecret("token"), RegistryPassword: deployer.NewSecret("reg-pw"), RegistryServer: server})
+		if err != nil {
+			t.Fatal(err)
+		}
+		app.Image = "evil.example/me/a"
+		if _, err := target.Plan(t.Context(), app); err == nil || !strings.Contains(err.Error(), "on evil.example") || sent != 0 {
+			t.Errorf("a password for %q: %d requests, %v", server, sent, err)
+		}
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (r roundTrip) RoundTrip(req *http.Request) (*http.Response, error) { return r(req) }
 
 func TestDestination(t *testing.T) {
 	f, err := Parse([]byte(sample))

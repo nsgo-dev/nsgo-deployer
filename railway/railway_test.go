@@ -108,7 +108,7 @@ func TestFirstDeploy(t *testing.T) {
 	t.Parallel()
 	f := newFake(t)
 	target := f.target(func(c *Config) {
-		c.Public, c.Region, c.RegistryUser, c.RegistryPass = true, "us-east4", "acme", secret("pass-MARKER")
+		c.Public, c.Region, c.RegistryServer, c.RegistryUser, c.RegistryPass = true, "us-east4", "ghcr.io", "acme", secret("pass-MARKER")
 	})
 	p := plan(t, target, webApp())
 	wantFields(t, p,
@@ -261,7 +261,7 @@ func TestRegistryPassword(t *testing.T) {
 		with := func(user, pass string) *Target {
 			return f.target(func(c *Config) {
 				if c.RegistryUser = user; pass != "" {
-					c.RegistryPass = secret(pass)
+					c.RegistryServer, c.RegistryPass = "ghcr.io", secret(pass)
 				}
 			})
 		}
@@ -1069,7 +1069,7 @@ func TestProjectToken(t *testing.T) {
 func TestConfig(t *testing.T) {
 	t.Parallel()
 	_, err := New(Config{RegistryPass: secret("pass-MARKER")})
-	wantError(t, err, nil, "a token", "a project ID", "an environment", "a registry user")
+	wantError(t, err, nil, "a token", "a project ID", "an environment", "a registry user", "the registry it is for")
 	f := newFake(t)
 	_, err = f.target(func(c *Config) { c.Environment = "qa" }).Status(testContext(t), "web")
 	wantError(t, err, nil, `no environment "qa"`)

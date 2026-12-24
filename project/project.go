@@ -247,6 +247,7 @@ func (t Target) open(creds Credentials, image string) (deployer.Target, error) {
 	case t.Railway != nil:
 		cfg := *t.Railway
 		cfg.Token, cfg.ProjectToken, cfg.RegistryPass = creds.RailwayToken, creds.RailwayProjectToken, creds.RegistryPassword
+		cfg.RegistryServer = registryName(creds.RegistryServer) // the caller may still change the image, so the target checks it again
 		target, err = railway.New(cfg)
 	default:
 		cfg := *t.DockerHost

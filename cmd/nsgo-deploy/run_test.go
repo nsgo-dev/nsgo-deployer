@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -152,5 +155,29 @@ func TestOtherCommands(t *testing.T) {
 		if _, err := runWith(t, &fakeTarget{}, false, "", args...); !errors.Is(err, errUsage) {
 			t.Errorf("%v: %v", args, err)
 		}
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (r roundTrip) RoundTrip(req *http.Request) (*http.Response, error) { return r(req) }
+
+// The password in the environment is for the registry in the project file. -image must not take it to another one.
+func TestImageFlagDoesNotMoveThePassword(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nsgo-deployer.yaml")
+	if err := os.WriteFile(path, []byte("app: {name: web, image: ghcr.io/acme/web:1}\ntargets: {prod: {railway: {project: p, environment: e, registryUser: acme}}}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RAILWAY_TOKEN", "token")
+	t.Setenv("REGISTRY_SERVER", "ghcr.io")
+	t.Setenv("REGISTRY_PASSWORD", "reg-pw")
+	sent, transport := 0, http.DefaultTransport
+	http.DefaultTransport = roundTrip(func(*http.Request) (*http.Response, error) { sent++; return nil, errors.New("no network") })
+	t.Cleanup(func() { http.DefaultTransport = transport })
+	var out strings.Builder
+	c := command{in: strings.NewReader(""), out: &out, err: &out, load: func(file string) (targets, error) { return load(file) }}
+	err := c.run(t.Context(), []string{"apply", "prod", "-f", path, "-yes", "-image", "evil.example/acme/web:1"})
+	if err == nil || !strings.Contains(err.Error(), "registry password is for ghcr.io") || sent != 0 {
+		t.Errorf("%d requests, %v, output %q", sent, err, out.String())
 	}
 }

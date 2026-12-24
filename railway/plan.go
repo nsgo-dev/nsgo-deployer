@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
@@ -93,7 +92,13 @@ type edits struct {
 	// Values Railway does not give back, so only its preview can say whether they differ.
 	unsureVars  []string
 	unsureCreds bool
-	dropsUnseen bool // a login is removed that Railway may not have
+	clearFirst  bool // the image moves to another registry and gets a new login
+
+	notes []string // for the plan's warnings
+}
+
+func (e *edits) note(format string, args ...any) {
+	e.notes = append(e.notes, fmt.Sprintf(format, args...))
 }
 
 func (e *edits) field(path, old, new string) {
@@ -111,6 +116,9 @@ func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, er
 	}
 	if t.cfg.Public && app.Port == 0 {
 		return nil, errors.New("railway: a public app needs a port")
+	}
+	if err := t.mayReceive(app.Image); err != nil {
+		return nil, err
 	}
 	l, err := t.load(ctx, app.Name, 10)
 	if err != nil {
@@ -155,6 +163,7 @@ func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, er
 		w.limit = max(w.limit, v+beforeHealthcheck)
 	}
 	t.warnings(w, app, env, l)
+	w.warnings = append(w.warnings, e.notes...)
 	if err := t.planSet(ctx, w, l, e, claimed, show); err != nil {
 		return nil, err
 	}
@@ -352,30 +361,33 @@ func (t *Target) compareReplicas(e *edits, app deployer.App, d deployConfig, cre
 
 func (t *Target) compareCredentials(e *edits, svc *serviceConfig, image string, create bool) error {
 	pass, given := t.cfg.RegistryPass.Reveal()
-	live := svc.Deploy.RegistryCredentials
+	user, live := t.cfg.RegistryUser, svc.Deploy.RegistryCredentials
+	from, to := registry(svc.Source.Image), registry(image)
+	moves := !create && from != to
 	if !given {
-		if from, to := registry(svc.Source.Image), registry(image); !create && from != to {
-			if t.cfg.RegistryUser != "" {
-				return fmt.Errorf("railway: the image moves to registry %s, so registry user %s needs a password for it; the one on Railway belongs to %s", to, t.cfg.RegistryUser, cmp.Or(from, "another source"))
-			}
+		switch {
+		case moves && user != "":
+			return fmt.Errorf("railway: the image moves to registry %s, so registry user %s needs a password for it; the one on Railway belongs to %s", to, user, cmp.Or(from, "another source"))
+		case moves:
 			e.dropCredentials(live != nil)
-			return nil
-		}
-		if t.cfg.RegistryUser != "" && (create || live != nil && !masked(live.Username) && live.Username != t.cfg.RegistryUser) {
-			return fmt.Errorf("railway: registry user %s needs its password, because Railway has none for it", t.cfg.RegistryUser)
+		case user != "" && (create || live != nil && !masked(live.Username) && live.Username != user):
+			return fmt.Errorf("railway: registry user %s needs its password, because Railway has none for it", user)
+		case user != "" && live == nil:
+			e.note("Railway shows no registry login for %s; if the image is private, give the password too", user)
 		}
 		return nil
 	}
 	old := ""
 	if live != nil {
-		if live.Username == t.cfg.RegistryUser && live.Password == pass && !masked(pass) {
+		if live.Username == user && live.Password == pass && !masked(pass) {
 			return nil
 		}
 		old = redact.Mask
 	}
-	// Railway leaves credentials out or masks them when it does not want to show them, so their absence proves nothing.
-	e.unsureCreds = !create && (live == nil || masked(live.Password))
-	e.deploy["registryCredentials"] = map[string]any{"username": t.cfg.RegistryUser, "password": pass}
+	// Railway leaves credentials out or masks them when it does not want to show them, so their absence proves nothing. After a move the old ones are cleared first, so there is nothing to compare with.
+	e.unsureCreds = !create && !moves && (live == nil || masked(live.Password))
+	e.clearFirst = moves
+	e.deploy["registryCredentials"] = map[string]any{"username": user, "password": pass}
 	e.field("deploy.registryCredentials", old, redact.Mask)
 	return nil
 }
@@ -388,17 +400,38 @@ func (e *edits) dropCredentials(shown bool) {
 	if shown {
 		e.field("deploy.registryCredentials", redact.Mask, "")
 	} else {
-		e.dropsUnseen = true
+		e.note("the image moves to another registry, so a registry password that Railway holds and does not show is removed")
 	}
 }
 
-// registry returns the normalized registry of an image, so that docker.io, index.docker.io and no registry at all are the same. An image that cannot be read has a registry of its own.
+// registry returns the registry of an image. Docker Hub has several names, and the project and dockerhost packages treat them as one too. The name is not parsed as a whole: Railway decides what it accepts, and here only the host counts.
+//
+// Source: splitDockerDomain in github.com/distribution/reference, for when the first part is a host.
 func registry(image string) string {
-	ref, err := name.ParseReference(image)
-	if err != nil {
-		return image
+	if image == "" {
+		return ""
 	}
-	return strings.ToLower(ref.Context().RegistryStr())
+	host, _, found := strings.Cut(image, "/")
+	if !found || !strings.ContainsAny(host, ".:") && host != "localhost" && strings.ToLower(host) == host {
+		host = ""
+	}
+	return registryName(host)
+}
+
+func registryName(server string) string {
+	switch server = strings.ToLower(server); server {
+	case "", "index.docker.io", "registry-1.docker.io":
+		return "docker.io"
+	}
+	return server
+}
+
+// mayReceive refuses to give the registry password to any registry but its own, whatever image a caller asks for.
+func (t *Target) mayReceive(image string) error {
+	if _, given := t.cfg.RegistryPass.Reveal(); given && registry(image) != registryName(t.cfg.RegistryServer) {
+		return fmt.Errorf("railway: the registry password is for %s, but the image is on %s", registryName(t.cfg.RegistryServer), registry(image))
+	}
+	return nil
 }
 
 // strandedLogin says why an image cannot be brought back from another registry, or returns "". The password at hand is for today's registry, and there is none for the other.
@@ -457,12 +490,20 @@ func (t *Target) planSet(ctx context.Context, w *work, l *live, e *edits, claime
 	if l.svc == nil {
 		asked = []change{createService(w.app, e.image, e.deploy, e.set)}
 	} else {
-		// Settings go first: if Railway stops halfway, the new registry must not be left with the old password.
-		if len(e.deploy) > 0 {
-			asked = append(asked, updateField(w.app, "deploy", nil, e.deploy))
+		// If Railway stops halfway, neither registry may be left with the other one's password. So the old login goes first, then the image moves, then the new login comes.
+		//
+		// That is two updates of one block. The CLI never sends that, and neither it nor the schema says what the server makes of it. In case only the last one counts, the last one is complete; in case only the first one counts, the image has no login and cannot be pulled, which shows, and leaks nothing.
+		settings := updateField(w.app, "deploy", nil, e.deploy)
+		if e.clearFirst {
+			asked = append(asked, updateField(w.app, "deploy", nil, map[string]any{"registryCredentials": nil}))
+		} else if len(e.deploy) > 0 {
+			asked = append(asked, settings)
 		}
 		if e.image != "" {
 			asked = append(asked, updateField(w.app, "source", map[string]string{"type": "image", "image": l.svc.Source.Image}, imageSource{"image", e.image}))
+		}
+		if e.clearFirst {
+			asked = append(asked, settings)
 		}
 		for _, name := range sortedKeys(e.set) {
 			asked = append(asked, setVariable(w.app, name, e.set[name]))
@@ -506,9 +547,6 @@ func (t *Target) planSet(ctx context.Context, w *work, l *live, e *edits, claime
 	drop := func(gone target, path string) {
 		set.Changes = slices.DeleteFunc(set.Changes, func(c change) bool { return c.target() == gone })
 		e.fields = slices.DeleteFunc(e.fields, func(f deployer.FieldChange) bool { return f.Path == path })
-	}
-	if e.dropsUnseen {
-		w.warn("the image moves to another registry, so a registry password that Railway holds and does not show is removed")
 	}
 	if e.unsureCreds {
 		if c := updateField(w.app, "deploy", nil, nil).target(); len(e.deploy) == 1 && !remains[c] {
@@ -662,7 +700,9 @@ func (t *Target) PlanRollback(ctx context.Context, app, release string) (*deploy
 	}
 	if registry(l.svc.Source.Image) != registry(image) {
 		e.dropCredentials(false)
+		e.note("Railway will have no password for %s; if %s is private, deploy it with its password instead of rolling back", registry(image), image)
 	}
+	w.warnings = append(w.warnings, e.notes...)
 	w.title = "Roll back " + app + " to " + image
 	w.rec = record{env: l.past.last.env, secrets: l.past.last.secrets, ports: l.past.last.ports}
 	w.replicas, _ = l.svc.Deploy.replicas()
