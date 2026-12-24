@@ -39,12 +39,13 @@ type quirks struct {
 	metaVersions   bool // PATCH metadata makes a new version. [ctl] says it edits the current one.
 	noOldDigest    bool // GET ?version= leaves image_ref.digest empty
 	normalised     bool // configs come back in fly-go's spelling with empty fields added, instead of [spec] "as provided"
+	staleReads     bool // for a second after a write, reads still answer from before it. [go] waits out such a lag for apps; nothing is said about Machines.
 	repeatedLogs   bool // a log page starts with the last line of the page before
 	refusal        int  // the status for a taken Machine name and for an image that cannot be pulled; 0 means 400
 }
 
 // awkward is the less convenient answer to every open question.
-var awkward = quirks{duplicateNames: true, saltedDigests: true, staleChecks: true, pendingChecks: true, metaVersions: true, noOldDigest: true, normalised: true, repeatedLogs: true, refusal: http.StatusUnprocessableEntity}
+var awkward = quirks{duplicateNames: true, saltedDigests: true, staleChecks: true, pendingChecks: true, metaVersions: true, noOldDigest: true, normalised: true, staleReads: true, repeatedLogs: true, refusal: http.StatusUnprocessableEntity}
 
 const (
 	testToken  = "FlyV1 fm2_TOKENTOKENTOKEN"
@@ -65,6 +66,8 @@ type fake struct {
 	entries   []logEntry
 	serial    int
 	throttles int
+	// answer, if set, can replace the answer to a request: with after unset the request is not carried out.
+	answer func(pattern string, r *http.Request) (err *apiError, after bool)
 }
 
 type fakeApp struct {
@@ -100,6 +103,7 @@ type fakeMachine struct {
 	boots                         int               // how often the container was started
 	restarts                      int
 	minSecrets                    int
+	before                        map[string]any // how it looked before the last write
 
 	next  time.Time // when then runs
 	then  func()
@@ -155,7 +159,7 @@ func inBoth(t *testing.T, test func(t *testing.T, f *fake)) {
 	}
 }
 
-// push puts an image into the registry. behaviour is what its container does: "ok", "sick" (fails its health check), "crash" (exits with 1 after a second) or "mute" (its check never reports).
+// push puts an image into the registry. behaviour is what its container does: "ok", "sick" (fails its health check), "crash" (exits with 1 after a second), "once" (exits with 0 after a second) or "mute" (its check never reports).
 func (f *fake) push(ref, behaviour string) (digest string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -327,7 +331,18 @@ func (f *fake) serve(w http.ResponseWriter, r *http.Request, pattern string, h h
 			return
 		}
 	}
-	code, out, err := h(r, in)
+	var replaced *apiError
+	after := false
+	if f.answer != nil {
+		replaced, after = f.answer(pattern, r)
+	}
+	code, out, err := 0, any(nil), replaced
+	if replaced == nil || after {
+		code, out, err = h(r, in)
+	}
+	if replaced != nil {
+		err = replaced
+	}
 	if err != nil {
 		send(w, err.code, err.body)
 		return
@@ -412,9 +427,19 @@ func (f *fake) deleteApp(r *http.Request, _ map[string]any) (int, any, *apiError
 func (f *fake) listMachines(r *http.Request, _ map[string]any) (int, any, *apiError) {
 	out := []any{} // [spec] destroyed Machines only with include_deleted
 	for _, m := range f.app(r.PathValue("app")).live() {
-		out = append(out, f.showMachine(m, m.config, f.digest(m.config)))
+		if now := f.read(m); now != nil {
+			out = append(out, now)
+		}
 	}
 	return http.StatusOK, out, nil
+}
+
+// read is what a list or get shows, which can be out of date. nil means the Machine is not known yet.
+func (f *fake) read(m *fakeMachine) map[string]any {
+	if f.staleReads && time.Since(m.updated) < time.Second {
+		return m.before
+	}
+	return f.showMachine(m, m.config, f.digest(m.config))
 }
 
 func (f *fake) digest(cfg map[string]any) string {
@@ -488,7 +513,11 @@ func (f *fake) getMachine(r *http.Request, _ map[string]any) (int, any, *apiErro
 	}
 	id := r.URL.Query().Get("version")
 	if id == "" {
-		return http.StatusOK, f.showMachine(m, m.config, f.digest(m.config)), nil
+		now := f.read(m)
+		if now == nil {
+			return 0, nil, fail(http.StatusNotFound, "machine not found")
+		}
+		return http.StatusOK, now, nil
 	}
 	for _, v := range m.versions {
 		if v.id == id {
@@ -573,6 +602,10 @@ func (f *fake) createMachine(r *http.Request, in map[string]any) (int, any, *api
 }
 
 func (f *fake) setConfig(m *fakeMachine, cfg, in map[string]any) {
+	m.before = nil
+	if m.config != nil {
+		m.before = f.showMachine(m, m.config, f.digest(m.config))
+	}
 	m.oldChecks = nil
 	if f.staleChecks {
 		m.oldChecks = f.checks(m)
@@ -615,17 +648,22 @@ func (f *fake) boot(a *fakeApp, m *fakeMachine) {
 		}
 		f.entries = append(f.entries, logEntry{a.name, m.id, "started " + m.sees["GREETING"], m.now()})
 		if f.behaviour[f.digest(m.config)] == "crash" {
-			m.after(time.Second, func() { f.crashed(a, m) })
+			m.after(time.Second, func() { f.exited(a, m, 1) })
+		}
+		if f.behaviour[f.digest(m.config)] == "once" {
+			m.after(time.Second, func() { f.exited(a, m, 0) })
 		}
 	})
 }
 
-// crashed models a container that exits by itself. [go] MachineRequest.exit_event and restart_count, as [ctl] internal/machine reads them to detect a crash loop.
-func (f *fake) crashed(a *fakeApp, m *fakeMachine) {
-	f.entries = append(f.entries, logEntry{a.name, m.id, "panic: no config, token is " + m.sees["API_KEY"], m.now()})
+// exited models a container that exits by itself. [go] MachineRequest.exit_event and restart_count, as [ctl] internal/machine reads them to detect a crash loop.
+func (f *fake) exited(a *fakeApp, m *fakeMachine, code int) {
+	if code != 0 {
+		f.entries = append(f.entries, logEntry{a.name, m.id, "panic: no config, token is " + m.sees["API_KEY"], m.now()})
+	}
 	policy := str(object(m.config["restart"])["policy"])
 	m.restarts++
-	m.event(f, "exit", "stopped", map[string]any{"restart_count": m.restarts, "exit_event": map[string]any{"exit_code": 1, "requested_stop": false, "restarting": policy == "always", "exited_at": m.now().Format(time.RFC3339Nano)}})
+	m.event(f, "exit", "stopped", map[string]any{"restart_count": m.restarts, "exit_event": map[string]any{"exit_code": code, "requested_stop": false, "restarting": policy == "always", "exited_at": m.now().Format(time.RFC3339Nano)}})
 	if policy == "always" {
 		m.after(time.Second, func() { f.boot(a, m) })
 	}
@@ -989,6 +1027,7 @@ type wire struct {
 	dead    bool                   // the caller died: nothing gets through any more
 	once    bool                   // only the one answer is lost
 	hit     string                 // the write that was cut
+	meet    func()                 // called before each create of a Machine is sent
 }
 
 func (w *wire) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -1009,6 +1048,9 @@ func (w *wire) RoundTrip(r *http.Request) (*http.Response, error) {
 	w.mu.Unlock()
 	if cut && w.before {
 		return nil, errCut
+	}
+	if w.meet != nil && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/machines") {
+		w.meet()
 	}
 	resp, err := w.base.RoundTrip(r)
 	if cut && err == nil {

@@ -639,6 +639,10 @@ func (j *job) roll(ctx context.Context) error {
 			if err := j.await(ctx, st); err != nil {
 				return err
 			}
+			// Again, now that every API server has heard of the other one's Machine.
+			if err := j.yield(ctx, st); err != nil {
+				return err
+			}
 		}
 	}
 	if len(made) > 1 {

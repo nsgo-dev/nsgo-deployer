@@ -596,17 +596,34 @@ func TestLeaseIsKept(t *testing.T) {
 }
 
 func TestTwoFirstDeploys(t *testing.T) {
-	for _, made := range []bool{false, true} { // whether the empty app exists before both plan
-		t.Run(fmt.Sprintf("app exists=%t", made), func(t *testing.T) {
+	const (
+		noApp  = "no app"
+		empty  = "empty app"
+		dead   = "empty app, both creating at once"
+		behind = "empty app, one creates while the other waits for health"
+	)
+	for _, start := range []string{noApp, empty, dead, behind} {
+		t.Run(start, func(t *testing.T) {
 			inBoth(t, func(t *testing.T, f *fake) {
-				if made {
+				if start != noApp {
 					f.request(http.MethodPost, "/apps", map[string]any{"name": "web", "org_slug": "acme"})
 					time.Sleep(lag)
 				}
 				var plans [2]*deployer.Plan
 				var app [2]deployer.App
+				var together sync.WaitGroup
+				together.Add(len(plans))
 				for i := range plans {
-					target, _ := f.target(nil)
+					target, w := f.target(nil)
+					w.meet = sync.OnceFunc(func() {
+						if start == dead || start == behind {
+							together.Done()
+							together.Wait()
+						}
+						if start == behind && i == 1 {
+							time.Sleep(3 * time.Second)
+						}
+					})
 					app[i] = web(func(a *deployer.App) { a.Replicas, a.Env["GREETING"] = new(2), fmt.Sprintf("from %d", i) })
 					plans[i] = mustPlan(t, target, app[i])
 				}
@@ -648,6 +665,7 @@ func (f *fake) foreign(org string, metadata map[string]any) *fakeMachine {
 	}
 	m := &fakeMachine{id: "theirs1", name: "small-sun-1", region: "nrt", created: time.Now().Add(-time.Hour), state: "started"}
 	f.setConfig(m, cfg, nil)
+	m.updated = m.created
 	f.boot(f.apps["web"], m)
 	f.apps["web"].machines = []*fakeMachine{m}
 	f.apps["web"].volumes = []map[string]any{{"id": "vol_1", "name": "data"}}
@@ -1339,4 +1357,266 @@ func TestNoKubernetes(t *testing.T) {
 			t.Errorf("fly imports %s", strings.TrimSpace(pkg))
 		}
 	}
+}
+
+// TestTwoUpdates checks that two people updating at once do not mix their releases.
+func TestTwoUpdates(t *testing.T) {
+	inBoth(t, func(t *testing.T, f *fake) {
+		target, _ := f.target(nil)
+		deploy(t, target, web(func(a *deployer.App) { a.Replicas = new(2) }))
+		time.Sleep(lag)
+		var plans [2]*deployer.Plan
+		for i := range plans {
+			target, _ := f.target(nil)
+			plans[i] = mustPlan(t, target, web(func(a *deployer.App) { a.Env["GREETING"] = fmt.Sprintf("from %d", i) }))
+		}
+		var errs [2]error
+		var wg sync.WaitGroup
+		for i, p := range plans {
+			wg.Go(func() { errs[i] = p.Apply(t.Context(), nil) })
+		}
+		wg.Wait()
+		winner := slices.Index(errs[:], nil)
+		if winner < 0 {
+			t.Fatalf("nobody won: %v", errs)
+		}
+		wantError(t, errs[1-winner], deployer.ErrStale)
+		for _, m := range f.machines("web") {
+			if m.sees["GREETING"] != fmt.Sprintf("from %d", winner) {
+				t.Errorf("%s runs the loser's release", m.name)
+			}
+		}
+	})
+}
+
+func TestStoppedByHand(t *testing.T) {
+	inBoth(t, func(t *testing.T, f *fake) {
+		target, _ := f.target(nil)
+		worker := func(n *int) deployer.App {
+			return web(func(a *deployer.App) { a.Port, a.HealthPath, a.Replicas = 0, "", n })
+		}
+		deploy(t, target, worker(nil))
+		m := f.machines("web")[0]
+		stop := func() {
+			f.request(http.MethodPost, "/apps/web/machines/"+m.id+"/stop", nil)
+			time.Sleep(lag)
+		}
+		stop()
+		if st := f.status(target); st.State != deployer.Idle || len(st.Problems) != 1 {
+			t.Errorf("status is %+v", st)
+		}
+		p := deploy(t, target, worker(nil))
+		wantChanges(t, p, "update Machine/web-1")
+		if got := fmt.Sprint(p.Changes[0].Fields); got != "[{state stopped started false}]" || len(m.versions) != 1 && !f.metaVersions {
+			t.Errorf("fields are %s and there are %d versions", got, len(m.versions))
+		}
+		f.wantMachines("web", "web-1 started")
+
+		// Asking for 0 of an app that happens to be stopped still has to be recorded, or the next plan would start it.
+		stop()
+		wantChanges(t, deploy(t, target, worker(new(0))), "update Machine/web-1")
+		wantChanges(t, mustPlan(t, target, worker(nil)))
+		f.request(http.MethodPost, "/apps/web/machines/"+m.id+"/start", nil)
+		time.Sleep(lag)
+		wantChanges(t, deploy(t, target, worker(nil)), "update Machine/web-1")
+		f.wantMachines("web", "web-1 stopped")
+	})
+}
+
+// TestSize checks that the size follows Config, and stays as it is where Config says nothing.
+func TestSize(t *testing.T) {
+	inBoth(t, func(t *testing.T, f *fake) {
+		steps := []struct {
+			cpus, mem         int
+			patch             string
+			wantCPUs, wantMem int
+		}{{2, 0, "", 2, 512}, {0, 1024, "", 2, 1024}, {0, 0, "", 2, 1024}, {1, 0, `{"guest": {"cpu_kind": "performance", "memory_mb": 2048}}`, 1, 2048}, {4, 0, "", 4, 1024}}
+		for _, s := range steps {
+			target, _ := f.target(func(c *Config) { c.CPUs, c.MemoryMB, c.MachinePatch = s.cpus, s.mem, json.RawMessage(s.patch) })
+			deploy(t, target, web(nil))
+			g := object(f.machines("web")[0].config["guest"])
+			if num(g["cpus"]) != s.wantCPUs || num(g["memory_mb"]) != s.wantMem {
+				t.Errorf("%+v made %v", s, g)
+			}
+		}
+	})
+}
+
+func TestJobThatEnds(t *testing.T) {
+	inBoth(t, func(t *testing.T, f *fake) {
+		f.push("example/web:once", "once")
+		app := web(func(a *deployer.App) { a.Image, a.Port, a.HealthPath = "example/web:once", 0, "" })
+		target, _ := f.target(func(c *Config) { c.MachinePatch = json.RawMessage(`{"restart": {"policy": "no"}}`) })
+		deploy(t, target, app)
+		f.wantMachines("web", "web-1 stopped")
+		if st := f.status(target); st.State != deployer.Idle || len(st.Problems) > 0 {
+			t.Errorf("status is %+v", st)
+		}
+		wantChanges(t, mustPlan(t, target, app))
+		time.Sleep(lag)
+		// Without the patch the same container is one that does not stay up.
+		target, _ = f.target(nil)
+		wantError(t, mustPlan(t, target, app).Apply(t.Context(), nil), deployer.ErrUnhealthy)
+	})
+}
+
+// TestServerErrors checks what happens when Fly answers with an error although it did the work, or because it could not.
+func TestServerErrors(t *testing.T) {
+	const create = "POST /apps/{app}/machines"
+	inBoth(t, func(t *testing.T, f *fake) {
+		creates := 0
+		f.answer = func(pattern string, r *http.Request) (*apiError, bool) {
+			if pattern == create {
+				if creates++; creates == 1 {
+					return fail(http.StatusServiceUnavailable, "upstream went away"), true
+				}
+			}
+			return nil, false
+		}
+		target, _ := f.target(nil)
+		deploy(t, target, web(nil))
+		if creates != 1 {
+			t.Errorf("the create was sent %d times", creates)
+		}
+		f.wantMachines("web", "web-1 started")
+
+		// A slow host answers 408 to reads now and then.
+		reads := 0
+		f.answer = func(pattern string, r *http.Request) (*apiError, bool) {
+			if pattern == "GET /apps/{app}/machines/{id}" {
+				if reads++; reads%2 == 1 {
+					return fail(http.StatusRequestTimeout, "deadline exceeded"), false
+				}
+			}
+			return nil, false
+		}
+		deploy(t, target, web(func(a *deployer.App) { a.Env["GREETING"] = "hi" }))
+
+		// No room in the region is a 409 like a stale version, but planning again would not help. [spec] status insufficient_capacity
+		for _, app := range []deployer.App{web(func(a *deployer.App) { a.Replicas = new(2) }), web(nil)} {
+			f.answer = func(pattern string, r *http.Request) (*apiError, bool) {
+				if pattern == create || pattern == create+"/{id}" {
+					return &apiError{http.StatusConflict, map[string]any{"error": "aborted: insufficient CPUs available to fulfill request", "status": "insufficient_capacity"}}, false
+				}
+				return nil, false
+			}
+			err := mustPlan(t, target, app).Apply(t.Context(), nil)
+			if err == nil || errors.Is(err, deployer.ErrStale) || !strings.Contains(err.Error(), "insufficient CPUs") {
+				t.Errorf("got %v", err)
+			}
+		}
+	})
+}
+
+func TestRollbackAcrossChanges(t *testing.T) {
+	inBoth(t, func(t *testing.T, f *fake) {
+		target, _ := f.target(nil)
+		deploy(t, target, web(func(a *deployer.App) {
+			a.Env["MODE"] = "was-plain"
+			a.Secrets = map[string]deployer.Secret{"DROPPED": deployer.NewSecret("dropped-value")}
+		}))
+		time.Sleep(lag)
+		first := f.status(target).Release
+		pinned := "example/web@" + f.registry["example/web:v2"]
+		deploy(t, target, web(func(a *deployer.App) {
+			a.Image, a.Secrets = pinned, map[string]deployer.Secret{"MODE": deployer.NewSecret("now-secret")}
+		}))
+		time.Sleep(lag)
+		second := f.status(target).Release
+
+		p, err := target.PlanRollback(t.Context(), "web", first)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all := strings.Join(p.Warnings, "\n")
+		if !strings.Contains(all, "MODE was in Env") || !strings.Contains(all, "DROPPED, which is no longer on Fly") {
+			t.Errorf("warnings are %s", all)
+		}
+		mustApply(t, p) // the fake fails the test if a container gets MODE twice
+		if m := f.machines("web")[0]; m.sees["MODE"] != "now-secret" || m.sees["GREETING"] != "hello" {
+			t.Errorf("the container sees %v", m.sees)
+		}
+
+		// The registry does not answer: that is no reason to refuse, but the plan says so.
+		target, _ = f.target(func(c *Config) { c.Transport = noRegistry{f.transport} })
+		p, err = target.PlanRollback(t.Context(), "web", second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(p.Warnings, func(s string) bool { return strings.Contains(s, "could not check that the image") }) {
+			t.Errorf("warnings are %q", p.Warnings)
+		}
+		mustApply(t, p)
+		if m := f.machines("web")[0]; m.config["image"] != pinned {
+			t.Errorf("the image is %v", m.config["image"])
+		}
+		wantChanges(t, mustPlan(t, target, web(func(a *deployer.App) { a.Image, a.Secrets = pinned, keep("MODE") })))
+	})
+}
+
+type noRegistry struct{ base http.RoundTripper }
+
+func (n noRegistry) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Host == "index.docker.io" {
+		return nil, errCut
+	}
+	return n.base.RoundTrip(r)
+}
+
+func TestMixedMachines(t *testing.T) {
+	t.Parallel()
+	add := func(f *fake, name, group string) {
+		f.request(http.MethodPost, "/apps/web/machines", map[string]any{"name": name, "region": "nrt", "config": map[string]any{
+			"image": "example/web:v1", "metadata": map[string]any{"fly_process_group": group}, "guest": map[string]any{"cpu_kind": "shared", "cpus": 1, "memory_mb": 256},
+		}})
+		time.Sleep(lag)
+	}
+	t.Run("a stranger next to ours", func(t *testing.T) {
+		inFake(t, quirks{}, func(t *testing.T, f *fake) {
+			target, _ := f.target(nil)
+			deploy(t, target, web(nil))
+			add(f, "theirs", "cron")
+			p := deploy(t, target, web(func(a *deployer.App) { a.Env["GREETING"] = "hi" }))
+			wantChanges(t, p, "update Machine/web-1")
+			if !slices.ContainsFunc(p.Warnings, func(s string) bool { return strings.Contains(s, "Machine/theirs") }) {
+				t.Errorf("warnings are %q", p.Warnings)
+			}
+			if st := f.status(target); st.Wanted != 1 || st.Ready != 1 {
+				t.Errorf("status is %+v", st)
+			}
+		})
+	})
+	t.Run("a console does not make the app theirs", func(t *testing.T) {
+		inFake(t, quirks{}, func(t *testing.T, f *fake) {
+			f.apps["web"] = &fakeApp{name: "web", org: "acme"}
+			add(f, "console", "fly_app_console")
+			target, _ := f.target(nil)
+			wantChanges(t, deploy(t, target, web(nil)), "create Machine/web-1")
+		})
+	})
+	t.Run("two process groups", func(t *testing.T) {
+		inFake(t, quirks{}, func(t *testing.T, f *fake) {
+			f.apps["web"] = &fakeApp{name: "web", org: "acme"}
+			add(f, "a", "app")
+			add(f, "b", "worker")
+			target, _ := f.target(func(c *Config) { c.Adopt = true })
+			if _, err := target.Plan(t.Context(), web(nil)); err == nil || !strings.Contains(err.Error(), "app, worker") {
+				t.Errorf("got %v", err)
+			}
+		})
+	})
+	t.Run("destroying an empty app", func(t *testing.T) {
+		inFake(t, quirks{}, func(t *testing.T, f *fake) {
+			f.apps["web"] = &fakeApp{name: "web", org: "acme"}
+			target, _ := f.target(nil)
+			_, err := target.PlanDestroy(t.Context(), "web")
+			wantError(t, err, deployer.ErrNotOwned, "Adopt")
+			target, _ = f.target(func(c *Config) { c.Adopt = true })
+			p, err := target.PlanDestroy(t.Context(), "web")
+			if err != nil {
+				t.Fatal(err)
+			}
+			mustApply(t, p)
+		})
+	})
 }
