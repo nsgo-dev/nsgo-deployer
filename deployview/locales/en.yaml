@@ -53,9 +53,6 @@ warnings: "Warnings"
 create: "Create"
 update: "Update"
 delete: "Delete"
-from:
-  message: "from {value}"
-  description: What screen readers say before a field's old value.
 removed: "removed"
 drift:
   message: "Changed outside"

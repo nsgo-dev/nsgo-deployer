@@ -62,7 +62,6 @@ var Parameters = map[string][]string{
 	"PlanRollback": {"app", "release"},
 	"PlanDestroy":  {"app"},
 	"ChangeCount":  {"count"},
-	"From":         {"value"},
 	"ShowNative":   {"resource"},
 	"Apply":        {"count"},
 	"TypeName":     {"app"},
@@ -80,7 +79,6 @@ type Translation struct {
 	PlanRollback func(app string, release string) string
 	PlanDestroy  func(app string) string
 	ChangeCount  func(count int) string
-	From         func(value string) string
 	ShowNative   func(resource string) string
 	Apply        func(count int) string
 	TypeName     func(app string) string
@@ -334,7 +332,6 @@ func init() {
 		i18n.MessageSpec{Key: "planRollback", Params: []i18n.Param{{Name: "app", Kind: i18n.ParamString}, {Name: "release", Kind: i18n.ParamString}}},
 		i18n.MessageSpec{Key: "planDestroy", Params: []i18n.Param{{Name: "app", Kind: i18n.ParamString}}},
 		i18n.MessageSpec{Key: "changeCount", Params: []i18n.Param{{Name: "count", Kind: i18n.ParamInt}}},
-		i18n.MessageSpec{Key: "from", Params: []i18n.Param{{Name: "value", Kind: i18n.ParamString}}},
 		i18n.MessageSpec{Key: "showNative", Params: []i18n.Param{{Name: "resource", Kind: i18n.ParamString}}},
 		i18n.MessageSpec{Key: "apply", Params: []i18n.Param{{Name: "count", Kind: i18n.ParamInt}}},
 		i18n.MessageSpec{Key: "typeName", Params: []i18n.Param{{Name: "app", Kind: i18n.ParamString}}},
@@ -388,9 +385,6 @@ func Supply(lang string, t Translation) {
 	}
 	if t.ChangeCount != nil {
 		s.ChangeCount = t.ChangeCount
-	}
-	if t.From != nil {
-		s.From = t.From
 	}
 	if t.ShowNative != nil {
 		s.ShowNative = t.ShowNative
@@ -950,51 +944,6 @@ func Delete(cx *core.Scope) string { return textFor(cx, textDelete) }
 
 // Delete is the package's Delete in the language of msgs.
 func (msgs Messages) Delete() string { return msgs.text(textDelete) }
-
-// From says "from {value}"
-// in the language the app shows under cx.
-//
-// What screen readers say before a field's old value.
-func From(cx *core.Scope, value string) string { return For(cx).From(value) }
-
-// From is the package's From in the language of msgs.
-func (msgs Messages) From(value string) string {
-	if i18n.IsPseudo(msgs.lang) {
-		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.From(value))
-	}
-	s := supplied.Load()
-	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if lang != "" {
-			if msgs.overlay != nil {
-				if t, ok := msgs.overlay.Format(lang, msgs.hc, "from", value); ok {
-					return t
-				}
-			}
-			if s != nil {
-				if f := (*s)[lang].From; f != nil {
-					return f(value)
-				}
-			}
-		} else {
-			if msgs.overlay != nil {
-				if t, ok := msgs.overlay.Format(Source, msgs.hc, "from", value); ok {
-					return t
-				}
-			}
-			if s != nil {
-				if f := (*s)[Source].From; f != nil {
-					return f(value)
-				}
-			}
-		}
-		switch lang {
-		case "", "en":
-			return "from " + msgs.arg(value)
-		case "zh-Hans":
-			return "原值 " + value
-		}
-	}
-}
 
 // Removed says "removed"
 // in the language the app shows under cx.
