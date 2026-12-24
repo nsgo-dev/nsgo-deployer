@@ -1,0 +1,341 @@
+package main
+
+import (
+	"errors"
+	"io"
+	"io/fs"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/nsgo-dev/nsgo-deployer/deployview"
+	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/icons/lucide"
+	"github.com/nsgo-dev/nsgo/ui"
+)
+
+// session is the main area for a target: its app once it is connected, and until then what the connection waits for.
+func (v *view) session(s *session) core.Node {
+	return core.Dynamic(func(*core.Scope) core.Node {
+		m, sv := v.msgs, s.view.Get()
+		again := func(text string) core.Node { return ui.Button{Text: text, OnPress: s.connect, TestID: "connect"} }
+		change := func() core.Node {
+			if len(s.target.Needs) == 0 {
+				return core.View{}
+			}
+			return ui.Button{Text: m.Connection(), Variant: ui.ButtonSecondary, OnPress: s.ask, TestID: "change-connection"}
+		}
+		switch sv.phase {
+		case connected:
+			return core.View{Style: ui.FillRest, Children: []core.Node{v.changed(s), deployview.Panel{Model: sv.model}}}
+		case connecting:
+			text := m.Connecting(s.target.Platform)
+			return v.page(row(10, ui.Spinner{Size: 16, Tint: v.colors.Muted, Label: text}, ui.Text(text, 13, ui.Regular, v.colors.Muted)))
+		case asking:
+			return credentials{v, s, sv}
+		case askHelper:
+			return v.askHelper(s, sv.helper)
+		case askHostKey:
+			return v.askHostKey(s, sv.hostKey)
+		case refused:
+			title := m.HelperDenied()
+			if sv.hostKey != nil {
+				title = m.HostKeyRefused()
+			}
+			return v.page(v.banner(lucide.TriangleAlert, v.colors.Warn, v.tints.Warn, title, ""), row(8, again(m.TryAgain()), change()))
+		case broken:
+			title := m.ConnectFailed()
+			if errors.As(sv.err, new(storeError)) {
+				title = m.StoreFailed()
+			}
+			return v.page(v.banner(lucide.CircleX, v.colors.Danger, v.tints.Danger, title, sv.err.Error()), row(8, again(m.TryAgain()), change()))
+		}
+		return core.View{}
+	})
+}
+
+// changed offers to read the project file again where it was written while a plan was being applied, as what is on screen goes by the old one.
+func (v *view) changed(s *session) core.Node {
+	return core.Show{When: s.stale.Get, Then: func(*core.Scope) core.Node {
+		return core.View{TestID: "file-changed", Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 12, Padding: core.Symmetric(8, 24)}, StyleFunc: ui.Filled(v.tints.Warn), Children: []core.Node{
+			ui.Text(v.msgs.FileChanged(), 13, ui.Medium, v.colors.Text),
+			core.View{Style: core.Style{FlexGrow: 1}},
+			ui.Button{Text: v.msgs.Reload(), Variant: ui.ButtonSecondary, Size: ui.SizeSmall, Disabled: s.applying, OnPress: func() { v.a.read(s.p, true) }, TestID: "reload-changed"},
+		}}
+	}}
+}
+
+// unreadable is a project whose file gives no targets, with the reason.
+func (v *view) unreadable(p *project) core.Node {
+	err, title := p.state.Get().err, v.msgs.ProjectBroken()
+	if err == nil {
+		return v.empty(v.msgs.NoTargets(), ui.Button{Text: v.msgs.OpenInEditor(), OnPress: func() { v.a.edit(p) }})
+	}
+	actions := []core.Node{ui.Button{Text: v.msgs.OpenInEditor(), OnPress: func() { v.a.edit(p) }, TestID: "edit-broken"}}
+	if errors.Is(err, fs.ErrNotExist) {
+		title, actions = v.msgs.ProjectMissing(), nil
+	}
+	actions = append(actions,
+		ui.Button{Text: v.msgs.Reload(), Variant: ui.ButtonSecondary, OnPress: func() { v.a.read(p, true) }, TestID: "reload-broken"},
+		ui.Button{Text: v.msgs.RemoveProject(), Variant: ui.ButtonSecondary, OnPress: func() { v.a.remove(p) }, TestID: "remove-broken"})
+	return v.page(v.banner(lucide.CircleX, v.colors.Danger, v.tints.Danger, title, err.Error()), row(8, actions...))
+}
+
+// page is a column of a readable width at the top of the main area.
+func (v *view) page(children ...core.Node) core.Node {
+	return core.Scroll{Style: ui.FillRest, Children: []core.Node{
+		core.View{Style: core.Style{AlignItems: core.AlignCenter, Padding: core.Edges{Top: 48, Bottom: 32, Left: 24, Right: 24}}, Children: []core.Node{
+			core.View{Style: core.Style{Width: core.Pct(100), MaxWidth: core.Pt(520), Gap: 20}, Children: children},
+		}},
+	}}
+}
+
+func (v *view) heading(title, detail string) core.Node {
+	children := []core.Node{core.Text{Content: title, Role: core.RoleHeader, TestID: "page-title", Style: ui.TypeHeading.Merge(core.Style{LetterSpacing: -0.4}), StyleFunc: ui.Colored(v.colors.Text)}}
+	if detail != "" {
+		children = append(children, core.Text{Content: detail, Style: ui.TypeBody, StyleFunc: ui.Colored(v.colors.Muted)})
+	}
+	return core.View{Style: core.Style{Gap: 6}, Children: children}
+}
+
+func (v *view) banner(icon func() *core.SVG, tint, fill func() core.Color, title, detail string) core.Node {
+	text := []core.Node{core.Text{Content: title, Style: ui.TypeLabel, StyleFunc: ui.Colored(v.colors.Text)}}
+	if detail != "" {
+		text = append(text, core.Text{Content: detail, Style: ui.TypeBody, StyleFunc: ui.Colored(v.colors.Text), Selectable: core.SelectableOn})
+	}
+	return core.View{TestID: "message", Role: core.RoleStatus, Style: core.Style{Direction: core.Row, Gap: 10, Padding: core.Symmetric(10, 12), CornerRadius: 8}, StyleFunc: ui.Filled(fill), Children: []core.Node{
+		core.View{Style: core.Style{Padding: core.Edges{Top: 1}}, Children: []core.Node{ui.Icon(icon, 16, tint)}},
+		core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Gap: 2}, Children: text},
+	}}
+}
+
+// exact is a table of technical values, each shown in full.
+func (v *view) exact(rows ...[2]string) core.Node {
+	var children []core.Node
+	for i, r := range rows {
+		border := core.Edges{Top: 1}
+		if i == 0 {
+			border = core.Edges{}
+		}
+		children = append(children, core.View{Style: core.Style{Direction: core.Row, Gap: 12, Padding: core.Symmetric(10, 12), Borders: border}, StyleFunc: func() core.Style { return core.Style{BorderColor: v.colors.Line()} }, Children: []core.Node{
+			core.Text{Content: r[0], Style: ui.TypeBody.Merge(core.Style{Width: core.Pt(92), FlexShrink: core.NoShrink}), StyleFunc: ui.Colored(v.colors.Muted)},
+			core.Text{Content: r[1], Selectable: core.SelectableOn, Style: ui.TypeCode.Merge(grow), StyleFunc: ui.Colored(v.colors.Text)},
+		}})
+	}
+	return core.View{StyleFunc: func() core.Style {
+		return core.Style{Background: v.colors.Inset(), CornerRadius: 8, BorderWidth: 1, BorderColor: v.colors.Border()}
+	}, Children: children}
+}
+
+// lines shows each value on a line of its own. One with a character that would not show, or that would rearrange the line, is quoted.
+func lines(values []string, none string) string {
+	if len(values) == 0 {
+		return none
+	}
+	out := make([]string, len(values))
+	for i, s := range values {
+		if out[i] = s; s == "" || strings.ContainsFunc(s, func(r rune) bool { return !strconv.IsPrint(r) }) {
+			out[i] = strconv.Quote(s)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+// askHelper shows all of the program a kubeconfig wants to run before it may.
+func (v *view) askHelper(s *session, q *helperQuestion) core.Node {
+	m := v.msgs
+	return v.page(v.heading(m.HelperTitle(), m.HelperDetail()),
+		v.exact([2]string{m.HelperCommand(), lines([]string{q.Command}, "")}, [2]string{m.HelperArgs(), lines(q.Args, m.None())}, [2]string{m.HelperEnv(), lines(q.Env, m.None())}),
+		row(8,
+			ui.Button{Text: m.HelperAllow(), OnPress: func() { s.allow(q) }, TestID: "allow"},
+			ui.Button{Text: m.HelperDeny(), Variant: ui.ButtonSecondary, OnPress: func() { s.show(sessionView{phase: refused, helper: q}) }, TestID: "deny"}))
+}
+
+// askHostKey shows a server's fingerprint. A changed key asks for the riskier of the two answers with a danger button.
+func (v *view) askHostKey(s *session, q *hostKeyQuestion) core.Node {
+	m := v.msgs
+	head, accept := v.heading(m.HostKeyTitle(), m.HostKeyDetail(q.Host)), ui.ButtonPrimary
+	if q.Changed {
+		head, accept = v.banner(lucide.TriangleAlert, v.colors.Danger, v.tints.Danger, m.HostKeyChangedTitle(q.Host), m.HostKeyChangedDetail()), ui.ButtonDanger
+	}
+	return v.page(head,
+		v.exact([2]string{m.Host(), q.Host}, [2]string{m.Fingerprint(), q.Fingerprint}),
+		row(8,
+			ui.Button{Text: m.HostKeyAccept(), Variant: accept, OnPress: func() { s.accept(q) }, TestID: "accept"},
+			ui.Button{Text: m.HostKeyRefuse(), Variant: ui.ButtonSecondary, OnPress: func() { s.show(sessionView{phase: refused, hostKey: q}) }, TestID: "refuse"}))
+}
+
+// credentials is where the user supplies what the project file cannot hold. What was typed goes with the page.
+type credentials struct {
+	v  *view
+	s  *session
+	sv sessionView
+}
+
+// Render implements core.Node.
+func (c credentials) Render(cx *core.Scope) core.Node {
+	v, s, m := c.v, c.s, c.v.msgs
+	typed := map[string]*core.Signal[string]{}
+	kubeconfig := core.NewSignal(cx, v.a.kept.Kubeconfigs[s.id()])
+	connect := func() {
+		values := map[string]string{}
+		for account, sig := range typed {
+			values[account] = sig.GetUntracked()
+		}
+		s.save(values, kubeconfig.GetUntracked())
+	}
+	missing := func() bool {
+		for _, n := range s.target.Needs {
+			if sig := typed[n.Account]; sig != nil && !n.Optional && !c.sv.saved[n.Account] && sig.Get() == "" {
+				return true
+			}
+		}
+		return false
+	}
+
+	var platform, app []core.Node
+	for _, n := range s.target.Needs {
+		if n.Kind == needKubeconfig {
+			platform = append(platform, v.kubeconfigRow(kubeconfig))
+			continue
+		}
+		sig := core.NewSignal(cx, "")
+		typed[n.Account] = sig
+		saved := c.sv.saved[n.Account]
+		hint := ""
+		switch {
+		case saved:
+			hint = m.Saved()
+		case n.Kind == needAppSecret:
+			hint = m.Unchanged()
+		case n.Optional:
+			hint = m.Optional()
+		}
+		title := n.Account
+		switch n.Kind {
+		case needToken:
+			title = m.Token()
+		case needPassword:
+			title = m.Password()
+		case needPassphrase:
+			title = m.Passphrase()
+		case needKeyFile:
+			title = m.PrivateKey()
+		}
+		var forget core.Node = core.View{}
+		if saved {
+			forget = ui.IconButton{Icon: lucide.X, Label: m.Clear(), Size: 24, OnPress: func() { s.forget(n) }, TestID: "clear-" + n.Account}
+		}
+		var field core.Node
+		if n.Kind == needKeyFile {
+			field = v.keyFileRow(cx, title, hint, n, sig, forget)
+		} else {
+			field = v.formRow(title, ui.Input{Value: sig.Get, OnChange: sig.Set, Masked: true, Placeholder: hint, Label: title, NoAutoCorrect: true, AutoCapitalize: core.AutoCapitalizeNone, TestID: "need-" + n.Account,
+				OnSubmit: func(string) {
+					if !core.Untracked(cx, missing) {
+						connect()
+					}
+				}, Style: grow}, forget)
+		}
+		if n.Kind == needAppSecret {
+			app = append(app, field)
+		} else {
+			platform = append(platform, field)
+		}
+	}
+
+	children := []core.Node{v.heading(m.ConnectTo(s.target.Platform), ""),
+		core.Show{When: v.a.noStore.Get, Then: func(*core.Scope) core.Node {
+			return v.banner(lucide.TriangleAlert, v.colors.Warn, v.tints.Warn, m.NoSecretStore(), "")
+		}}}
+	if len(platform) > 0 {
+		children = append(children, core.View{Style: core.Style{Gap: 10}, Children: platform})
+	}
+	if len(app) > 0 {
+		children = append(children, core.View{Style: core.Style{Gap: 10}, Children: append([]core.Node{ui.Text(m.AppSecrets(), 13, ui.Medium, v.colors.Text)}, app...)})
+	}
+	actions := []core.Node{ui.Button{Text: m.Connect(), Disabled: missing, OnPress: connect, TestID: "save-connection"}}
+	if back := c.sv.back; back != nil {
+		actions = append(actions, ui.Button{Text: m.Cancel(), Variant: ui.ButtonSecondary, OnPress: func() { s.show(*back) }, TestID: "cancel-connection"})
+	}
+	return v.page(append(children, row(8, actions...))...)
+}
+
+// grow lets a child take the rest of a row.
+var grow = core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}
+
+// formRow is a label beside its control.
+func (v *view) formRow(title string, controls ...core.Node) core.Node {
+	label := core.Text{Content: title, Style: ui.TypeBody.Merge(core.Style{Width: core.Pt(132), FlexShrink: core.NoShrink}), StyleFunc: ui.Colored(v.colors.Muted)}
+	return row(12, append([]core.Node{label}, controls...)...)
+}
+
+// chosen is what a row whose value comes from a dialog shows in place of a field.
+func (v *view) chosen(text func() string, testID string) core.Node {
+	return core.Text{ContentFunc: text, MaxLines: 1, TestID: testID, Style: ui.TypeBody.Merge(grow), StyleFunc: ui.Colored(v.colors.Text)}
+}
+
+func (v *view) kubeconfigRow(path *core.Signal[string]) core.Node {
+	m := v.msgs
+	return v.formRow(m.Kubeconfig(),
+		v.chosen(func() string {
+			if p := path.Get(); p != "" {
+				return p
+			}
+			return m.KubeconfigDefault()
+		}, "kubeconfig"),
+		core.Show{When: func() bool { return path.Get() != "" }, Then: func(*core.Scope) core.Node {
+			return ui.IconButton{Icon: lucide.X, Label: m.Clear(), Size: 24, OnPress: func() { path.Set("") }, TestID: "clear-kubeconfig"}
+		}},
+		ui.Button{Text: m.Choose(), Variant: ui.ButtonSecondary, TestID: "choose-kubeconfig", OnPress: func() {
+			v.a.cx.PickFiles(core.PickFilesOptions{Title: m.Kubeconfig()}, func(files []core.File, err error) {
+				if err != nil {
+					v.a.notice.Set(err.Error())
+				} else if len(files) > 0 {
+					path.Set(files[0].Path)
+				}
+			})
+		}})
+}
+
+// maxKeyFile is far more than any private key, so a file picked by mistake is not read whole.
+const maxKeyFile = 64 << 10
+
+// keyFileRow takes a private key from a file, whose name is all it shows.
+func (v *view) keyFileRow(cx *core.Scope, title, hint string, n need, content *core.Signal[string], forget core.Node) core.Node {
+	name := core.NewSignal(cx, hint)
+	return v.formRow(title, v.chosen(name.Get, "need-"+n.Account), forget,
+		ui.Button{Text: v.msgs.Choose(), Variant: ui.ButtonSecondary, TestID: "choose-" + n.Account, OnPress: func() {
+			v.a.cx.PickFiles(core.PickFilesOptions{Title: title}, func(files []core.File, err error) {
+				if err != nil {
+					v.a.notice.Set(err.Error())
+					return
+				}
+				if len(files) == 0 {
+					return
+				}
+				file := files[0]
+				go func() {
+					key, err := readKey(file)
+					cx.Post(func() {
+						if err != nil {
+							v.a.notice.Set(err.Error())
+							return
+						}
+						content.Set(key)
+						name.Set(filepath.Base(file.Path))
+					})
+				}()
+			})
+		}})
+}
+
+func readKey(file core.File) (string, error) {
+	r, err := file.Open()
+	if err != nil {
+		return "", err
+	}
+	defer r.Close()
+	b, err := io.ReadAll(io.LimitReader(r, maxKeyFile))
+	return string(b), err
+}
