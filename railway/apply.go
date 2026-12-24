@@ -429,7 +429,9 @@ func (t *Target) settleIn(ctx context.Context, w *work, d deployment, emit func(
 	// Railway lists no replicas for a sleeping app. A change set that starts no deployment changes the replicas of a running one, so there they have to be listed.
 	mustList := w.set != nil && !w.rec.deploys && w.redeployIndex == notPlanned
 	var upSince time.Time
-	begin, said := time.Now(), false
+	// d shows the deployment as it was at asked. Only that counts as time it stayed up, because an answer can take long to arrive.
+	asked := time.Now()
+	begin, said := asked, false
 	for n := 0; ; {
 		if !d.up() {
 			return d, nil
@@ -461,13 +463,14 @@ func (t *Target) settleIn(ctx context.Context, w *work, d deployment, emit func(
 		case upSince.IsZero():
 			upSince, n = time.Now(), 0
 			emit(deployer.Event{Change: -1, Message: "no health check; watching that it stays up"})
-		case time.Since(upSince) >= steady*w.c.unit:
+		case asked.Sub(upSince) >= steady*w.c.unit:
 			return d, nil
 		}
 		if err := sleep(ctx, pause); err != nil {
 			return d, err
 		}
 		var err error
+		asked = time.Now()
 		if d, err = t.deployment(ctx, w.c, w.env, d.ID); err != nil {
 			return d, err
 		}

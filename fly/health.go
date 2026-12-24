@@ -91,6 +91,7 @@ func (j *job) awaitAll(ctx context.Context, steps []*step) error {
 type watch struct {
 	j        *job
 	st       *step
+	asked    time.Time // when the Machine was in the state being judged; its answer may have taken long to arrive
 	started  time.Time
 	startID  string
 	resting  time.Time // since when it has not been running
@@ -105,6 +106,7 @@ func (j *job) await(ctx context.Context, st *step) error {
 	id, name := st.machine.ID, st.machine.resource()
 	said := ""
 	for deadline := time.Now().Add(healthTimeout); ; {
+		w.asked = time.Now()
 		m, err := j.t.c.machine(ctx, j.app, id)
 		switch s := status(err); {
 		case ctx.Err() != nil:
@@ -205,9 +207,9 @@ func (w *watch) running(m *machine) bool {
 	if w.started.IsZero() || id != w.startID {
 		w.started, w.startID = time.Now(), id
 	}
-	up := time.Since(w.started)
+	up := w.asked.Sub(w.started)
 	if !w.st.touched && !at.IsZero() {
-		up = max(up, time.Since(at))
+		up = max(up, w.asked.Sub(at))
 	}
 	configured := checks(m.Config)
 	if len(configured) == 0 {

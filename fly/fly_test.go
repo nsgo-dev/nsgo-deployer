@@ -1,15 +1,18 @@
 package fly
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os/exec"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1694,6 +1697,44 @@ func TestHealthIsRemembered(t *testing.T) {
 }
 
 // TestPlanDuringCrashLoop plans while a crashing Machine is stopped for a moment. Fly refuses to start it then, and that must not look as if somebody else had changed it.
+// slowSecondLook delays the second answer that shows a started Machine.
+type slowSecondLook struct {
+	http.RoundTripper
+	looks *atomic.Int32
+}
+
+func (s slowSecondLook) RoundTrip(r *http.Request) (*http.Response, error) {
+	res, err := s.RoundTripper.RoundTrip(r)
+	if err != nil || r.Method != http.MethodGet || !strings.Contains(r.URL.Path, "/machines/") {
+		return res, err
+	}
+	body, err := io.ReadAll(res.Body)
+	res.Body.Close()
+	res.Body = io.NopCloser(bytes.NewReader(body))
+	if strings.Contains(string(body), `"state":"started"`) && s.looks.Add(1) == 2 {
+		time.Sleep(steady + 2*time.Second)
+	}
+	return res, err
+}
+
+// An answer that took long to arrive describes the Machine as it was when it was asked for, so the travel time does not count as time it stayed up.
+func TestCrashBehindASlowAnswer(t *testing.T) {
+	inBoth(t, func(t *testing.T, f *fake) {
+		f.push("example/web:late", "late")
+		slow := slowSecondLook{f.transport, new(atomic.Int32)}
+		app := web(func(a *deployer.App) { a.Image, a.HealthPath = "example/web:late", "" })
+		target, _ := f.target(func(c *Config) { c.Transport = slow })
+		p, err := target.Plan(t.Context(), app)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantError(t, p.Apply(t.Context(), nil), deployer.ErrUnhealthy, "keeps crashing")
+		if slow.looks.Load() < 2 {
+			t.Error("no answer was delayed")
+		}
+	})
+}
+
 func TestPlanDuringCrashLoop(t *testing.T) {
 	inBoth(t, func(t *testing.T, f *fake) {
 		f.push("example/web:bad", "crash")

@@ -56,6 +56,7 @@ type fake struct {
 	patchesUp    bool                  // Undecided: whether environmentPatches lists the oldest first
 	noRegions    bool                  // Undecided: whether a replica says where it is; the Schema lets it be null
 	fate         func(*fakeDeployment) // what happens to a deployment after it was seen up once
+	delay        time.Duration         // how long the answer to a deployment query travels
 	slowReplicas int                   // how many deployment queries show the old number of replicas after scaling
 	keepClaim    bool                  // Undecided: deleting a service may leave its owner recorded
 	echo         bool                  // errors, reasons and logs repeat every variable's value
@@ -351,7 +352,11 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		body = []byte(asJSON(map[string]any{"data": data}))
 	}
+	delay := f.delay
 	f.mu.Unlock()
+	if req.OperationName == "Deployment" {
+		time.Sleep(delay)
+	}
 	if lost {
 		conn, _, err := w.(http.Hijacker).Hijack()
 		if err == nil {

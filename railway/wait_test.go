@@ -17,6 +17,13 @@ func worker() deployer.App {
 	return deployer.App{Name: "web", Image: "ghcr.io/acme/web" + digest, Replicas: new(2)}
 }
 
+// unhurried returns a target whose second is long enough that a busy machine cannot oversleep the whole time an app is watched. The crash tests need the looks in between.
+func unhurried(f *fake) *Target {
+	target := f.target()
+	target.api.unit = 20 * time.Millisecond
+	return target
+}
+
 func TestCrashAfterSuccess(t *testing.T) {
 	t.Parallel()
 	for name, fate := range map[string]func(*fake, *fakeDeployment){
@@ -29,13 +36,28 @@ func TestCrashAfterSuccess(t *testing.T) {
 			t.Parallel()
 			f := newFake(t)
 			f.fate = func(d *fakeDeployment) { fate(f, d) }
-			err := plan(t, f.target(), worker()).Apply(testContext(t), nil)
+			err := plan(t, unhurried(f), worker()).Apply(testContext(t), nil)
 			wantError(t, err, deployer.ErrUnhealthy)
 			if failed, _ := errors.AsType[*deployer.ApplyError](err); failed == nil || len(failed.Done) != 1 {
 				t.Errorf("done: %v", err)
 			}
 		})
 	}
+}
+
+// An answer that took long to arrive describes the app as it was when it was asked for, so the travel time does not count as time the app stayed up.
+func TestCrashBehindSlowAnswers(t *testing.T) {
+	t.Parallel()
+	f := newFake(t)
+	looks := 0
+	f.fate = func(d *fakeDeployment) {
+		if looks++; looks > 1 { // the first slow answer still shows it running
+			d.instances[1].status = "CRASHED"
+		}
+	}
+	target := unhurried(f)
+	f.delay = 2 * steady * target.api.unit
+	wantError(t, plan(t, target, worker()).Apply(testContext(t), nil), deployer.ErrUnhealthy, "crashed")
 }
 
 func TestStayingUp(t *testing.T) {

@@ -159,7 +159,7 @@ func inBoth(t *testing.T, test func(t *testing.T, f *fake)) {
 	}
 }
 
-// push puts an image into the registry. behaviour is what its container does: "ok", "sick" (fails its health check), "crash" (exits with 1 after a second), "once" (exits with 0 after a second) or "mute" (its check never reports).
+// push puts an image into the registry. behaviour is what its container does: "ok", "sick" (fails its health check), "crash" (exits with 1 after a second), "late" (exits with 1 after three seconds), "once" (exits with 0 after a second) or "mute" (its check never reports).
 func (f *fake) push(ref, behaviour string) (digest string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -648,6 +648,9 @@ func (f *fake) boot(a *fakeApp, m *fakeMachine) {
 		f.entries = append(f.entries, logEntry{a.name, m.id, "started " + m.sees["GREETING"], m.now()})
 		if f.behaviour[f.digest(m.config)] == "crash" {
 			m.after(time.Second, func() { f.exited(a, m, 1) })
+		}
+		if f.behaviour[f.digest(m.config)] == "late" {
+			m.after(3*time.Second, func() { f.exited(a, m, 1) })
 		}
 		if f.behaviour[f.digest(m.config)] == "once" {
 			m.after(time.Second, func() { f.exited(a, m, 0) })
