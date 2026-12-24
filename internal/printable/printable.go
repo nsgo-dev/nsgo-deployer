@@ -2,10 +2,16 @@
 package printable
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
 )
+
+var colour = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
+// LogLine is Text for a line of a program's output. Programs colour theirs, and Fly colours its own, so codes that only set a colour or a weight are left out.
+func LogLine(s string) string { return Text(colour.ReplaceAllString(s, ""), "\t") }
 
 // Text shows every character of s that would not appear as itself as an escape, except those in keep.
 func Text(s, keep string) string {

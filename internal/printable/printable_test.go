@@ -17,3 +17,15 @@ func TestText(t *testing.T) {
 		}
 	}
 }
+
+func TestLogLine(t *testing.T) {
+	for in, want := range map[string]string{
+		"\x1b[32m INFO\x1b[0m Starting\tinit": " INFO Starting\tinit",
+		"\x1b[1;38;5;9mred\x1b[m":             "red",
+		"a\x1b[2Kb\x1b[1Ac\r":                 `a\x1b[2Kb\x1b[1Ac\r`,
+	} {
+		if got := LogLine(in); got != want {
+			t.Errorf("LogLine(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

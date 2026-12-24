@@ -64,11 +64,15 @@ func (m *Model) Refresh() {
 	m.releases.Refetch()
 }
 
-// lastHealthy is the release a person means by "go back": the newest one that worked before the current one. The caller follows it.
+// lastHealthy is the release a person means by "go back": the newest one that worked before the current one. If a newer one failed and the current one still serves, it is the current one. The caller follows it.
 func (m *Model) lastHealthy() (deployer.Release, bool) {
 	releases, _ := m.releases.Get()
 	current := slices.IndexFunc(releases, func(r deployer.Release) bool { return r.Current })
-	for _, r := range releases[current+1:] {
+	from := current + 1
+	if s, _ := m.status.Get(); current > 0 && s.State == deployer.Failing {
+		from = current
+	}
+	for _, r := range releases[from:] {
 		if r.Healthy && r.NoRollback == "" {
 			return r, true
 		}
