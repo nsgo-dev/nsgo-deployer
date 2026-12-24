@@ -251,7 +251,7 @@ func TestNoSecretEscapes(t *testing.T) {
 	f.echo = true
 	f.refs = map[string]string{"${{db.URL}}": "postgres://u:db-MARKER@db"}
 	target := f.target(func(c *Config) {
-		c.Public, c.RegistryUser, c.RegistryPass = true, "acme", secret("pass-MARKER")
+		c.Public, c.RegistryServer, c.RegistryUser, c.RegistryPass = true, "ghcr.io", "acme", secret("pass-MARKER")
 	})
 	var said []string
 	say := func(what string, v any) { said = append(said, fmt.Sprintf("%s: %+v %#v %s", what, v, v, asJSON(v))) }

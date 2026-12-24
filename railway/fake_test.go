@@ -51,6 +51,7 @@ type fake struct {
 	noImage      bool                  // Undecided: Deployment.meta may not hold the image
 	previewKeeps bool                  // Undecided: the preview may keep a sealed variable or credentials it cannot compare
 	pushNothing  bool                  // Undecided: a subscription may not start with the current state
+	oneUpdate    string                // Undecided: of several updates of one block, only the "first" or the "last" may count
 	hidesLogin   bool                  // Undecided: Railway may answer null instead of masked credentials
 	noStreams    bool                  // WebSocket is out of reach
 	leaky        bool                  // a new service appears in every environment, as serviceCreate would do it
@@ -670,6 +671,25 @@ func merge(into, from map[string]any) {
 	}
 }
 
+// onlyOne keeps the first or the last of several updates of one block.
+func onlyOne(changes []any, which string) []any {
+	same := func(a, b any) bool {
+		x, y := a.(map[string]any), b.(map[string]any)
+		return x["field"] != nil && x["field"] == y["field"]
+	}
+	var out []any
+	for _, c := range changes {
+		i := slices.IndexFunc(out, func(o any) bool { return same(o, c) })
+		switch {
+		case i < 0:
+			out = append(out, c)
+		case which == "last":
+			out[i] = c
+		}
+	}
+	return out
+}
+
 func (f *fake) apply(env *fakeEnv, vars map[string]any) (any, string) {
 	set := vars["input"].(map[string]any)
 	// Schema: "the apply is rejected if the environment has changed since". The wording of the error is not documented.
@@ -678,6 +698,9 @@ func (f *fake) apply(env *fakeEnv, vars map[string]any) (any, string) {
 	}
 	if msg := f.blocked(env, set); msg != "" {
 		return nil, msg
+	}
+	if f.oneUpdate != "" {
+		set["changes"] = onlyOne(set["changes"].([]any), f.oneUpdate)
 	}
 	touched := map[string]any{}
 	var results []any

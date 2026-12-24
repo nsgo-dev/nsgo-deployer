@@ -18,9 +18,13 @@ func (f *fake) login() any {
 func withLogin(user, pass string) func(*Config) {
 	return func(c *Config) {
 		if c.RegistryUser = user; pass != "" {
-			c.RegistryPass = secret(pass)
+			c.RegistryPass, c.RegistryServer = secret(pass), "ghcr.io"
 		}
 	}
+}
+
+func loginAt(server, user, pass string) func(*Config) {
+	return func(c *Config) { c.RegistryServer, c.RegistryUser, c.RegistryPass = server, user, secret(pass) }
 }
 
 func on(registry string) deployer.App {
@@ -47,7 +51,7 @@ func TestImageMovesToAnotherRegistry(t *testing.T) {
 	t.Run("with a new password", func(t *testing.T) {
 		t.Parallel()
 		f := start(t)
-		target := f.target(withLogin("acme", "pass-2-MARKER"))
+		target := f.target(loginAt("evil.example", "acme", "pass-2-MARKER"))
 		p := plan(t, target, on("evil.example"))
 		wantFields(t, p, moved, "update Service/web deploy.registryCredentials: [secret] -> [secret]")
 		apply(t, p)
@@ -83,6 +87,69 @@ func TestImageMovesToAnotherRegistry(t *testing.T) {
 			t.Errorf("the login is still %v", got)
 		}
 	})
+	t.Run("with a password for the old registry", func(t *testing.T) {
+		t.Parallel()
+		f := start(t)
+		before := len(f.requests)
+		_, err := f.target(withLogin("acme", "pass-1-MARKER")).Plan(testContext(t), on("evil.example"))
+		wantError(t, err, nil, "registry password is for ghcr.io", "on evil.example")
+		if len(f.requests) != before {
+			t.Error("asked Railway about a password that may not be sent")
+		}
+		_, err = f.target(loginAt("evil.example", "acme", "pass-1-MARKER")).Plan(testContext(t), on("ghcr.io"))
+		wantError(t, err, nil, "registry password is for evil.example", "on ghcr.io")
+	})
+	t.Run("with a new password, stopped halfway", func(t *testing.T) {
+		t.Parallel()
+		// Whatever Railway gets done, no registry may be left with the password of the other one.
+		for done, want := range map[int]struct{ image, login string }{1: {"ghcr.io", "null"}, 2: {"evil.example", "null"}} {
+			f := start(t)
+			app := on("evil.example")
+			app.HealthPath = "/new"
+			target := f.target(loginAt("evil.example", "acme", "pass-2-MARKER"))
+			p := plan(t, target, app)
+			f.applyLimit = done
+			wantError(t, p.Apply(testContext(t), nil), nil, "partially_applied")
+			unlock := f.lock()
+			_, svc := f.find("web")
+			image := svc["source"].(map[string]any)["image"].(string)
+			unlock()
+			if login := asJSON(f.login()); !strings.HasPrefix(image, want.image) || login != want.login {
+				t.Errorf("after %d changes %s is left with %s", done, image, login)
+			}
+			if done == 1 {
+				back := plan(t, f.target(withLogin("acme", "")), on("ghcr.io"))
+				if !warned(back, "shows no registry login") {
+					t.Errorf("going back does not say that the login is gone: %q", back.Warnings)
+				}
+			}
+			deploy(t, target, app)
+			if login := asJSON(f.login()); !strings.Contains(login, "pass-2-MARKER") {
+				t.Errorf("after the second try the login is %s", login)
+			}
+			unlock = f.lock()
+			if path := svc["deploy"].(map[string]any)["healthcheckPath"]; path != "/new" {
+				t.Errorf("the health path is %v", path)
+			}
+			unlock()
+		}
+	})
+	t.Run("with a new password, if Railway takes one update per block", func(t *testing.T) {
+		t.Parallel()
+		for which, want := range map[string]string{"first": "null", "last": "pass-2-MARKER"} {
+			f := start(t)
+			f.oneUpdate = which
+			target := f.target(loginAt("evil.example", "acme", "pass-2-MARKER"))
+			deploy(t, target, on("evil.example"))
+			if login := asJSON(f.login()); !strings.Contains(login, want) {
+				t.Errorf("with the %s update the login is %s", which, login)
+			}
+			deploy(t, target, on("evil.example"))
+			if login := asJSON(f.login()); !strings.Contains(login, "pass-2-MARKER") {
+				t.Errorf("after planning again the login is %s", login)
+			}
+		}
+	})
 	t.Run("stopped halfway", func(t *testing.T) {
 		t.Parallel()
 		f := start(t)
@@ -101,8 +168,8 @@ func TestImageMovesToAnotherRegistry(t *testing.T) {
 func TestSameRegistryKeepsTheLogin(t *testing.T) {
 	t.Parallel()
 	f := newFake(t)
-	deploy(t, f.target(withLogin("acme", "pass-1-MARKER")), on("docker.io"))
-	for _, image := range []string{"index.docker.io/acme/web" + digest, "acme/web" + digest, "docker.io/acme/other" + digest} {
+	deploy(t, f.target(loginAt("index.docker.io", "acme", "pass-1-MARKER")), on("docker.io"))
+	for _, image := range []string{"index.docker.io/acme/web" + digest, "acme/web" + digest, "docker.io/acme/other" + digest, "registry-1.docker.io/acme/web" + digest} {
 		app := webApp()
 		app.Image = image
 		p := plan(t, f.target(withLogin("acme", "")), app)
@@ -138,7 +205,7 @@ func TestRollbackToAnotherRegistry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !warned(p, "does not show is removed") {
+	if !warned(p, "does not show is removed") || !warned(p, "no password for quay.io") {
 		t.Errorf("warnings are %q", p.Warnings)
 	}
 	apply(t, p)
@@ -147,12 +214,29 @@ func TestRollbackToAnotherRegistry(t *testing.T) {
 	}
 }
 
+// Railway takes image names that a strict parser does not.
+func TestUnparsableImage(t *testing.T) {
+	t.Parallel()
+	f := newFake(t)
+	app := webApp()
+	app.Image = "ghcr.io/Acme/web:1"
+	deploy(t, f.target(withLogin("acme", "pass-1-MARKER")), app)
+	app.Image = "ghcr.io/Acme/web:2"
+	p := plan(t, f.target(withLogin("acme", "")), app)
+	wantFields(t, p, "update Service/web source.image: ghcr.io/Acme/web:1 -> ghcr.io/Acme/web:2")
+	apply(t, p)
+	if f.login() == nil {
+		t.Error("the login is gone")
+	}
+}
+
 func TestRegistry(t *testing.T) {
 	t.Parallel()
 	for want, images := range map[string][]string{
-		"index.docker.io": {"nginx", "acme/web:1", "docker.io/library/nginx", "index.docker.io/acme/web"},
-		"ghcr.io":         {"ghcr.io/acme/web" + digest, "GHCR.IO/acme/web:1"},
-		"localhost:5000":  {"localhost:5000/web"},
+		"":               {""},
+		"docker.io":      {"nginx", "nginx:1", "acme/web:1", "docker.io/library/nginx", "index.docker.io/acme/web", "registry-1.docker.io/acme/web"},
+		"ghcr.io":        {"ghcr.io/acme/web" + digest, "GHCR.IO/acme/web:1", "ghcr.io/Acme/web:1"},
+		"localhost:5000": {"localhost:5000/web"},
 	} {
 		if i := slices.IndexFunc(images, func(image string) bool { return registry(image) != want }); i >= 0 {
 			t.Errorf("registry(%q) is %q, want %q", images[i], registry(images[i]), want)
