@@ -24,9 +24,9 @@ func (v *view) review(r *review) core.Node {
 			}}
 		}),
 		core.View{Style: core.Style{Gap: 8, Padding: core.Symmetric(12, gutter), Borders: core.Edges{Top: 1}}, StyleFunc: v.hairline, Children: []core.Node{
-			// The project file chose this place, so it stands beside the button that acts on it.
+			// The project file chose this place, so it stands beside the button that acts on it. One too long for a line stays above the button as a block and reads from the left like any other text.
 			core.Show{When: func() bool { return v.m.Destination != "" && r.phase.Get() == ready && !r.made.Empty() }, Then: func(*core.Scope) core.Node {
-				return core.Text{Content: printable.Text(v.m.Destination, ""), TestID: "destination", Style: ui.TypeBody.Merge(core.Style{TextAlign: core.TextAlignEnd}), StyleFunc: ui.Colored(v.colors.Text), Selectable: core.SelectableOn}
+				return core.Text{Content: printable.Text(v.m.Destination, ""), TestID: "destination", Style: ui.TypeBody.Merge(core.Style{AlignSelf: core.AlignEnd, MaxWidth: core.Pct(100)}), StyleFunc: ui.Colored(v.colors.Text), Selectable: core.SelectableOn}
 			}},
 			row(8, core.Edges{}, v.leave(r), core.Dynamic(func(*core.Scope) core.Node {
 				actions := v.actions(r, r.phase.Get())
