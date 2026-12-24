@@ -53,7 +53,8 @@ func (f *fakeTarget) Logs(_ context.Context, _ string, o deployer.LogOptions) it
 
 type fakeProject struct{ t *fakeTarget }
 
-func (p fakeProject) Targets() []string { return []string{"prod", "staging"} }
+func (p fakeProject) Targets() []string              { return []string{"prod", "staging"} }
+func (p fakeProject) Destination(name string) string { return "the " + name + " place" }
 func (p fakeProject) Open(name string) (deployer.Target, deployer.App, error) {
 	if name != "prod" {
 		return nil, deployer.App{}, errors.New("no target " + name)
@@ -88,9 +89,22 @@ func TestApplyAsksFirst(t *testing.T) {
 		if f.applied != tc.applied || (err == nil) != (tc.applied || tc.args[0] == "plan") {
 			t.Errorf("%s: applied %v, error %v", tc.name, f.applied, err)
 		}
-		if !strings.Contains(out, "warning: careful") || !strings.Contains(out, "image: a -> b  (changed outside nsgo-deploy)") {
+		if !strings.Contains(out, "target: the prod place\n") || !strings.Contains(out, "warning: careful") || !strings.Contains(out, "image: a -> b  (changed outside nsgo-deploy)") {
 			t.Errorf("%s: the plan was not shown: %s", tc.name, out)
 		}
+	}
+}
+
+func TestPlanCannotHideItself(t *testing.T) {
+	var out strings.Builder
+	c := command{out: &out}
+	c.show(deployer.NewPlan([]deployer.Change{{Action: deployer.Create, Resource: "Thing/web", Fields: []deployer.FieldChange{
+		{Path: "env.API_KEY", New: "[secret]"},
+		{Path: "env.X", New: "a\x1b[4A\x1b[J\r\ncreate Nothing/else\u202e\u4f60\u597d"},
+	}}}, nil, nil), "prod")
+	want := "target: prod\ncreate Thing/web\n  env.API_KEY: [secret]\n  env.X: a\\x1b[4A\\x1b[J\\r\\ncreate Nothing/else\\u202e\u4f60\u597d\n"
+	if out.String() != want {
+		t.Errorf("got  %q\nwant %q", out.String(), want)
 	}
 }
 

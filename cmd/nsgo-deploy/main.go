@@ -1,6 +1,10 @@
 // Command nsgo-deploy deploys the app described in nsgo-deployer.yaml.
 //
-// Credentials come from the environment and never from the project file: FLY_API_TOKEN for Fly.io, RAILWAY_TOKEN (one project) or RAILWAY_API_TOKEN (an account) for Railway, the normal kubeconfig for Kubernetes, and DEPLOY_SSH_KEY_FILE (with DEPLOY_SSH_KEY_PASSPHRASE if it is encrypted) or DEPLOY_SSH_PASSWORD for a Docker host. REGISTRY_PASSWORD goes with the registry user named in the file. The app's own secrets are read from environment variables of the same name; one that is not set keeps the value already on the platform.
+// Credentials come from the environment and never from the project file: FLY_API_TOKEN for Fly.io, RAILWAY_TOKEN (one project) or RAILWAY_API_TOKEN (an account) for Railway, the normal kubeconfig for Kubernetes, and DEPLOY_SSH_KEY_FILE (with DEPLOY_SSH_KEY_PASSPHRASE if it is encrypted) or DEPLOY_SSH_PASSWORD for a Docker host. REGISTRY_PASSWORD goes with the registry user named in the file.
+//
+// A project file names the servers, so a password must say where it belongs: DEPLOY_SSH_HOST is the server for DEPLOY_SSH_PASSWORD, and REGISTRY_SERVER the registry for REGISTRY_PASSWORD, with Docker Hub as the default. A registry password for a Docker host passes through that server and needs both.
+//
+// The app's own secrets are read from environment variables of the same name; one that is not set keeps the value already on the platform.
 package main
 
 import (
@@ -32,7 +36,7 @@ func main() {
 	case errors.Is(err, errUsage):
 		os.Exit(2)
 	case err != nil:
-		fmt.Fprintln(os.Stderr, "nsgo-deploy:", err)
+		fmt.Fprintln(os.Stderr, "nsgo-deploy:", printable(err.Error(), "\n\t"))
 		if errors.As(err, &key) && !key.Known {
 			fmt.Fprintf(os.Stderr, "If that is the fingerprint of your server, add this to the target's dockerhost settings:\n  hostKey: %q\n", key.Key)
 		}
@@ -49,8 +53,10 @@ func load(path string) (file, error) {
 
 func (f file) Targets() []string { return f.TargetNames() }
 
+func (f file) Destination(name string) string { return f.File.Targets[name].Destination() }
+
 func (f file) Open(name string) (deployer.Target, deployer.App, error) {
-	creds := project.Credentials{Secret: os.LookupEnv}
+	creds := project.Credentials{Secret: os.LookupEnv, SSHHost: os.Getenv("DEPLOY_SSH_HOST"), RegistryServer: os.Getenv("REGISTRY_SERVER")}
 	if v, ok := os.LookupEnv("FLY_API_TOKEN"); ok {
 		creds.FlyToken = deployer.NewSecret(v)
 	}

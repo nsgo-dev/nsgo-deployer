@@ -2,12 +2,17 @@
 package project
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"os"
 	"slices"
+	"strconv"
+	"strings"
 
+	"github.com/distribution/reference"
 	"sigs.k8s.io/yaml"
 
 	"github.com/nsgo-dev/nsgo-deployer"
@@ -59,6 +64,8 @@ func (t Target) Platform() string {
 }
 
 // Credentials is everything a project file must not contain. Only the fields of the target being opened are used.
+//
+// A project file may come from a stranger, and it names the servers to talk to. So a password carries the server it is meant for, and Open refuses to send it anywhere else.
 type Credentials struct {
 	FlyToken deployer.Secret
 
@@ -68,10 +75,12 @@ type Credentials struct {
 
 	// RegistryPassword goes with the registry user a Railway or Docker host target names, for a private image.
 	RegistryPassword deployer.Secret
+	RegistryServer   string // the registry RegistryPassword is for, such as ghcr.io; empty is Docker Hub
 
 	SSHKey        deployer.Secret // PEM or OpenSSH private key
 	SSHPassphrase deployer.Secret // only for an encrypted SSHKey
 	SSHPassword   deployer.Secret
+	SSHHost       string // the server SSHPassword is for, as the project file writes it; a registry password passes through that server too, so it needs this as well
 	SSHHostKey    string // the key a person accepted, for a target whose file has none
 
 	// Kubeconfig is empty for the user's standard one. A project file cannot choose it, because a kubeconfig may run programs.
@@ -145,19 +154,84 @@ func (f *File) Open(name string, creds Credentials) (deployer.Target, deployer.A
 	if !ok {
 		return nil, deployer.App{}, fmt.Errorf("no target %q; there is %v", name, f.TargetNames())
 	}
-	target, err := t.open(creds)
+	target, err := t.open(creds, f.App.Image)
 	if err != nil {
 		return nil, deployer.App{}, fmt.Errorf("target %s: %w", name, err)
 	}
 	return target, f.app(t, creds), nil
 }
 
+// Destination says in words where the target deploys to, for a person to check before confirming a plan.
+func (t Target) Destination() string {
+	switch {
+	case t.K8s != nil:
+		context, namespace := "the current Kubernetes context", "its default namespace"
+		if t.K8s.Context != "" {
+			context = "Kubernetes context " + t.K8s.Context
+		}
+		if t.K8s.Namespace != "" {
+			namespace = "namespace " + t.K8s.Namespace
+		}
+		return context + ", " + namespace
+	case t.Fly != nil:
+		return "Fly.io organization " + t.Fly.Org + ", region " + t.Fly.Region
+	case t.Railway != nil:
+		return "Railway project " + t.Railway.Project + ", environment " + t.Railway.Environment
+	case t.DockerHost != nil:
+		return fmt.Sprintf("Docker on %s@%s", t.DockerHost.User, net.JoinHostPort(t.DockerHost.Host, strconv.Itoa(cmp.Or(t.DockerHost.Port, 22))))
+	}
+	return ""
+}
+
+// mayReceive refuses to hand a password to a server its owner did not name. An SSH key needs no such check, because signing in with one does not reveal it.
+func (t Target) mayReceive(creds Credentials, image string) error {
+	_, password := creds.SSHPassword.Reveal()
+	_, registry := creds.RegistryPassword.Reveal()
+	var server string
+	switch {
+	case t.DockerHost != nil:
+		registry = registry && t.DockerHost.Registry != nil
+		if (password || registry) && !strings.EqualFold(creds.SSHHost, t.DockerHost.Host) {
+			return fmt.Errorf("the project file sends passwords to the server %q, but they were given for %q", t.DockerHost.Host, creds.SSHHost)
+		}
+		if registry {
+			server = t.DockerHost.Registry.Server
+		}
+	case t.Railway != nil:
+		registry = registry && t.Railway.RegistryUser != ""
+		if registry {
+			named, err := reference.ParseNormalizedNamed(image)
+			if err != nil {
+				return fmt.Errorf("image %q: %w", image, err)
+			}
+			server = reference.Domain(named)
+		}
+	default:
+		registry = false
+	}
+	if registry && registryName(server) != registryName(creds.RegistryServer) {
+		return fmt.Errorf("the project file uses the registry password for %s, but it was given for %s", registryName(server), registryName(creds.RegistryServer))
+	}
+	return nil
+}
+
+func registryName(server string) string {
+	switch server = strings.ToLower(server); server {
+	case "", "index.docker.io", "registry-1.docker.io":
+		return "docker.io"
+	}
+	return server
+}
+
 // open returns an untyped nil on error: a nil *k8s.Target inside the interface would not compare equal to nil.
-func (t Target) open(creds Credentials) (deployer.Target, error) {
+func (t Target) open(creds Credentials, image string) (deployer.Target, error) {
 	var (
 		target deployer.Target
 		err    error
 	)
+	if err := t.mayReceive(creds, image); err != nil {
+		return nil, err
+	}
 	switch {
 	case t.K8s != nil:
 		cfg := *t.K8s

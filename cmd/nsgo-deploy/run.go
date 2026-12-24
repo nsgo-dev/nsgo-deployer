@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/nsgo-dev/nsgo-deployer"
 )
@@ -35,6 +37,8 @@ var errUsage = errors.New("usage")
 // project is what the commands need from a project file.
 type targets interface {
 	Targets() []string
+	// Destination says in words where the target called name deploys to.
+	Destination(name string) string
 	// Open returns the target called name and the app as it should run there.
 	Open(name string) (deployer.Target, deployer.App, error)
 }
@@ -108,7 +112,7 @@ func (c command) run(ctx context.Context, args []string) error {
 	}
 	if verb == "targets" {
 		for _, name := range p.Targets() {
-			fmt.Fprintln(c.out, name)
+			c.println(name)
 		}
 		return nil
 	}
@@ -116,6 +120,7 @@ func (c command) run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	destination := p.Destination(pos[0])
 	if *image != "" {
 		app.Image = *image
 	}
@@ -126,11 +131,11 @@ func (c command) run(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		c.show(plan)
+		c.show(plan, destination)
 		return nil
 	case "apply":
 		plan, err := target.Plan(ctx, app)
-		return c.apply(ctx, plan, err, *yes)
+		return c.apply(ctx, plan, err, destination, *yes)
 	case "rollback":
 		release := ""
 		if len(pos) == 2 {
@@ -139,10 +144,10 @@ func (c command) run(ctx context.Context, args []string) error {
 			return err
 		}
 		plan, err := target.PlanRollback(ctx, app.Name, release)
-		return c.apply(ctx, plan, err, *yes)
+		return c.apply(ctx, plan, err, destination, *yes)
 	case "destroy":
 		plan, err := target.PlanDestroy(ctx, app.Name)
-		return c.apply(ctx, plan, err, *yes)
+		return c.apply(ctx, plan, err, destination, *yes)
 	case "status":
 		return c.status(ctx, target, app.Name)
 	case "releases":
@@ -156,7 +161,7 @@ func (c command) run(ctx context.Context, args []string) error {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(c.out, "%s %s\n", line.Instance, line.Text)
+			c.println(line.Instance, line.Text)
 		}
 		return nil
 	}
@@ -177,16 +182,34 @@ func lastHealthy(ctx context.Context, target deployer.Target, app string) (strin
 	return "", errors.New("no earlier healthy release to go back to; run releases to see what there is and name one")
 }
 
-func (c command) show(plan *deployer.Plan) {
+// println prints one line. Its parts come from project files, platforms and running apps, so anything that could move the cursor, start a new line or reorder text is shown as an escape. Otherwise a value could hide the part of a plan a person is about to approve.
+func (c command) println(parts ...string) {
+	fmt.Fprintln(c.out, printable(strings.Join(parts, " "), "\t"))
+}
+
+func printable(s, keep string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsPrint(r) || strings.ContainsRune(keep, r) {
+			b.WriteRune(r)
+		} else {
+			b.WriteString(strings.Trim(strconv.QuoteRune(r), "'"))
+		}
+	}
+	return b.String()
+}
+
+func (c command) show(plan *deployer.Plan, destination string) {
+	c.println("target:", destination)
 	for _, w := range plan.Warnings {
-		fmt.Fprintln(c.out, "warning:", w)
+		c.println("warning:", w)
 	}
 	if plan.Empty() {
 		fmt.Fprintln(c.out, "Nothing to change.")
 		return
 	}
 	for _, change := range plan.Changes {
-		fmt.Fprintln(c.out, change.Action, change.Resource)
+		c.println(string(change.Action), change.Resource)
 		for _, f := range change.Fields {
 			line := "  " + f.Path + ": "
 			switch {
@@ -200,16 +223,16 @@ func (c command) show(plan *deployer.Plan) {
 			if f.Drift {
 				line += "  (changed outside nsgo-deploy)"
 			}
-			fmt.Fprintln(c.out, line)
+			c.println(line)
 		}
 	}
 }
 
-func (c command) apply(ctx context.Context, plan *deployer.Plan, err error, yes bool) error {
+func (c command) apply(ctx context.Context, plan *deployer.Plan, err error, destination string, yes bool) error {
 	if err != nil {
 		return err
 	}
-	c.show(plan)
+	c.show(plan, destination)
 	if !plan.Empty() && !yes {
 		if !c.tty {
 			return errors.New("nothing was changed: pass -yes to apply without a terminal")
@@ -222,7 +245,7 @@ func (c command) apply(ctx context.Context, plan *deployer.Plan, err error, yes 
 	}
 	err = plan.Apply(ctx, func(e deployer.Event) {
 		if e.Message != "" {
-			fmt.Fprintln(c.out, e.Message)
+			c.println(e.Message)
 		}
 	})
 	switch {
@@ -242,17 +265,18 @@ func (c command) status(ctx context.Context, target deployer.Target, app string)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(c.out, "%s: %s", app, s.State)
 	if s.State == deployer.Absent {
-		fmt.Fprintln(c.out)
+		c.println(app+":", string(s.State))
 		return nil
 	}
-	fmt.Fprintf(c.out, ", %d of %d ready\nimage    %s\nrelease  %s\n", s.Ready, s.Wanted, s.Image, s.Release)
+	c.println(fmt.Sprintf("%s: %s, %d of %d ready", app, s.State, s.Ready, s.Wanted))
+	c.println("image   ", s.Image)
+	c.println("release ", s.Release)
 	for _, u := range s.URLs {
-		fmt.Fprintln(c.out, "url     ", u)
+		c.println("url     ", u)
 	}
 	for _, p := range s.Problems {
-		fmt.Fprintln(c.out, "problem ", p)
+		c.println("problem ", p)
 	}
 	return nil
 }
@@ -273,7 +297,7 @@ func (c command) releases(ctx context.Context, target deployer.Target, app strin
 		if r.NoRollback != "" {
 			note = strings.TrimSpace(note + "  no rollback: " + r.NoRollback)
 		}
-		fmt.Fprintf(c.out, "%s %s  %s  %s  %s\n", mark, r.ID, r.Time.Local().Format(time.DateTime), r.Image, note)
+		c.println(fmt.Sprintf("%s %s  %s  %s  %s", mark, r.ID, r.Time.Local().Format(time.DateTime), r.Image, note))
 	}
 	return nil
 }
