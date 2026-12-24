@@ -12,7 +12,7 @@ func main() {
 }
 
 // run starts the app in the app's own scope, with the credentials in secrets.
-func run(cx *core.Scope, b backend, secrets core.Secrets) {
+func run(cx *core.Scope, b backend, secrets secretStore) {
 	cx.SetTheme(theme())
 	a := newApp(cx, b, secrets)
 	desktop.OnOpenFiles(cx, func(paths []string) { a.add(paths...) })

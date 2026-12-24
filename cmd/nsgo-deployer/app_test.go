@@ -28,17 +28,18 @@ const wait = 5 * time.Second
 
 // fake is a backend whose answers a test sets.
 type fake struct {
-	mu      sync.Mutex
-	targets []target
-	helper  *helperQuestion
-	hostKey *hostKeyQuestion
-	openErr error
-	step    time.Duration
-	image   string
-	loads   int
-	opened  []connection
-	created map[string]newProject
-	live    *demo.Target
+	mu       sync.Mutex
+	targets  []target
+	clusters map[string]string // the destination by kubeconfig, where that decides
+	helper   *helperQuestion
+	hostKey  *hostKeyQuestion
+	openErr  error
+	step     time.Duration
+	image    string
+	loads    int
+	opened   []connection
+	created  map[string]newProject
+	live     *demo.Target
 }
 
 func newFake() *fake {
@@ -77,6 +78,15 @@ func (f *fake) backend() backend {
 				return nil, errors.New(string(text))
 			}
 			return slices.Clone(f.targets), nil
+		},
+		Resolve: func(_, name, kubeconfig string) (string, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if to := f.clusters[kubeconfig]; to != "" {
+				return to, nil
+			}
+			i := slices.IndexFunc(f.targets, func(t target) bool { return t.Name == name })
+			return f.targets[i].Destination, nil
 		},
 		Open: func(_ context.Context, file, name string, with connection) (deployer.Target, deployer.App, error) {
 			f.mu.Lock()
@@ -121,9 +131,14 @@ func projectFile(t *testing.T, name string) string {
 	return file
 }
 
-func launch(t *testing.T, f *fake, secrets func(*core.Scope) core.Secrets, opts ...nsgotest.Option) *nsgotest.App {
+func launch(t *testing.T, f *fake, secrets func(*core.Scope) secretStore, opts ...nsgotest.Option) *nsgotest.App {
 	t.Helper()
-	app := nsgotest.StartApp(t, func(cx *core.Scope) { run(cx, f.backend(), secrets(cx)) }, append([]nsgotest.Option{nsgotest.Size(1040, 700),
+	return launchWith(t, f.backend(), secrets, opts...)
+}
+
+func launchWith(t *testing.T, b backend, secrets func(*core.Scope) secretStore, opts ...nsgotest.Option) *nsgotest.App {
+	t.Helper()
+	app := nsgotest.StartApp(t, func(cx *core.Scope) { run(cx, b, secrets(cx)) }, append([]nsgotest.Option{nsgotest.Size(1040, 700),
 		nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop, Locale: "en-US"})}, opts...)...)
 	t.Cleanup(func() {
 		if strings.Contains(app.Dump(), marker) || strings.Contains(text(app), marker) {
@@ -140,7 +155,27 @@ func launch(t *testing.T, f *fake, secrets func(*core.Scope) core.Secrets, opts 
 
 func start(t *testing.T, f *fake, opts ...nsgotest.Option) *nsgotest.App {
 	t.Helper()
-	return launch(t, f, (*core.Scope).Secrets, opts...)
+	return launch(t, f, func(cx *core.Scope) secretStore { return cx.Secrets() }, opts...)
+}
+
+// slowStore is a secret store that waits, as a keychain does until the user unlocks it.
+type slowStore struct {
+	core.Secrets
+	mu     sync.Mutex
+	locked chan struct{} // closed to unlock
+	reads  int
+}
+
+func (s *slowStore) set(fn func()) { s.mu.Lock(); defer s.mu.Unlock(); fn() }
+
+func (s *slowStore) Get(account string) (string, bool, error) {
+	var locked chan struct{}
+	s.set(func() { locked = s.locked })
+	if locked != nil {
+		<-locked
+	}
+	defer s.set(func() { s.reads++ })
+	return s.Secrets.Get(account)
 }
 
 func text(app *nsgotest.App) string { return strings.Join(app.Texts(), "\n") }
@@ -244,7 +279,7 @@ func TestReadsProjectsBehindOtherWindows(t *testing.T) {
 func TestSaysWhenThereIsNoSecretStore(t *testing.T) {
 	t.Parallel()
 	f := newFake()
-	app := launch(t, f, func(*core.Scope) core.Secrets { return core.Secrets{} })
+	app := launch(t, f, func(*core.Scope) secretStore { return core.Secrets{} })
 	file := projectFile(t, "shop")
 	open(t, app, file)
 	waitText(t, app, "This computer has no secret store.")
@@ -375,6 +410,7 @@ func TestAnotherDestinationStartsWithoutAnswers(t *testing.T) {
 	app.Type("id:need-API_KEY", marker+"-app")
 	app.PickFiles = func(nsgotest.FilePick) []core.File { return []core.File{{Path: "/tmp/kubeconfig", Name: "kubeconfig"}} }
 	app.Press("id:choose-kubeconfig")
+	waitText(t, app, "/tmp/kubeconfig")
 	app.Press("id:save-connection")
 	app.WaitFor("id:deployview", wait)
 	if c, _ := f.last(); c.Kubeconfig != "/tmp/kubeconfig" || len(c.Secrets) != 2 {
@@ -392,11 +428,13 @@ func TestAnotherDestinationStartsWithoutAnswers(t *testing.T) {
 	if app.Enabled("id:save-connection") {
 		t.Error("the new server is offered the old password")
 	}
+	// The kubeconfig is on screen with the new destination, so connecting with it is the user's answer.
+	waitText(t, app, "/tmp/kubeconfig")
 	app.Type("id:need-ssh/deploy@evil.test:22/password", "other")
 	app.Press("id:save-connection")
 	app.WaitFor("id:deployview", wait)
 	c, _ := f.last()
-	if v, _ := c.Secrets["ssh/deploy@evil.test:22/password"].Reveal(); v != "other" || len(c.Secrets) != 1 || c.Kubeconfig != "" || c.Destination != "Docker on deploy@evil.test:22" {
+	if v, _ := c.Secrets["ssh/deploy@evil.test:22/password"].Reveal(); v != "other" || len(c.Secrets) != 1 || c.Kubeconfig != "/tmp/kubeconfig" || c.Destination != "Docker on deploy@evil.test:22" {
 		t.Errorf("the new destination got %d secrets, kubeconfig %q and destination %q", len(c.Secrets), c.Kubeconfig, c.Destination)
 	}
 }
@@ -611,5 +649,63 @@ func TestNewProjectFitsALowWindow(t *testing.T) {
 	app.ScrollIntoView("id:choose-folder")
 	if got, edge := bottom("id:choose-folder"), bottom("id:form-fields"); got > edge {
 		t.Errorf("the last field ends at %v after scrolling to it, past %v", got, edge)
+	}
+}
+
+// TestCredentialsDoNotCoverAnApply asks for the credentials while the secret store is locked, and starts a deploy before it answers.
+func TestCredentialsDoNotCoverAnApply(t *testing.T) {
+	t.Parallel()
+	f, store := newFake(), &slowStore{}
+	app := launch(t, f, func(cx *core.Scope) secretStore { store.Secrets = cx.Secrets(); return store })
+	connectFly(t, app)
+	locked, reads := make(chan struct{}), 0
+	store.set(func() { store.locked, reads = locked, store.reads })
+	app.Press("id:connection")
+	app.Press("id:review-changes")
+	app.WaitFor("id:apply", wait)
+	f.live.SetStep(time.Hour)
+	app.Press("id:apply")
+	app.WaitFor("id:stop", wait)
+
+	close(locked)
+	app.WaitUntil(wait, func() bool {
+		done := false
+		store.set(func() { done = store.reads > reads })
+		return done
+	})
+	for range 20 {
+		time.Sleep(time.Millisecond)
+		app.Advance(10 * time.Millisecond)
+	}
+	if app.Exists("id:save-connection") || !app.Exists("id:stop") {
+		t.Fatal("the credentials cover a running deploy, and saving them ends it")
+	}
+	app.RequestQuit(false)
+	app.WaitFor("id:quit-dialog", wait)
+	if app.Quits != 0 {
+		t.Error("the app quit in the middle of a deploy")
+	}
+}
+
+// TestAnotherKubeconfigStartsTheCredentialsAgain chooses a kubeconfig for another cluster after typing a secret.
+func TestAnotherKubeconfigStartsTheCredentialsAgain(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.targets = []target{{Name: "staging", Platform: "Kubernetes", App: "web", Destination: "the default cluster", Needs: []need{{Kind: needKubeconfig, Account: "kubeconfig", Optional: true}, {Kind: needAppSecret, Account: "API_KEY", Optional: true}}}}
+	f.clusters = map[string]string{"/tmp/other": "the other cluster"}
+	app := start(t, f)
+	open(t, app, projectFile(t, "shop"))
+	app.WaitFor("id:deployview", wait)
+	app.Press("id:connection")
+	app.WaitFor("id:need-API_KEY", wait)
+	waitText(t, app, "the default cluster")
+	app.Type("id:need-API_KEY", marker)
+	app.PickFiles = func(nsgotest.FilePick) []core.File { return []core.File{{Path: "/tmp/other", Name: "other"}} }
+	app.Press("id:choose-kubeconfig")
+	waitText(t, app, "the other cluster", "/tmp/other")
+	app.Press("id:save-connection")
+	app.WaitUntil(wait, func() bool { _, n := f.last(); return n == 2 })
+	if c, _ := f.last(); len(c.Secrets) != 0 || c.Kubeconfig != "/tmp/other" || c.Destination != "the other cluster" {
+		t.Errorf("connected to %q with %q and %d secrets", c.Destination, c.Kubeconfig, len(c.Secrets))
 	}
 }

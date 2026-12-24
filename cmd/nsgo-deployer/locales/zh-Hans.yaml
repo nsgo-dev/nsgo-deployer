@@ -53,6 +53,7 @@ noSecretStore: "这台电脑没有密钥存储。凭据只保留到退出应用�
 storeFailed: "密钥存储没有响应"
 helperTitle: "允许运行这个程序吗？"
 helperDetail: "这个 kubeconfig 通过一个程序登录。它以你的用户权限运行。"
+helperFor: "集群"
 helperCommand: "命令"
 helperArgs: "参数"
 helperEnv: "环境变量"

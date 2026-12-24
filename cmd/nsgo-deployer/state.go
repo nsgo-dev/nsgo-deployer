@@ -16,11 +16,18 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 )
 
+// secretStore is where credentials are kept: the system's, as core.Secrets reaches it. Its functions may wait for the user to unlock it, so they are called away from the engine's goroutine.
+type secretStore interface {
+	Get(account string) (value string, ok bool, err error)
+	Set(account, value string) error
+	Delete(account string) error
+}
+
 // app is what the window shows. Its methods belong to the engine's goroutine.
 type app struct {
 	cx       *core.Scope
 	backend  backend
-	secrets  core.Secrets
+	secrets  secretStore
 	projects *core.Signal[[]*project]
 	selected *core.Signal[string]       // a session's id, or a project's
 	noStore  *core.Signal[bool]         // the system keeps no secrets
@@ -39,7 +46,7 @@ type app struct {
 
 // kept is what the user answered in earlier runs. None of it is secret.
 type kept struct {
-	Kubeconfigs map[string]string `json:"kubeconfigs,omitempty"` // a path by session.place
+	Kubeconfigs map[string]string `json:"kubeconfigs,omitempty"` // a path by session.place, one for each target
 	Helpers     map[string]bool   `json:"helpers,omitempty"`     // the digests of the allowed programs
 	HostKeys    map[string]string `json:"hostKeys,omitempty"`    // the accepted key by server, as user@host:port
 }
@@ -82,6 +89,7 @@ type session struct {
 	a      *app
 	p      *project
 	target target
+	to     string      // the destination the connection was made for, "" while it is not known
 	cx     *core.Scope // ends with the connection
 	view   *core.Signal[sessionView]
 	stale  *core.Signal[bool] // the project file changed while a plan was being applied
@@ -90,9 +98,11 @@ type session struct {
 // sessionView is what a session shows. Only the fields of its phase are set.
 type sessionView struct {
 	phase   phase
+	to      string          // asking: the destination the answers are for, "" while it is not known
+	path    string          // asking: the kubeconfig that destination was found with
 	saved   map[string]bool // asking: the credentials there already, by account
-	moved   bool            // asking: the file names another destination than when the user answered
-	back    *sessionView    // asking: what cancelling returns to
+	moved   bool            // asking: the target deploys somewhere else than when the user answered
+	back    *sessionView    // what the credentials cover, and cancelling returns to
 	err     error           // refused and broken
 	helper  *helperQuestion
 	hostKey *hostKeyQuestion
@@ -104,26 +114,32 @@ func (s *session) title() string { return printable.Text(s.target.Name, "") }
 
 func (s *session) id() string { return s.p.file + "\n" + s.target.Name }
 
-// place is what this project's own answers are kept under: a kubeconfig, and the values of the app's secrets. It has the destination in it, so that a project file naming another one starts without them.
-func (s *session) place() string { return s.id() + "\n" + s.target.Destination }
+// place is what this project's own answers are kept under: a kubeconfig, and the values of the app's secrets. It has the destination in it, so that the target starts without them once it deploys somewhere else, whether the project file or the kubeconfig sends it there.
+func (s *session) place(to string) string { return s.id() + "\n" + to }
 
-// moved forgets what the user supplied for this target while its file named another destination, and reports whether there was anything.
-func (s *session) moved() bool {
-	a, found := s.a, false
-	for key := range a.memory {
-		if strings.HasPrefix(key, s.id()+"\n") && !strings.HasPrefix(key, s.place()+"\n") {
-			delete(a.memory, key)
-			found = true
+// kubeconfig is the file the user chose for this target, for whatever destination it had then, or "" for kubectl's own choice.
+func (s *session) kubeconfig() string {
+	for key, path := range s.a.kept.Kubeconfigs {
+		if strings.HasPrefix(key, s.id()+"\n") {
+			return path
 		}
 	}
-	for key := range a.kept.Kubeconfigs {
-		if strings.HasPrefix(key, s.id()+"\n") && key != s.place() {
-			delete(a.kept.Kubeconfigs, key)
-			a.keep()
-			found = true
+	return ""
+}
+
+// elsewhere lists what the user supplied for this target while it deployed to another place than to: keys of the app's memory and of the kept kubeconfigs.
+func (s *session) elsewhere(to string) (memory, kubeconfigs []string) {
+	for key := range s.a.memory {
+		if strings.HasPrefix(key, s.id()+"\n") && !strings.HasPrefix(key, s.place(to)+"\n") {
+			memory = append(memory, key)
 		}
 	}
-	return found
+	for key := range s.a.kept.Kubeconfigs {
+		if strings.HasPrefix(key, s.id()+"\n") && key != s.place(to) {
+			kubeconfigs = append(kubeconfigs, key)
+		}
+	}
+	return memory, kubeconfigs
 }
 
 func (s *session) show(v sessionView) { s.view.Set(v) }
@@ -131,13 +147,13 @@ func (s *session) show(v sessionView) { s.view.Set(v) }
 // applying reports whether a plan is being applied; the caller follows it.
 func (s *session) applying() bool {
 	v := s.view.Get()
-	for v.phase == asking && v.back != nil {
+	for v.back != nil {
 		v = *v.back
 	}
 	return v.model != nil && v.model.Applying()
 }
 
-func newApp(cx *core.Scope, b backend, secrets core.Secrets) *app {
+func newApp(cx *core.Scope, b backend, secrets secretStore) *app {
 	a := &app{
 		cx: cx, backend: b, secrets: secrets, memory: map[string]deployer.Secret{},
 		keptStored:  core.NewPersisted(cx, "answers", kept{}, core.PersistOptions{}),
@@ -360,31 +376,49 @@ func (s *session) close() {
 		s.cx.Dispose()
 		s.cx = nil
 	}
+	s.to = ""
 	s.show(sessionView{})
 }
 
-// memoryKey is where a value of n is held while the app runs. A credential is shared by the targets that send it to the same place, an app's secret is not.
-func (s *session) memoryKey(n need) string {
+// memoryKey is where a value of n for the destination to is held while the app runs. A credential is shared by the targets that send it to the same place, an app's secret is not.
+func (s *session) memoryKey(to string, n need) string {
 	if n.Kind == needAppSecret {
-		return s.place() + "\n" + n.Account
+		return s.place(to) + "\n" + n.Account
 	}
 	return n.Account
 }
 
-// connect collects what the target needs, asks for what is missing, and opens it.
+// connect finds out where the target deploys to now and goes on with what the user supplied for that place.
 func (s *session) connect() {
 	a := s.a
 	s.close()
-	var ctx context.Context
 	a.cx.Run(func() { s.cx = a.cx.Child() })
-	s.cx.Run(func() { ctx = s.cx.Context() })
 	s.show(sessionView{phase: connecting})
+	cx, path := s.cx, s.kubeconfig()
+	go func() {
+		to, err := a.backend.Resolve(s.p.file, s.target.Name, path)
+		cx.Post(func() {
+			if err != nil {
+				s.show(sessionView{phase: broken, err: err})
+				return
+			}
+			s.to = to
+			s.open(path)
+		})
+	}()
+}
 
-	moved := s.moved()
-	with := connection{Destination: s.target.Destination, Secrets: map[string]deployer.Secret{}, Kubeconfig: a.kept.Kubeconfigs[s.place()], Helpers: maps.Clone(a.kept.Helpers), HostKeys: maps.Clone(a.kept.HostKeys)}
+// open collects what the target needs, asks for what is missing, and opens it.
+func (s *session) open(path string) {
+	a, to := s.a, s.to
+	var ctx context.Context
+	s.cx.Run(func() { ctx = s.cx.Context() })
+	memory, kubeconfigs := s.elsewhere(to)
+	moved := len(memory)+len(kubeconfigs) > 0
+	with := connection{Destination: to, Secrets: map[string]deployer.Secret{}, Kubeconfig: path, Helpers: maps.Clone(a.kept.Helpers), HostKeys: maps.Clone(a.kept.HostKeys)}
 	var look []need
 	for _, n := range s.target.Needs {
-		if v, ok := a.memory[s.memoryKey(n)]; ok {
+		if v, ok := a.memory[s.memoryKey(to, n)]; ok {
 			with.Secrets[n.Account] = v
 		} else if n.Kind != needKubeconfig && n.Kind != needAppSecret {
 			look = append(look, n)
@@ -413,7 +447,7 @@ func (s *session) connect() {
 		}
 		cx.Post(func() { a.noStore.Set(noStore) })
 		if moved || lacks(s.target.Needs, func(n need) bool { return saved[n.Account] }) {
-			cx.Post(func() { s.show(sessionView{phase: asking, saved: saved, moved: moved}) })
+			cx.Post(func() { s.show(sessionView{phase: asking, to: to, path: path, saved: saved, moved: moved}) })
 			return
 		}
 		t, about, err := a.backend.Open(ctx, s.p.file, s.target.Name, with)
@@ -436,10 +470,7 @@ func (s *session) opened(t deployer.Target, about deployer.App, err error) {
 		s.show(sessionView{phase: broken, err: err})
 	default:
 		model := deployview.Bind(s.cx, t, about)
-		model.Destination = s.target.Destination
-		if path := s.a.kept.Kubeconfigs[s.place()]; path != "" {
-			model.Destination += " (" + path + ")"
-		}
+		model.Destination = s.to
 		s.show(sessionView{phase: connected, model: model})
 	}
 }
@@ -460,13 +491,9 @@ func (s *session) accept(q *hostKeyQuestion) {
 
 // ask shows the credentials to change them. The connection stays until they are saved.
 func (s *session) ask() {
-	back := s.view.GetUntracked()
-	if back.phase == asking {
-		return
-	}
 	store, memory := s.a.secrets, map[string]bool{}
 	for _, n := range s.target.Needs {
-		if _, ok := s.a.memory[s.memoryKey(n)]; ok {
+		if _, ok := s.a.memory[s.memoryKey(s.to, n)]; ok {
 			memory[n.Account] = true
 		}
 	}
@@ -484,14 +511,21 @@ func (s *session) ask() {
 				memory[n.Account] = true
 			}
 		}
-		cx.Post(func() { s.show(sessionView{phase: asking, saved: memory, back: &back}) })
+		cx.Post(func() {
+			// The store can take long to answer, and the user may have gone on: the credentials must not cover a plan being applied, as saving them ends the connection.
+			back := s.view.GetUntracked()
+			if back.phase == asking || core.Untracked(cx, s.applying) {
+				return
+			}
+			s.show(sessionView{phase: asking, to: s.to, path: s.kubeconfig(), saved: memory, back: &back})
+		})
 	}()
 }
 
 // forget deletes a saved credential.
 func (s *session) forget(n need) {
-	delete(s.a.memory, s.memoryKey(n))
 	v := s.view.GetUntracked()
+	delete(s.a.memory, s.memoryKey(v.to, n))
 	v.saved = maps.Clone(v.saved)
 	delete(v.saved, n.Account)
 	s.show(v)
@@ -506,41 +540,78 @@ func (s *session) forget(n need) {
 	}()
 }
 
-// save keeps what the user typed, by account, and connects with it. Fields left empty keep what was there.
-func (s *session) save(typed map[string]string, kubeconfig string) {
+// choose takes path as the kubeconfig on the credentials' page. Where it leads to the same place as before, only shown changes; anywhere else the page starts again, as what was typed was meant for the other place. finding is true until that is known.
+func (s *session) choose(path string, shown *core.Signal[string], finding *core.Signal[bool]) {
+	a, cx := s.a, s.cx
+	finding.Set(true)
+	go func() {
+		to, err := a.backend.Resolve(s.p.file, s.target.Name, path)
+		cx.Post(func() {
+			finding.Set(false)
+			v := s.view.GetUntracked()
+			switch {
+			case v.phase != asking:
+			case err != nil:
+				a.notice.Set(printable.Text(err.Error(), "\n\t"))
+			case to == v.to:
+				shown.Set(path)
+			default:
+				v.to, v.path, v.moved, v.saved = to, path, false, maps.Clone(v.saved)
+				for _, n := range s.target.Needs {
+					if n.Kind == needAppSecret {
+						_, v.saved[n.Account] = a.memory[s.memoryKey(to, n)]
+					}
+				}
+				s.show(v)
+			}
+		})
+	}()
+}
+
+// save keeps what the user typed for the destination on screen, by account, and connects with it. Fields left empty keep what was there for that destination; what belonged to another one goes.
+func (s *session) save(to string, typed map[string]string, kubeconfig string) {
 	a := s.a
-	if kubeconfig != a.kept.Kubeconfigs[s.place()] {
-		a.kept.Kubeconfigs[s.place()] = kubeconfig
-		a.keep()
+	if core.Untracked(a.cx, s.applying) {
+		return
 	}
+	memory, kubeconfigs := s.elsewhere(to)
+	for _, key := range memory {
+		delete(a.memory, key)
+	}
+	for _, key := range kubeconfigs {
+		delete(a.kept.Kubeconfigs, key)
+	}
+	if kubeconfig == "" {
+		delete(a.kept.Kubeconfigs, s.place(to))
+	} else {
+		a.kept.Kubeconfigs[s.place(to)] = kubeconfig
+	}
+	a.keep()
 	cx, store := s.cx, a.secrets
-	s.show(sessionView{phase: connecting})
+	s.show(sessionView{phase: connecting, back: s.view.GetUntracked().back})
 	values := map[need]string{}
 	for _, n := range s.target.Needs {
 		if v := typed[n.Account]; v == "" {
 			continue
 		} else if n.Kind == needAppSecret {
-			a.memory[s.memoryKey(n)] = deployer.NewSecret(v)
+			a.memory[s.memoryKey(to, n)] = deployer.NewSecret(v)
 		} else {
 			values[n] = v
 		}
 	}
 	go func() {
-		unkept := map[need]string{}
 		for n, v := range values {
-			err := store.Set(n.Account, v)
-			if errors.Is(err, core.ErrSecretsUnavailable) {
-				unkept[n] = v
-			} else if err != nil {
+			switch err := store.Set(n.Account, v); {
+			case err == nil:
+				// One held since the store was away would win over the one just saved.
+				a.cx.Post(func() { delete(a.memory, s.memoryKey(to, n)) })
+			case errors.Is(err, core.ErrSecretsUnavailable):
+				a.cx.Post(func() { a.memory[s.memoryKey(to, n)] = deployer.NewSecret(v) })
+			default:
 				cx.Post(func() { s.show(sessionView{phase: broken, err: storeError{err}}) })
 				return
 			}
 		}
-		cx.Post(func() {
-			for n, v := range unkept {
-				a.memory[s.memoryKey(n)] = deployer.NewSecret(v)
-			}
-			s.connect()
-		})
+		cx.Post(s.connect)
 	}()
 }
