@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -199,9 +200,9 @@ func (t *Target) write(ctx context.Context, o *object, app string) error {
 }
 
 func (t *Target) applyOnto(ctx context.Context, o *object, now *unstructured.Unstructured) error {
-	if unconverted(now) {
+	if unconverted(now) || len(o.takeOver) > 0 {
 		var err error
-		if now, err = t.convert(ctx, o.kind, now); err != nil {
+		if now, err = t.convert(ctx, o, now); err != nil {
 			return err
 		}
 	}
@@ -253,18 +254,78 @@ func unconverted(u *unstructured.Unstructured) bool {
 	})
 }
 
-func (t *Target) convert(ctx context.Context, k kind, u *unstructured.Unstructured) (*unstructured.Unstructured, error) {
-	patch, err := csaupgrade.UpgradeManagedFieldsPatch(u, sets.New(fieldManager), fieldManager)
+// convert rewrites only the object's ownership records, so it starts no rollout: our Create becomes apply ownership, and the variables to take over become ours. The apply that follows then removes what it does not send.
+func (t *Target) convert(ctx context.Context, o *object, u *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	u = u.DeepCopy()
+	if err := csaupgrade.UpgradeManagedFields(u, sets.New(fieldManager), fieldManager); err != nil {
+		return nil, err
+	}
+	fields := u.GetManagedFields()
+	for _, name := range o.takeOver {
+		var err error
+		if fields, err = ownEnv(fields, o.kind, o.container, name); err != nil {
+			return nil, err
+		}
+	}
+	patch, err := json.Marshal([]map[string]any{
+		{"op": "replace", "path": "/metadata/managedFields", "value": fields},
+		// Replacing the version makes the server answer with a conflict if the object has changed, as csaupgrade does.
+		{"op": "replace", "path": "/metadata/resourceVersion", "value": u.GetResourceVersion()},
+	})
 	if err != nil {
 		return nil, err
 	}
-	return t.of(k).Patch(ctx, u.GetName(), types.JSONPatchType, patch, metav1.PatchOptions{FieldManager: fieldManager})
+	return t.of(o.kind).Patch(ctx, u.GetName(), types.JSONPatchType, patch, metav1.PatchOptions{FieldManager: fieldManager})
+}
+
+// ownEnv moves everything recorded about one variable from its present owners to us.
+func ownEnv(all []metav1.ManagedFieldsEntry, k kind, container, name string) ([]metav1.ManagedFieldsEntry, error) {
+	key := func(name string) string {
+		b, _ := json.Marshal(map[string]string{"name": name}) // a map of strings always marshals
+		return "k:" + string(b)
+	}
+	path := []string{"f:spec", "f:template", "f:spec", "f:containers", key(container), "f:env", key(name)}
+	ours := slices.IndexFunc(all, func(f metav1.ManagedFieldsEntry) bool {
+		return f.Manager == fieldManager && f.Operation == metav1.ManagedFieldsOperationApply && f.Subresource == ""
+	})
+	if ours < 0 {
+		all = append(all, metav1.ManagedFieldsEntry{Manager: fieldManager, Operation: metav1.ManagedFieldsOperationApply, APIVersion: k.gvr.GroupVersion().String(), FieldsType: "FieldsV1", FieldsV1: metav1.NewFieldsV1("{}")})
+		ours = len(all) - 1
+	}
+	taken := map[string]any{}
+	trees := make([]map[string]any, len(all))
+	for i, f := range all {
+		if f.FieldsV1 == nil {
+			continue
+		}
+		if err := json.Unmarshal(f.FieldsV1.GetRawBytes(), &trees[i]); err != nil {
+			return nil, err
+		}
+		if owned, ok, _ := unstructured.NestedMap(trees[i], path...); ok {
+			maps.Copy(taken, owned)
+			unstructured.RemoveNestedField(trees[i], path...)
+		}
+	}
+	if err := unstructured.SetNestedMap(trees[ours], taken, path...); err != nil {
+		return nil, err
+	}
+	for i, tree := range trees {
+		if tree == nil {
+			continue
+		}
+		b, err := json.Marshal(tree)
+		if err != nil {
+			return nil, err
+		}
+		all[i].FieldsV1 = metav1.NewFieldsV1(string(b))
+	}
+	return all, nil
 }
 
 // convertNew converts an object right after its creation. The cluster's controllers write to it at the same time, so it may take a few tries. If it does not work out, the next deploy does it.
 func (t *Target) convertNew(ctx context.Context, o *object, u *unstructured.Unstructured) {
 	for range 5 {
-		if _, err := t.convert(ctx, o.kind, u); !apierrors.IsConflict(err) {
+		if _, err := t.convert(ctx, o, u); !apierrors.IsConflict(err) {
 			return
 		}
 		var err error
@@ -336,6 +397,8 @@ func (t *Target) pause(ctx context.Context) error {
 func (r *rollout) waitHealthy(ctx context.Context, emit func(deployer.Event)) error {
 	since := map[types.UID]time.Time{} // when each pod, or the Deployment itself, was first seen in trouble
 	said := ""
+	var last appsv1.DeploymentStatus
+	moved := time.Now() // when the counts last changed
 	for {
 		u, err := r.t.get(ctx, deployments, r.app)
 		if err != nil {
@@ -405,6 +468,13 @@ func (r *rollout) waitHealthy(ctx context.Context, emit func(deployer.Event)) er
 		if why != "" {
 			return fmt.Errorf("%w: %s%s", deployer.ErrUnhealthy, why, r.t.evidence(ctx, failed))
 		}
+		if s := d.Status; s.ObservedGeneration != last.ObservedGeneration || s.Replicas != last.Replicas || s.UpdatedReplicas != last.UpdatedReplicas || s.AvailableReplicas != last.AvailableReplicas {
+			last, moved = s, time.Now()
+		}
+		// Kubernetes only times a new pod template, not scaling or a release that was complete once, and it says nothing if its controller is down.
+		if limit := r.t.patience(&d); time.Since(moved) > limit {
+			return fmt.Errorf("%w: no progress for %s: %s%s", deployer.ErrUnhealthy, limit, note, r.t.evidence(ctx, notReady(all, r.release)))
+		}
 		if note != said {
 			said = note
 			emit(deployer.Event{Change: -1, Message: note})
@@ -413,6 +483,14 @@ func (r *rollout) waitHealthy(ctx context.Context, emit func(deployer.Event)) er
 			return err
 		}
 	}
+}
+
+// patience is a little more than the Deployment's own deadline, so that the cluster's verdict comes first where there is one.
+func (t *Target) patience(d *appsv1.Deployment) time.Duration {
+	if s := d.Spec.ProgressDeadlineSeconds; s != nil && *s != math.MaxInt32 { // which Kubernetes takes as "never"
+		return time.Duration(*s)*time.Second + 2*t.grace
+	}
+	return t.limit
 }
 
 // markHealthy records on the ReplicaSet that this release worked, so a later rollback can tell a good release from a bad one. Failing to do so only makes the history say "unknown".
@@ -434,6 +512,7 @@ func (r *rollout) markHealthy(ctx context.Context, d *appsv1.Deployment) {
 // waitGone waits for the app's pods to stop. The objects themselves are deleted by then, and the cluster collects the ReplicaSets.
 func (r *rollout) waitGone(ctx context.Context, emit func(deployer.Event)) error {
 	said := -1
+	moved := time.Now()
 	for {
 		left, err := list[corev1.Pod](ctx, r.t, pods, metav1.ListOptions{LabelSelector: appLabel + "=" + r.app})
 		if err != nil {
@@ -443,11 +522,26 @@ func (r *rollout) waitGone(ctx context.Context, emit func(deployer.Event)) error
 			return nil
 		}
 		if len(left) != said {
-			said = len(left)
+			said, moved = len(left), time.Now()
 			emit(deployer.Event{Change: -1, Message: fmt.Sprintf("waiting for %d pods to stop", said)})
+		}
+		if time.Since(moved) > r.t.limit {
+			return fmt.Errorf("everything is deleted, but after %s there is still %s", r.t.limit, lingering(&left[0]))
 		}
 		if err := r.t.pause(ctx); err != nil {
 			return err
 		}
 	}
+}
+
+// lingering says what the cluster knows about a pod that does not go away.
+func lingering(p *corev1.Pod) string {
+	text := fmt.Sprintf("pod %s on node %q in phase %s", p.Name, p.Spec.NodeName, p.Status.Phase)
+	if p.Status.Reason != "" {
+		text += ": " + p.Status.Reason + ": " + p.Status.Message
+	}
+	if len(p.Finalizers) > 0 {
+		text += ", held by finalizers " + strings.Join(p.Finalizers, ", ")
+	}
+	return text
 }

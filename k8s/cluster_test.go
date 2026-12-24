@@ -160,7 +160,7 @@ func envOf(d *appsv1.Deployment) map[string]string {
 	return out
 }
 
-// controllers makes ReplicaSets and writes status like the Deployment controller and the kubelet do. An image containing "bad" gets a pod that cannot pull it.
+// controllers makes ReplicaSets and writes status like the Deployment controller and the kubelet do. An image containing "bad" gets a pod that cannot pull it, and "stuck" one that fits on no node.
 func (c *cluster) controllers() {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -229,7 +229,7 @@ func (c *cluster) reconcile(ctx context.Context, d *appsv1.Deployment) error {
 	}
 	n := *d.Spec.Replicas
 	s := appsv1.DeploymentStatus{ObservedGeneration: d.Generation, Replicas: n, UpdatedReplicas: n, ReadyReplicas: n, AvailableReplicas: n}
-	if strings.Contains(d.Spec.Template.Spec.Containers[0].Image, "bad") {
+	if image := d.Spec.Template.Spec.Containers[0].Image; strings.Contains(image, "bad") || strings.Contains(image, "stuck") {
 		s.ReadyReplicas, s.AvailableReplicas, s.UnavailableReplicas = 0, 0, n
 		if err := c.badPod(ctx, current); err != nil {
 			return err
@@ -256,6 +256,10 @@ func (c *cluster) badPod(ctx context.Context, rs *appsv1.ReplicaSet) error {
 	container, image := p.Spec.Containers[0].Name, p.Spec.Containers[0].Image
 	p.Status.Phase = corev1.PodPending
 	p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: container, Image: image, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff", Message: "Back-off pulling image " + image + ": not found; token=" + marker}}}}
+	if strings.Contains(image, "stuck") {
+		p.Status.ContainerStatuses = nil
+		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable, Message: "0/1 nodes are available: 1 Insufficient cpu."}}
+	}
 	_, err = api.UpdateStatus(ctx, p, metav1.UpdateOptions{})
 	return err
 }

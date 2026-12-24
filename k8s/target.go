@@ -41,7 +41,7 @@ const (
 
 	// releaseAnnotation sits in the pod template, so every release gets its own ReplicaSet.
 	releaseAnnotation = "nsgo-deployer/release"
-	// templateAnnotation records the pod template as we sent it and the app's port. The Deployment controller copies it to the ReplicaSet, where a rollback finds which fields were ours and which were defaults or someone else's.
+	// templateAnnotation records the pod template as we sent it, with the app's port, health path and variable names. The Deployment controller copies it to the ReplicaSet, where a rollback finds which fields were ours and which were defaults or someone else's.
 	templateAnnotation = "nsgo-deployer/template"
 	// healthyAnnotation is put on a ReplicaSet once its release was healthy.
 	healthyAnnotation = "nsgo-deployer/healthy"
@@ -74,6 +74,8 @@ type Target struct {
 	poll time.Duration
 	// grace is how long a container may be in trouble before the release counts as failed. One failed pull or crash often fixes itself.
 	grace time.Duration
+	// limit is how long to wait without any progress where the cluster itself sets no limit.
+	limit time.Duration
 }
 
 var _ deployer.Target = (*Target)(nil)
@@ -88,7 +90,7 @@ func New(cfg Config) (*Target, error) {
 			return nil, fmt.Errorf("%s %q: %w", name, q, err)
 		}
 	}
-	t := &Target{cfg: cfg, poll: time.Second, grace: 15 * time.Second}
+	t := &Target{cfg: cfg, poll: time.Second, grace: 15 * time.Second, limit: 10 * time.Minute}
 	if len(cfg.DeploymentPatch) > 0 {
 		var patch any
 		if err := json.Unmarshal(cfg.DeploymentPatch, &patch); err != nil {
@@ -146,6 +148,10 @@ func connect(cfg Config) (*rest.Config, string, error) {
 	}
 	if conn.UserAgent == "" {
 		conn.UserAgent = fieldManager
+	}
+	// By default client-go prints the API server's warnings to the program's standard error.
+	if conn.WarningHandler == nil && conn.WarningHandlerWithContext == nil {
+		conn.WarningHandler = rest.NoWarnings{}
 	}
 	// client-go's default of 5 requests a second makes a plan visibly slow.
 	if conn.QPS == 0 && conn.RateLimiter == nil {

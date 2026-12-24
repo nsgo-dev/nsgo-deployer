@@ -3,6 +3,7 @@ package k8s
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
@@ -11,12 +12,27 @@ import (
 // mask decides which values may be printed. Everything it does not know is hidden, because a patch or another person may have put a credential anywhere.
 type mask struct {
 	container string // path of the app's container
-	env       map[string]any
-	red       *redact.Redactor
+	// before and after hold the environment values and the health path that come from an App, by path. The live value counts only if it is the one we sent.
+	before, after map[string]string
+	red           *redact.Redactor
 }
 
-func newMask(container string, env map[string]any) *mask {
-	return &mask{container: "spec.template.spec.containers[" + container + "]", env: env}
+func newMask(container string) *mask {
+	return &mask{container: "spec.template.spec.containers[" + container + "]", before: map[string]string{}, after: map[string]string{}}
+}
+
+func (m *mask) envPath(name string) string { return m.container + ".env[" + name + "].value" }
+func (m *mask) healthPath() string         { return m.container + ".readinessProbe.httpGet.path" }
+
+// value returns v as it may be printed. known is before or after.
+func (m *mask) value(path, v string, known map[string]string) string {
+	if v == "" {
+		return ""
+	}
+	if k, ok := known[path]; ok && k == v || m.shows(path) {
+		return m.red.String(v)
+	}
+	return redact.Mask
 }
 
 var (
@@ -29,7 +45,7 @@ var (
 		"spec.template.metadata.annotations." + containerAnnotation: true,
 	}
 	plainTrees      = []string{"spec.selector", "spec.ports", "spec.template.spec.imagePullSecrets"}
-	plainContainer  = map[string]bool{".name": true, ".image": true, ".readinessProbe.httpGet.path": true, ".readinessProbe.httpGet.port": true}
+	plainContainer  = map[string]bool{".name": true, ".image": true, ".readinessProbe.httpGet.port": true}
 	plainContainers = []string{".resources", ".ports"}
 )
 
@@ -38,7 +54,7 @@ func under(path, root string) bool {
 	return ok && (rest == "" || rest[0] == '.' || rest[0] == '[')
 }
 
-// shows takes a path in the form package diff uses.
+// shows reports whether every value at path may be printed. The path has the form package diff uses.
 func (m *mask) shows(path string) bool {
 	if plainFields[path] {
 		return true
@@ -64,15 +80,8 @@ func (m *mask) shows(path string) bool {
 	if !ok {
 		return false
 	}
-	// The name of a variable and the name of the Secret it comes from are not secret. Its value is, unless App.Env declares it.
-	for _, s := range []string{"].name", "].valueFrom.secretKeyRef.name", "].valueFrom.secretKeyRef.key"} {
-		if strings.HasSuffix(env, s) {
-			return true
-		}
-	}
-	name, ok := strings.CutSuffix(env, "].value")
-	_, declared := m.env[name]
-	return ok && declared
+	// The name of a variable and the name of the Secret it comes from are not secret.
+	return slices.ContainsFunc([]string{"].name", "].valueFrom.secretKeyRef.name", "].valueFrom.secretKeyRef.key"}, func(end string) bool { return strings.HasSuffix(env, end) })
 }
 
 // native renders an object with every hidden value masked.
@@ -109,9 +118,7 @@ func (m *mask) tree(path string, v any) any {
 		}
 		return out
 	case string:
-		if m.shows(path) {
-			return m.red.String(v)
-		}
+		return m.value(path, v, m.after)
 	default:
 		if m.shows(path) {
 			return v

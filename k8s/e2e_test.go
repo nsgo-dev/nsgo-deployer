@@ -215,6 +215,21 @@ func TestEndToEnd(t *testing.T) {
 	}
 	t.Logf("crash loop: %v", err)
 
+	// A worker has no health check, so its pod is ready at once and then exits.
+	worker := deployer.App{Name: "worker", Image: "docker.io/library/busybox:1.37"}
+	exits := target(`{"spec":{"template":{"spec":{"containers":[{"name":"worker","command":["sh","-c","sleep 4; echo out of work; exit 3"]}]}}}}`)
+	err = apply(exits.Plan(ctx, worker))
+	if !errors.Is(err, deployer.ErrUnhealthy) || !strings.Contains(err.Error(), "code 3") || !strings.Contains(err.Error(), "out of work") {
+		t.Errorf("a worker that exits after 4 seconds: %v", err)
+	}
+	huge := target(`{"spec":{"progressDeadlineSeconds":12,"template":{"spec":{"containers":[{"name":"worker","resources":{"requests":{"cpu":"500"}}}]}}}}`)
+	err = apply(huge.Plan(ctx, worker))
+	if !errors.Is(err, deployer.ErrUnhealthy) || !strings.Contains(err.Error(), "ProgressDeadlineExceeded") || !strings.Contains(err.Error(), "Insufficient cpu") {
+		t.Errorf("a pod that fits on no node: %v", err)
+	}
+	t.Logf("unschedulable: %v", err)
+	ok(good.PlanDestroy(ctx, "worker"))
+
 	releases, err := good.Releases(ctx, "web")
 	if err != nil {
 		t.Fatal(err)

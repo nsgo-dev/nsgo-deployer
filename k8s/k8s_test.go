@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
@@ -300,7 +302,7 @@ func TestDrift(t *testing.T) {
 		d.Spec.Template.Spec.Containers[0].Env = append(e, corev1.EnvVar{Name: "EXTRA", Value: "extra-" + marker})
 	})
 	p := c.plan(c.target(), web(image("b")))
-	if f := field(p, "env[MODE].value"); f == nil || !f.Drift || f.Old != "hotfix" || f.New != "blue" {
+	if f := field(p, "env[MODE].value"); f == nil || !f.Drift || f.Old != "[secret]" || f.New != "blue" { // whoever set it may have put a credential there
 		t.Errorf("MODE: %+v", f)
 	}
 	if f := field(p, "[web].image"); f == nil || f.Drift {
@@ -312,6 +314,121 @@ func TestDrift(t *testing.T) {
 	c.apply(p, nil)
 	if got := envOf(c.deployment()); got["MODE"] != "blue" || got["EXTRA"] != "extra-"+marker {
 		t.Errorf("env %v", got)
+	}
+}
+
+// A variable may change between plain and secret, whoever set it last, and never stays behind in its old form.
+func TestEnvAndSecretsSwap(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	plain := web(func(a *deployer.App) {
+		a.Env, a.Secrets = map[string]string{"SWAP": "one-" + marker, "MODE": "blue"}, nil
+	})
+	secret := web(func(a *deployer.App) {
+		a.Env, a.Secrets = map[string]string{"MODE": "blue"}, map[string]deployer.Secret{"SWAP": {}}
+	})
+	outside := func(e corev1.EnvVar) {
+		t.Helper()
+		c.edit(func(d *appsv1.Deployment) {
+			env := d.Spec.Template.Spec.Containers[0].Env
+			env[slices.IndexFunc(env, func(x corev1.EnvVar) bool { return x.Name == "SWAP" })] = e
+			d.Spec.Template.Spec.Containers[0].Env = append(env, corev1.EnvVar{Name: fmt.Sprint("THEIRS", len(env)), Value: "x"})
+		})
+	}
+	target := c.target()
+	step := func(what string, app deployer.App, value string, drift bool) {
+		t.Helper()
+		p := c.plan(target, app)
+		text, _ := json.Marshal(p.Changes)
+		if app.Secrets != nil && strings.Contains(string(text), marker) {
+			t.Errorf("%s: the plan shows the value: %s", what, text)
+		}
+		if f := field(p, "env[SWAP].value"); drift && (f == nil || !f.Drift || f.Old != "" && f.Old != "[secret]") {
+			t.Errorf("%s: %+v", what, f)
+		}
+		before := len(c.deployment().Spec.Template.Spec.Containers[0].Env)
+		c.apply(p, nil)
+		env := envOf(c.deployment())
+		if got := env["SWAP"]; app.Secrets == nil && got != value || app.Secrets != nil && !strings.HasPrefix(got, "secret:web-env-") {
+			t.Errorf("%s: SWAP is %q", what, got)
+		}
+		if l := c.secrets(); app.Secrets != nil && (len(l) != 1 || string(l[0].Data["SWAP"]) != value) || app.Secrets == nil && len(l) != 0 {
+			t.Errorf("%s: %d secrets", what, len(l))
+		}
+		if len(env) != before {
+			t.Errorf("%s: %d variables, had %d", what, len(env), before)
+		}
+		if p := c.plan(target, app); !p.Empty() {
+			t.Errorf("%s: then plans %+v", what, p.Changes)
+		}
+	}
+	c.deploy(plain)
+	step("plain to secret", secret, "one-"+marker, false)
+	step("secret to plain", plain, "one-"+marker, false)
+	outside(corev1.EnvVar{Name: "SWAP", Value: "two-" + marker})
+	step("someone else's plain to secret", secret, "two-"+marker, true)
+	other := &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "other"}, Key: "k"}}
+	outside(corev1.EnvVar{Name: "SWAP", ValueFrom: other})
+	step("someone else's secret to plain", plain, "one-"+marker, true)
+	outside(corev1.EnvVar{Name: "SWAP", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}})
+	step("someone else's reference to secret", web(func(a *deployer.App) {
+		a.Env, a.Secrets = map[string]string{"MODE": "blue"}, map[string]deployer.Secret{"SWAP": deployer.NewSecret("three")}
+	}), "three", false)
+}
+
+// An old value is shown only if this library took it from App.Env itself.
+func TestOldValuesOfOthersAreHidden(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	patch := func(v string) func(*Config) {
+		return func(cfg *Config) {
+			cfg.DeploymentPatch = json.RawMessage(`{"spec":{"template":{"spec":{"containers":[{"name":"web","env":[{"name":"PATCHED","value":"` + v + `"}]}]}}}}`)
+		}
+	}
+	c.apply(c.target(patch("patch-"+marker)).Plan(t.Context(), web()))
+	c.edit(func(d *appsv1.Deployment) {
+		box := &d.Spec.Template.Spec.Containers[0]
+		box.Env = append(box.Env, corev1.EnvVar{Name: "THEIRS", Value: "their-" + marker})
+		box.ReadinessProbe.HTTPGet.Path = "/up?key=" + marker
+	})
+	p := c.plan(c.target(), web(func(a *deployer.App) {
+		a.Env = map[string]string{"MODE": "green", "PATCHED": "mine", "THEIRS": "mine"}
+	}))
+	for path, want := range map[string]deployer.FieldChange{
+		"env[MODE].value":             {Old: "blue", New: "green"},
+		"env[PATCHED].value":          {Old: "[secret]", New: "mine"},
+		"env[THEIRS].value":           {Old: "[secret]", New: "mine", Drift: true},
+		"readinessProbe.httpGet.path": {Old: "[secret]", New: "/up", Drift: true},
+	} {
+		f := field(p, path)
+		if f == nil {
+			t.Errorf("%s is not in the plan", path)
+		} else if want.Path = f.Path; *f != want {
+			t.Errorf("%+v, want %+v", *f, want)
+		}
+	}
+	if text, _ := json.Marshal(p.Changes); strings.Contains(string(text), marker) {
+		t.Errorf("%s", text)
+	}
+}
+
+// The wait ends by itself even when the cluster never gives a verdict.
+func TestWaitHasALimit(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	target := c.target()
+	target.limit = 2 * time.Second
+	c.deploy(web())
+	// Scaling a complete release: Kubernetes applies no deadline to it.
+	c.edit(func(d *appsv1.Deployment) { d.Spec.ProgressDeadlineSeconds = new(int32(math.MaxInt32)) })
+	err := c.plan(target, web(func(a *deployer.App) { a.Image = "stuck:1"; a.Replicas = new(2) })).Apply(t.Context(), nil)
+	if !errors.Is(err, deployer.ErrUnhealthy) || !strings.Contains(err.Error(), "Unschedulable: 0/1 nodes are available: 1 Insufficient cpu") {
+		t.Errorf("unschedulable: %v", err)
+	}
+	p, err := target.PlanDestroy(t.Context(), "web")
+	c.must(err)
+	if err := p.Apply(t.Context(), nil); err == nil || !strings.Contains(err.Error(), "everything is deleted") || !strings.Contains(err.Error(), "-pod") {
+		t.Errorf("a pod that never goes away: %v", err)
 	}
 }
 
@@ -364,8 +481,12 @@ func TestNotOwned(t *testing.T) {
 	if len(box) != 1 || box[0].Name != "nginx" || box[0].Image != app.Image || box[0].Ports[0].Name != "web" || *d.Spec.Replicas != 3 {
 		t.Errorf("adopted as %+v", d.Spec)
 	}
-	if env := envOf(d); env["THEIRS"] != "x" || env["KEY"] != "live" || env["MODE"] != "blue" {
+	// A name declared as a secret does not stay plain. Its value is kept, in our Secret.
+	if env := envOf(d); env["THEIRS"] != "x" || !strings.HasPrefix(env["KEY"], "secret:web-env-") || env["MODE"] != "blue" {
 		t.Errorf("env %v", env)
+	}
+	if l := c.secrets(); len(l) != 1 || string(l[0].Data["KEY"]) != "live" {
+		t.Errorf("%d secrets", len(l))
 	}
 	if s := c.service().Spec; s.Type != corev1.ServiceTypeNodePort || !maps.Equal(s.Selector, map[string]string{"run": "other"}) || s.Ports[0].Name != "main" || s.Ports[0].TargetPort != intstr.FromInt32(8080) {
 		t.Errorf("Service %+v", s)

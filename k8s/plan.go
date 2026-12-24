@@ -35,7 +35,7 @@ type live struct {
 	env       []corev1.EnvVar  // of that container
 	envFrom   []string         // Secrets and ConfigMaps it takes whole
 	ports     []map[string]any // of that container
-	record    map[string]any   // the pod template as this library last sent it, plus the app's port; nil if unknown
+	record    map[string]any   // the pod template as this library last sent it, plus what it needs to know about the App; nil if unknown
 	current   *corev1.Secret   // the Secret in use, nil if there is none
 }
 
@@ -129,6 +129,43 @@ func secretRef(e corev1.EnvVar) *corev1.SecretKeySelector {
 	return e.ValueFrom.SecretKeyRef
 }
 
+// plainEnv returns the variables in a record that came from an App, not from a patch.
+func plainEnv(record map[string]any, container string) map[string]string {
+	out := map[string]string{}
+	names, _ := record["env"].([]any)
+	env := containerOf(record, container)["env"]
+	for _, n := range names {
+		if name, ok := n.(string); ok {
+			out[name], _ = named(env, name)["value"].(string)
+		}
+	}
+	return out
+}
+
+// mixed lists the variables that someone else changed to a kind that cannot be merged with the one we want.
+func (l *live) mixed(w *want) []string {
+	var out []string
+	wanted := containerOf(podTemplate(w.deployment), l.container)["env"]
+	sent := containerOf(l.record, l.container)["env"]
+	for _, e := range l.env {
+		m := named(wanted, e.Name)
+		_, plain := m["value"]
+		if m == nil || plain == (e.ValueFrom == nil) && (plain || secretRef(e) != nil) {
+			continue
+		}
+		// What we sent ourselves, apply replaces without help.
+		before := named(sent, e.Name)
+		if v, ok := before["value"]; ok && e.ValueFrom == nil && v == e.Value {
+			continue
+		}
+		if ref := secretRef(e); ref != nil && reflect.DeepEqual(before["valueFrom"], map[string]any{"secretKeyRef": map[string]any{"name": ref.Name, "key": ref.Key}}) {
+			continue
+		}
+		out = append(out, e.Name)
+	}
+	return out
+}
+
 // mainContainer finds the app's container: the one the template names, the one called like the app, or the only one.
 func mainContainer(t corev1.PodTemplateSpec, app string) (int, error) {
 	for _, name := range []string{t.Annotations[containerAnnotation], app} {
@@ -199,8 +236,9 @@ type want struct {
 	service    map[string]any // nil: none
 	secret     string         // name of the Secret to use, "" for none
 	secretData map[string][]byte
-	shownEnv   map[string]any // names whose values may be printed
-	replicas   *int           // nil: leave alone
+	env        map[string]string // the plain variables that come from an App
+	healthPath string
+	replicas   *int // nil: leave alone
 	port       int
 	warnings   []string
 }
@@ -225,7 +263,7 @@ func (t *Target) plan(ctx context.Context, app deployer.App, given []string) (*d
 	if err != nil {
 		return nil, err
 	}
-	w := &want{app: app.Name, replicas: app.Replicas, shownEnv: map[string]any{}}
+	w := &want{app: app.Name, replicas: app.Replicas, env: app.RuntimeEnv(), healthPath: app.HealthPath}
 
 	var missing []string
 	w.secretData = map[string][]byte{}
@@ -234,6 +272,9 @@ func (t *Target) plan(ctx context.Context, app deployer.App, given []string) (*d
 			w.secretData[name] = []byte(v)
 		} else if v, ok := l.currentData()[name]; ok {
 			w.secretData[name] = v
+		} else if i := slices.IndexFunc(l.env, func(e corev1.EnvVar) bool { return e.Name == name && e.Value != "" }); i >= 0 {
+			// So far a plain variable: keep the value, but as a secret from now on.
+			w.secretData[name] = []byte(l.env[i].Value)
 		} else if !l.foreignEnv(name) {
 			missing = append(missing, name)
 		}
@@ -244,10 +285,8 @@ func (t *Target) plan(ctx context.Context, app deployer.App, given []string) (*d
 	w.secret = l.secretFor(app.Name, w.secretData)
 
 	var env []any
-	runtimeEnv := app.RuntimeEnv()
-	for _, name := range slices.Sorted(maps.Keys(runtimeEnv)) {
-		env = append(env, map[string]any{"name": name, "value": runtimeEnv[name]})
-		w.shownEnv[name] = nil
+	for _, name := range slices.Sorted(maps.Keys(w.env)) {
+		env = append(env, map[string]any{"name": name, "value": w.env[name]})
 	}
 	env = append(env, secretEnv(w.secret, w.secretData)...)
 
@@ -298,7 +337,7 @@ func (t *Target) PlanRollback(ctx context.Context, app, release string) (*deploy
 		return nil, fmt.Errorf("release %s: %s: %w", release, why, deployer.ErrNoRelease)
 	}
 
-	w := &want{app: app, shownEnv: map[string]any{}, secretData: l.currentData()}
+	w := &want{app: app, secretData: l.currentData()}
 	if l.current != nil {
 		w.secret = l.current.Name
 	}
@@ -315,9 +354,14 @@ func (t *Target) PlanRollback(ctx context.Context, app, release string) (*deploy
 		}
 		env = append(env, e)
 	}
-	c["env"] = append(env, secretEnv(w.secret, w.secretData)...)
 	port, _ := template["port"].(int64)
-	delete(template, "port")
+	w.healthPath, _ = template["healthPath"].(string)
+	w.env = plainEnv(template, container)
+	maps.DeleteFunc(w.env, func(name, _ string) bool { _, secret := w.secretData[name]; return secret })
+	for _, k := range []string{"port", "healthPath", "env"} {
+		delete(template, k)
+	}
+	c["env"] = append(env, secretEnv(w.secret, w.secretData)...)
 	if port != 0 {
 		// Whether the Service is needed was not known when it was read.
 		if err := refuse(l.service, app, false); err != nil {
@@ -441,7 +485,7 @@ func (t *Target) build(w *want, l *live, template map[string]any, port int, patc
 	}
 	if containerOf(template, l.container)["readinessProbe"] == nil {
 		// Without a health check a container is ready the moment it starts, even if it crashes a second later.
-		spec["minReadySeconds"] = int64(5)
+		spec["minReadySeconds"] = int64(10)
 	}
 	w.port = port
 	w.deployment = document(deployments, w.app, spec)
@@ -541,22 +585,33 @@ type object struct {
 	change deployer.Change
 	// keepReplicas is set when the caller left the count alone.
 	keepReplicas bool
+	// takeOver names variables of container that someone else set in another way, such as a plain value where we want a secret. Apply merges the two, which Kubernetes refuses, so their ownership has to move to us first.
+	takeOver  []string
+	container string
 }
 
 // finish compares the wanted state with the live one and returns the plan. given holds the secret values passed in by the caller.
 func (t *Target) finish(ctx context.Context, l *live, w *want, given []string) (*deployer.Plan, error) {
-	shown := newMask(l.container, w.shownEnv)
+	shown := newMask(l.container)
+	for name, v := range w.env {
+		shown.after[shown.envPath(name)] = v
+	}
+	shown.after[shown.healthPath()] = w.healthPath
+	sentBefore := plainEnv(l.record, l.container)
 	more := slices.Clone(given)
 	for _, e := range l.env {
-		if _, ok := w.shownEnv[e.Name]; !ok {
+		if v, ok := sentBefore[e.Name]; ok && v == e.Value && w.env[e.Name] != "" {
+			shown.before[shown.envPath(e.Name)] = v
+		} else {
 			more = append(more, e.Value)
 		}
 	}
+	shown.before[shown.healthPath()], _ = l.record["healthPath"].(string)
 	shown.red = t.redactor(l.secrets, more...)
 
-	// The port is kept too, because a patch may have added others to the container.
+	// A rollback needs to know the app's port, because a patch may have added others to the container. The names say which variables are from the app and which from a patch.
 	sent := maps.Clone(podTemplate(w.deployment))
-	sent["port"] = w.port
+	sent["port"], sent["healthPath"], sent["env"] = w.port, w.healthPath, slices.Sorted(maps.Keys(w.env))
 	record, err := json.Marshal(sent)
 	if err != nil {
 		return nil, err
@@ -587,7 +642,7 @@ func (t *Target) finish(ctx context.Context, l *live, w *want, given []string) (
 		service = &object{kind: services, name: w.app, live: l.service, want: w.service}
 		objects = append(objects, service)
 	}
-	deployment := &object{kind: deployments, name: w.app, live: l.deployment, want: w.deployment, keepReplicas: w.replicas == nil}
+	deployment := &object{kind: deployments, name: w.app, live: l.deployment, want: w.deployment, keepReplicas: w.replicas == nil, container: l.container, takeOver: l.mixed(w)}
 	objects = append(objects, deployment)
 
 	var changed []*object
@@ -725,7 +780,8 @@ func (t *Target) fields(o *object, l *live, preview *unstructured.Unstructured, 
 	default:
 		after = visible(o.want)
 	}
-	all, err := diff.Fields(before, after, shown.shows)
+	// Old and new are masked one by one below, because the live value may be someone else's where ours is not.
+	all, err := diff.Fields(before, after, func(string) bool { return true })
 	if err != nil {
 		return nil, err
 	}
@@ -736,7 +792,7 @@ func (t *Target) fields(o *object, l *live, preview *unstructured.Unstructured, 
 		if isName && slices.ContainsFunc(all, func(g deployer.FieldChange) bool { return g.Path != f.Path && strings.HasPrefix(g.Path, element+"].") }) {
 			continue
 		}
-		f.Old, f.New = shown.red.String(f.Old), shown.red.String(f.New)
+		f.Old, f.New = shown.value(f.Path, f.Old, shown.before), shown.value(f.Path, f.New, shown.after)
 		out = append(out, f)
 	}
 	return out, nil
@@ -764,7 +820,17 @@ func (t *Target) preview(ctx context.Context, o *object) (*unstructured.Unstruct
 		return t.of(o.kind).Create(ctx, doc, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}, FieldManager: fieldManager})
 	}
 	if !unconverted(o.live) {
-		return t.of(o.kind).Apply(ctx, o.name, onto(o, o.live, false), metav1.ApplyOptions{DryRun: []string{metav1.DryRunAll}, FieldManager: fieldManager, Force: true})
+		out, err := t.of(o.kind).Apply(ctx, o.name, o.withoutTaken(), metav1.ApplyOptions{DryRun: []string{metav1.DryRunAll}, FieldManager: fieldManager, Force: true})
+		if err != nil || len(o.takeOver) == 0 {
+			return out, err
+		}
+		c, wanted := containerOf(podTemplate(out.Object), o.container), containerOf(podTemplate(o.want), o.container)["env"]
+		env := dropNamed(c["env"], o.takeOver)
+		for _, name := range o.takeOver {
+			env = append(env, named(wanted, name))
+		}
+		c["env"] = env
+		return out, nil
 	}
 	// The object was created and never converted to apply ownership, because that deploy was interrupted. Apply does the conversion first, which a dry run cannot. Replacing the object shows the same result.
 	doc = onto(o, o.live, false)
@@ -778,9 +844,36 @@ func (t *Target) preview(ctx context.Context, o *object) (*unstructured.Unstruct
 	return t.of(o.kind).Update(ctx, doc, metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}, FieldManager: fieldManager})
 }
 
+// withoutTaken is the document for a dry run. The variables to take over are left out, since a dry run cannot move their ownership first.
+func (o *object) withoutTaken() *unstructured.Unstructured {
+	doc := onto(o, o.live, false)
+	if len(o.takeOver) > 0 {
+		c := containerOf(podTemplate(doc.Object), o.container)
+		c["env"] = dropNamed(c["env"], o.takeOver)
+	}
+	return doc
+}
+
+func dropNamed(list any, names []string) []any {
+	var out []any
+	for _, m := range elements(list) {
+		if name, _ := m["name"].(string); !slices.Contains(names, name) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
 // drift marks the fields whose live value someone else wrote. A dry run without force lists them.
 func (t *Target) drift(ctx context.Context, o *object, fields []deployer.FieldChange) ([]deployer.FieldChange, error) {
-	_, err := t.of(o.kind).Apply(ctx, o.name, onto(o, o.live, false), metav1.ApplyOptions{DryRun: []string{metav1.DryRunAll}, FieldManager: fieldManager})
+	for i, f := range fields {
+		for _, name := range o.takeOver {
+			if strings.Contains(f.Path, ".containers["+o.container+"].env["+name+"].") {
+				fields[i].Drift = true
+			}
+		}
+	}
+	_, err := t.of(o.kind).Apply(ctx, o.name, o.withoutTaken(), metav1.ApplyOptions{DryRun: []string{metav1.DryRunAll}, FieldManager: fieldManager})
 	var status apierrors.APIStatus
 	if !errors.As(err, &status) || !apierrors.IsConflict(err) {
 		return fields, err
