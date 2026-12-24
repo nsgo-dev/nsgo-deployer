@@ -219,3 +219,14 @@ func TestParseRefuses(t *testing.T) {
 		}
 	}
 }
+
+// One shell serves all targets of a file, so a registry password that a Railway target has no use for must not stop it.
+func TestUnusedRegistryPassword(t *testing.T) {
+	f, err := Parse([]byte("app: {name: web, image: nginx}\ntargets: {t: {railway: {project: p, environment: e}}}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.Open("t", Credentials{RailwayToken: deployer.NewSecret("token"), RegistryPassword: deployer.NewSecret("p"), RegistryServer: "ghcr.io"}); err != nil {
+		t.Error(err)
+	}
+}

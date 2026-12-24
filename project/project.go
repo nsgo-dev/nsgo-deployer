@@ -246,8 +246,11 @@ func (t Target) open(creds Credentials, image string) (deployer.Target, error) {
 		target, err = fly.New(cfg)
 	case t.Railway != nil:
 		cfg := *t.Railway
-		cfg.Token, cfg.ProjectToken, cfg.RegistryPass = creds.RailwayToken, creds.RailwayProjectToken, creds.RegistryPassword
-		cfg.RegistryServer = registryName(creds.RegistryServer) // the caller may still change the image, so the target checks it again
+		cfg.Token, cfg.ProjectToken = creds.RailwayToken, creds.RailwayProjectToken
+		if cfg.RegistryUser != "" {
+			// The caller may still change the image, so the target checks the server again.
+			cfg.RegistryPass, cfg.RegistryServer = creds.RegistryPassword, registryName(creds.RegistryServer)
+		}
 		target, err = railway.New(cfg)
 	default:
 		cfg := *t.DockerHost
