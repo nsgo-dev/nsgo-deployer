@@ -128,6 +128,10 @@ func (t *Target) render(app deployer.App, live map[string]any) (map[string]any, 
 	for _, name := range recorded[[]string](live, metaEnv) {
 		setEnv[name] = nil
 	}
+	// Fly does not say which one wins if a name is both, so a plain value goes when the name is declared as a secret, whoever set it.
+	for name := range app.Secrets {
+		setEnv[name] = nil
+	}
 	for k, v := range env {
 		setEnv[k] = v
 	}
@@ -169,6 +173,11 @@ func (t *Target) render(app deployer.App, live map[string]any) (map[string]any, 
 	cfg, err := t.patch(before)
 	if err != nil {
 		return nil, err
+	}
+	for _, name := range sortedKeys(app.Secrets) {
+		if _, both := object(cfg["env"])[name]; both {
+			return nil, fmt.Errorf("MachinePatch must not set env.%s, which is declared as a secret", name)
+		}
 	}
 	setMeta(cfg, metaEnv, record(sortedKeys(env)))
 	setMeta(cfg, metaPatch, record(patchPaths(t.cfg.MachinePatch)))
@@ -246,6 +255,8 @@ func (t *Target) patchWarnings(app deployer.App, cfg map[string]any) (out []stri
 	}
 	return out
 }
+
+func object(v any) map[string]any { m, _ := v.(map[string]any); return m }
 
 func objects(v any) (out []map[string]any) {
 	list, _ := v.([]any)
@@ -405,7 +416,7 @@ var ownSetting = regexp.MustCompile(`^(image|state|region|name|guest\.(cpu_kind|
 	`|services\[\d+\]\.(protocol|internal_port|autostart|autostop)|services\[\d+\]\.ports\[\d+\]\.(port|force_https|handlers\[\d+\])` +
 	`|(services\[\d+\]\.checks\[\d+\]|checks\.` + healthCheck + `)\.(type|method|path|port|interval|timeout|grace_period))$`)
 
-// visible returns which paths of a config may be shown. env holds the names declared in App.Env.
+// visible returns which paths of a config may be shown. env holds the names whose values came from App.Env, and patched the paths MachinePatch set.
 func visible(env []string, patched []string) func(path string) bool {
 	return func(path string) bool {
 		for _, p := range patched {

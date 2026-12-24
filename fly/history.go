@@ -322,8 +322,8 @@ func (t *Target) planRollback(ctx context.Context, app, id string) (*deployer.Pl
 	declared := slices.DeleteFunc(sortedKeys(needed), func(k string) bool { return s.secrets[k] == "" })
 	env := recorded[[]string](r.config, metaEnv)
 	for _, k := range declared {
-		if contains(env, k) {
-			warnings = append(warnings, k+" was in Env in that release and is a secret now; the secret is used")
+		if _, plain := object(r.config["env"])[k]; plain {
+			warnings = append(warnings, k+" was a plain env variable in that release and is a secret now; the secret is used")
 		}
 	}
 	patched := recorded[[]string](r.config, metaPatch)

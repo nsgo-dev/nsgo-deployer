@@ -35,7 +35,7 @@ type job struct {
 	want     func(m *machine) (map[string]any, error) // the config a Machine should have; nil for a new one
 	declared []string                                 // secrets the app needs
 	supplied map[string]string                        // the ones we were given a value for
-	env      []string                                 // names whose values may be shown
+	env      []string                                 // names whose new values may be shown
 	patched  []string
 	sample   map[string]any // one rendered config, for warnings
 
@@ -202,6 +202,7 @@ func (j *job) choose(replicas *int) (keep, extra []*machine, err error) {
 	return keep, extra, nil
 }
 
+// show says which new values may be shown. markDrift decides about the old ones.
 func (j *job) show() func(string) bool { return visible(j.env, j.patched) }
 
 // planSecrets adds the change that writes the supplied values. Fly never reveals a value, so whether one is new is known only after writing it.
@@ -270,7 +271,7 @@ func (j *job) warnUndeclared() {
 		env, _ := m.Config["env"].(map[string]any)
 		ours := recorded[[]string](m.Config, metaEnv)
 		for k := range env {
-			if !contains(ours, k) && !contains(j.env, k) && !contains(j.patched, "env/"+k) && !contains(recorded[[]string](m.Config, metaPatch), "env/"+k) {
+			if !contains(ours, k) && !contains(j.env, k) && !contains(j.declared, k) && !contains(j.patched, "env/"+k) && !contains(recorded[[]string](m.Config, metaPatch), "env/"+k) {
 				extra[k] = true
 			}
 		}
@@ -362,7 +363,7 @@ func (j *job) planUpdate(ctx context.Context, m *machine) error {
 		return err
 	}
 	if len(fields) > 0 {
-		if err := j.markDrift(ctx, m, fields); err != nil {
+		if err := j.markDrift(ctx, m, cfg, fields); err != nil {
 			return err
 		}
 	}
@@ -410,29 +411,51 @@ func (j *job) sameRelease(m *machine, cfg map[string]any) (bool, error) {
 	return len(fields) == 0 && m.meta(metaApp) == j.app, err
 }
 
-// markDrift marks the fields someone changed after our last write. Fly keeps each version as it was submitted; if it no longer has ours, nothing is marked.
-func (j *job) markDrift(ctx context.Context, m *machine, fields []deployer.FieldChange) error {
+// markDrift marks the fields someone changed after our last write, and hides the old values that may not have come from App.Env. A name in App.Env says nothing about the value it had before: that can be somebody else's, or from a MachinePatch.
+func (j *job) markDrift(ctx context.Context, m *machine, after map[string]any, fields []deployer.FieldChange) error {
+	moved, known, err := j.moved(ctx, m)
+	if err != nil {
+		return err
+	}
+	plain, err := compare(m.Config, after, func(string) bool { return true })
+	if err != nil {
+		return err
+	}
+	ours := visible(recorded[[]string](m.Config, metaEnv), recorded[[]string](m.Config, metaPatch))
+	for i := range fields {
+		f := &fields[i]
+		f.Drift = slices.ContainsFunc(moved, func(o deployer.FieldChange) bool { return o.Path == f.Path })
+		isEnv := strings.HasPrefix(f.Path, "env.")
+		// These two hold free text, so they are shown only if the live value is certainly the one we wrote.
+		free := isEnv || strings.HasSuffix(f.Path, ".path")
+		if f.Old != "" && (!ours(f.Path) || free && (!known || f.Drift)) {
+			f.Old = redact.Mask
+		}
+		// Numbers and booleans outside env are settings, and hiding them would garble every message with the same digits.
+		if f.Old == redact.Mask && (isEnv || !json.Valid([]byte(plain[i].Old))) {
+			j.t.hide(plain[i].Old)
+		}
+	}
+	return nil
+}
+
+// moved returns what changed on the Machine since our last write. Fly keeps each version as it was submitted; known is false if it no longer has ours, or if we never wrote this Machine.
+func (j *job) moved(ctx context.Context, m *machine) (fields []deployer.FieldChange, known bool, err error) {
 	id := m.meta(metaWrite)
 	if id == "" {
-		return nil
+		return nil, false, nil
 	}
 	versions, err := j.t.c.versions(ctx, j.app, m.ID)
 	if err != nil {
-		return err
+		return nil, false, err
 	}
 	// Others copy our metadata when they start from the live config, so the oldest version with this ID is the one we wrote.
 	i := slices.IndexFunc(versions, func(v machineVersion) bool { return metaOf(v.Config, metaWrite) == id })
 	if i < 0 {
-		return nil
+		return nil, false, nil
 	}
-	moved, err := compare(versions[i].Config, m.Config, func(string) bool { return false })
-	if err != nil {
-		return err
-	}
-	for k := range fields {
-		fields[k].Drift = slices.ContainsFunc(moved, func(f deployer.FieldChange) bool { return f.Path == fields[k].Path })
-	}
-	return nil
+	fields, err = compare(versions[i].Config, m.Config, func(string) bool { return false })
+	return fields, err == nil, err
 }
 
 func (j *job) plan() *deployer.Plan { return j.planWith(j.run) }
@@ -440,7 +463,7 @@ func (j *job) plan() *deployer.Plan { return j.planWith(j.run) }
 func (j *job) planWith(run func(context.Context) error) *deployer.Plan {
 	for i := range j.changes {
 		if n := j.changes[i].Native; n != nil {
-			j.changes[i].Native = json.RawMessage(j.t.redactor().String(string(n)))
+			j.changes[i].Native = j.t.redactJSON(n)
 		}
 	}
 	for i := range j.warnings {

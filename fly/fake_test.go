@@ -358,8 +358,6 @@ func str(v any) string { s, _ := v.(string); return s }
 
 func num(v any) int { n, _ := v.(float64); return int(n) }
 
-func object(v any) map[string]any { m, _ := v.(map[string]any); return m }
-
 // ulid returns an ID that sorts by time, like the ones Fly uses for versions and events ([spec] "26-character Machine version ID", MachineEvent.id "a ULID").
 func (f *fake) ulid() string {
 	f.serial++

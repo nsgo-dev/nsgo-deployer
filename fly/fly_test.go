@@ -1587,7 +1587,7 @@ func TestRollbackAcrossChanges(t *testing.T) {
 			t.Fatal(err)
 		}
 		all := strings.Join(p.Warnings, "\n")
-		if !strings.Contains(all, "MODE was in Env") || !strings.Contains(all, "DROPPED, which is no longer on Fly") {
+		if !strings.Contains(all, "MODE was a plain env variable") || !strings.Contains(all, "DROPPED, which is no longer on Fly") {
 			t.Errorf("warnings are %s", all)
 		}
 		mustApply(t, p) // the fake fails the test if a container gets MODE twice
@@ -1709,5 +1709,182 @@ func TestPlanDuringCrashLoop(t *testing.T) {
 			t.Fatalf("fields are %s", got)
 		}
 		wantError(t, p.Apply(t.Context(), nil), deployer.ErrUnhealthy, "keeps crashing")
+	})
+}
+
+// printed is everything a caller could show of a plan.
+func printed(t *testing.T, p *deployer.Plan) string {
+	t.Helper()
+	b, err := json.Marshal(p.Changes)
+	if err != nil {
+		t.Fatalf("a native object is not JSON: %v", err)
+	}
+	return string(b) + strings.Join(p.Warnings, "\n")
+}
+
+// TestOldEnvOfOthersIsHidden declares a name in App.Env whose live value did not come from App.Env. The new value may be shown, the old one may be a password.
+func TestOldEnvOfOthersIsHidden(t *testing.T) {
+	const old = "postgres://u:hunter2@db"
+	declared := web(func(a *deployer.App) { a.Env["DSN"] = "postgres://localhost" })
+	set := func(cfg map[string]any) { object(cfg["env"])["DSN"] = old }
+	for name, prepare := range map[string]func(t *testing.T, f *fake) *Target{
+		"set outside": func(t *testing.T, f *fake) *Target {
+			target, _ := f.target(nil)
+			deploy(t, target, web(nil))
+			f.edit(f.machines("web")[0], set)
+			return target
+		},
+		"ours, then changed outside": func(t *testing.T, f *fake) *Target {
+			target, _ := f.target(nil)
+			deploy(t, target, web(func(a *deployer.App) { a.Env["DSN"] = "postgres://first" }))
+			f.edit(f.machines("web")[0], set)
+			return target
+		},
+		"from an earlier MachinePatch": func(t *testing.T, f *fake) *Target {
+			target, _ := f.target(func(c *Config) { c.MachinePatch = json.RawMessage(`{"env": {"DSN": "` + old + `"}}`) })
+			deploy(t, target, web(nil))
+			return nil
+		},
+		"App.Env under a MachinePatch": func(t *testing.T, f *fake) *Target {
+			target, _ := f.target(func(c *Config) { c.MachinePatch = json.RawMessage(`{"env": {"DSN": "` + old + `"}}`) })
+			deploy(t, target, declared)
+			return nil
+		},
+		"adopted": func(t *testing.T, f *fake) *Target {
+			m := f.foreign("acme", nil)
+			set(m.config)
+			time.Sleep(lag)
+			target, _ := f.target(func(c *Config) { c.Adopt = true })
+			return target
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inBoth(t, func(t *testing.T, f *fake) {
+				target := prepare(t, f)
+				if target == nil {
+					target, _ = f.target(nil) // another process, which never saw the patch
+				}
+				p := mustPlan(t, target, declared)
+				if got := fieldsOf(p.Changes[0])["env.DSN"]; got.Old != "[secret]" || got.New != "postgres://localhost" {
+					t.Errorf("DSN is %+v", got)
+				}
+				if s := printed(t, p); strings.Contains(s, "hunter2") {
+					t.Errorf("the plan shows the old value: %s", s)
+				}
+				// The container may have printed it.
+				f.mu.Lock()
+				f.entries = append(f.entries, logEntry{"web", "m1", "cannot reach " + old, time.Now()})
+				f.mu.Unlock()
+				for line, err := range target.Logs(t.Context(), "web", deployer.LogOptions{}) {
+					if err != nil || strings.Contains(line.Text, "hunter2") {
+						t.Errorf("log line %q, %v", line.Text, err)
+					}
+				}
+				mustApply(t, p)
+				// From now on the value is ours and shown.
+				time.Sleep(lag)
+				p = mustPlan(t, target, web(func(a *deployer.App) { a.Env["DSN"] = "postgres://other" }))
+				if got := fieldsOf(p.Changes[0])["env.DSN"]; got.Old != "postgres://localhost" {
+					t.Errorf("DSN is %+v", got)
+				}
+			})
+		})
+	}
+}
+
+// TestRollbackHidesOldEnvOfOthers is the same for a rollback, where the names come from the release.
+func TestRollbackHidesOldEnvOfOthers(t *testing.T) {
+	inBoth(t, func(t *testing.T, f *fake) {
+		target, _ := f.target(nil)
+		deploy(t, target, web(func(a *deployer.App) { a.Env["DSN"] = "postgres://localhost" }))
+		first := f.status(target).Release
+		deploy(t, target, web(nil))
+		f.edit(f.machines("web")[0], func(cfg map[string]any) { object(cfg["env"])["DSN"] = "postgres://u:hunter2@db" })
+		p, err := target.PlanRollback(t.Context(), "web", first)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fieldsOf(p.Changes[0])["env.DSN"]; got.Old != "[secret]" || got.New != "postgres://localhost" || strings.Contains(printed(t, p), "hunter2") {
+			t.Errorf("DSN is %+v", got)
+		}
+	})
+}
+
+// TestOldCheckPathOfOthersIsHidden covers the only other free text among the settings that are shown.
+func TestOldCheckPathOfOthersIsHidden(t *testing.T) {
+	inBoth(t, func(t *testing.T, f *fake) {
+		target, _ := f.target(func(c *Config) {
+			c.MachinePatch = json.RawMessage(`{"checks": {"nsgo_deployer": {"path": "/up?key=hunter2"}}}`)
+		})
+		deploy(t, target, web(nil))
+		target, _ = f.target(nil)
+		if s := printed(t, mustPlan(t, target, web(nil))); strings.Contains(s, "hunter2") || !strings.Contains(s, "/healthz") {
+			t.Errorf("the plan is %s", s)
+		}
+	})
+}
+
+// TestHiddenNumbersKeepNativeValid checks that hiding an old value such as 8080 does not cut the same digits out of the native object.
+func TestHiddenNumbersKeepNativeValid(t *testing.T) {
+	inBoth(t, func(t *testing.T, f *fake) {
+		target, _ := f.target(func(c *Config) { c.Public = true })
+		deploy(t, target, web(nil))
+		f.edit(f.machines("web")[0], func(cfg map[string]any) { object(cfg["env"])["SIDE"] = "8080" })
+		p := mustPlan(t, target, web(func(a *deployer.App) { a.Env["SIDE"] = "none" }))
+		if s := printed(t, p); !strings.Contains(s, `"internal_port":8080`) {
+			t.Errorf("the plan is %s", s)
+		}
+	})
+}
+
+// TestEnvBecomesSecret declares a secret whose name is a plain env variable now. The fake fails the test if a container starts with both.
+func TestEnvBecomesSecret(t *testing.T) {
+	declared := web(func(a *deployer.App) {
+		a.Secrets = map[string]deployer.Secret{"DSN": deployer.NewSecret("now-a-secret")}
+	})
+	set := func(cfg map[string]any) { object(cfg["env"])["DSN"] = "plain-value" }
+	for name, prepare := range map[string]func(t *testing.T, f *fake){
+		"ours": func(t *testing.T, f *fake) {
+			target, _ := f.target(nil)
+			deploy(t, target, web(func(a *deployer.App) { a.Env["DSN"] = "plain-value" }))
+		},
+		"set outside": func(t *testing.T, f *fake) {
+			target, _ := f.target(nil)
+			deploy(t, target, web(nil))
+			f.edit(f.machines("web")[0], set)
+		},
+		"from an earlier MachinePatch": func(t *testing.T, f *fake) {
+			target, _ := f.target(func(c *Config) { c.MachinePatch = json.RawMessage(`{"env": {"DSN": "plain-value"}}`) })
+			deploy(t, target, web(nil))
+		},
+		"adopted": func(t *testing.T, f *fake) { set(f.foreign("acme", nil).config) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			inBoth(t, func(t *testing.T, f *fake) {
+				prepare(t, f)
+				time.Sleep(lag)
+				target, _ := f.target(func(c *Config) { c.Adopt = true })
+				p := mustPlan(t, target, declared)
+				if s := printed(t, p); strings.Contains(s, "plain-value") || strings.Contains(s, "left alone: DSN") {
+					t.Errorf("the plan is %s", s)
+				}
+				mustApply(t, p)
+				m := f.machines("web")[0]
+				if _, plain := object(m.config["env"])["DSN"]; plain || m.sees["DSN"] != "now-a-secret" {
+					t.Errorf("env is %v and the container sees %v", m.config["env"], m.sees)
+				}
+				time.Sleep(lag)
+				wantChanges(t, mustPlan(t, target, web(func(a *deployer.App) { a.Secrets = keep("DSN") })))
+			})
+		})
+	}
+	t.Run("a MachinePatch cannot bring it back", func(t *testing.T) {
+		inFake(t, quirks{}, func(t *testing.T, f *fake) {
+			target, _ := f.target(func(c *Config) { c.MachinePatch = json.RawMessage(`{"env": {"DSN": "hunter2"}}`) })
+			_, err := target.Plan(t.Context(), declared)
+			if err == nil || !strings.Contains(err.Error(), "env.DSN") || strings.Contains(err.Error(), "hunter2") {
+				t.Errorf("got %v", err)
+			}
+		})
 	})
 }

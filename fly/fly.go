@@ -111,6 +111,31 @@ func New(cfg Config) (*Target, error) {
 	return t, nil
 }
 
+// redactJSON hides values inside the strings of a JSON document. Replacing in its text could break it, because a hidden value can be a number such as 8080.
+func (t *Target) redactJSON(doc json.RawMessage) json.RawMessage {
+	r := t.redactor()
+	var walk func(v any) any
+	walk = func(v any) any {
+		switch v := v.(type) {
+		case string:
+			return r.String(v)
+		case []any:
+			for i := range v {
+				v[i] = walk(v[i])
+			}
+		case map[string]any:
+			for k := range v {
+				v[k] = walk(v[k])
+			}
+		}
+		return v
+	}
+	var v any
+	_ = json.Unmarshal(doc, &v)
+	out, _ := json.Marshal(walk(v))
+	return out
+}
+
 // Plan compares app with its Machines on Fly.
 func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, error) {
 	for _, s := range app.Secrets {
