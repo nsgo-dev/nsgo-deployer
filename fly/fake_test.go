@@ -544,7 +544,7 @@ func (f *fake) listVersions(r *http.Request, _ map[string]any) (int, any, *apiEr
 	return http.StatusOK, out, nil
 }
 
-// checkConfig refuses what Fly is documented to refuse.
+// checkConfig refuses what Fly is documented to refuse. [spec] has 400 for a bad config on update and no status at all for create. How an image that cannot be pulled is reported is [open], and the texts are [made].
 func (f *fake) checkConfig(cfg map[string]any) *apiError {
 	image := str(cfg["image"])
 	if image == "" {
@@ -553,13 +553,13 @@ func (f *fake) checkConfig(cfg map[string]any) *apiError {
 	if f.registry[image] == "" {
 		return fail(cmp.Or(f.refusal, http.StatusBadRequest), "failed to get manifest %s: manifest unknown", image)
 	}
-	// [docs] machines/guides-examples/machine-sizing: 256 MB to 2 GB for each shared CPU, 2 GB to 8 GB for each performance CPU, in steps of 256 MB.
+	// [spec] MachineGuest.memory_mb: a multiple of 256 for shared and of 1024 for performance CPUs, between 256 and 2048 or between 2048 and 8192 for each CPU.
 	g := object(cfg["guest"])
-	least, most := 256, 2048
+	step, least, most := 256, 256, 2048
 	if g["cpu_kind"] == "performance" {
-		least, most = 2048, 8192
+		step, least, most = 1024, 2048, 8192
 	}
-	if cpus, mem := num(g["cpus"]), num(g["memory_mb"]); cpus < 1 || mem%256 != 0 || mem < cpus*least || mem > cpus*most {
+	if cpus, mem := num(g["cpus"]), num(g["memory_mb"]); cpus < 1 || mem%step != 0 || mem < cpus*least || mem > cpus*most {
 		return fail(http.StatusBadRequest, "invalid config.guest: %d MiB for %d %v CPUs", mem, cpus, g["cpu_kind"])
 	}
 	for k, v := range object(cfg["metadata"]) {
@@ -577,6 +577,7 @@ func (f *fake) createMachine(r *http.Request, in map[string]any) (int, any, *api
 		return 0, nil, err
 	}
 	for _, m := range a.live() {
+		// [spec] CreateMachineRequest.name: unique within the app as far as Fly can tell; the names of destroyed Machines are free again. The status is [open].
 		if m.name == name && !f.duplicateNames {
 			return 0, nil, fail(cmp.Or(f.refusal, http.StatusBadRequest), "a Machine named %q already exists", name)
 		}
@@ -639,7 +640,7 @@ func (f *fake) boot(a *fakeApp, m *fakeMachine) {
 		for k, v := range object(m.config["env"]) {
 			m.sees[k] = str(v)
 		}
-		// [spec] min_secrets_version makes the host wait for that version; without it the Machine may start with an older one.
+		// [spec] min_secrets_version guarantees that version. Without it Fly looks the current one up itself; the fake lets that lookup lag like any other read, which is [open].
 		for k, s := range a.secretsAt(m.minSecrets, m.now()) {
 			if _, both := m.sees[k]; both {
 				f.t.Errorf("%s starts with %s as env and as secret; Fly does not say which one wins", m.name, k)
@@ -736,18 +737,18 @@ func (f *fake) updateMachine(r *http.Request, in map[string]any) (int, any, *api
 	if err := m.locked(r); err != nil {
 		return 0, nil, err
 	}
-	// [spec] UpdateMachineRequest.current_version: if it is not the current one, the request fails with 409 and nothing changes.
+	// [spec] UpdateMachineRequest.current_version: if it is not the current one, the request fails with 409 and nothing changes. The text is [made].
 	if v := str(in["current_version"]); v != "" && v != m.version {
 		return 0, nil, fail(http.StatusConflict, "machine version mismatch: current version is %s", m.version)
 	}
 	if m.state == "destroyed" {
-		return 0, nil, fail(http.StatusPreconditionFailed, "machine is destroyed")
+		return 0, nil, fail(http.StatusPreconditionFailed, "machine is destroyed") // [made]
 	}
 	cfg := object(in["config"])
 	if err := f.checkConfig(cfg); err != nil {
 		return 0, nil, err
 	}
-	// [spec] a stopped Machine stays stopped, a started one starts again; skip_launch leaves it stopped.
+	// [docs] machines/api/machines-resource: a stopped Machine stays stopped, a started one starts again; skip_launch leaves it stopped.
 	start := m.state != "stopped" && in["skip_launch"] != true
 	f.setConfig(m, cfg, in)
 	m.event(f, "update", "replacing", nil)
@@ -850,7 +851,7 @@ func (f *fake) getLease(r *http.Request, _ map[string]any) (int, any, *apiError)
 		return 0, nil, err
 	}
 	if m.lease == nil || !time.Now().Before(m.lease.expires) {
-		return 0, nil, fail(http.StatusNotFound, "lease not found")
+		return 0, nil, fail(http.StatusNotFound, "lease not found") // [spec] 404
 	}
 	return http.StatusOK, m.showLease(), nil
 }
@@ -867,7 +868,7 @@ func (f *fake) createLease(r *http.Request, in map[string]any) (int, any, *apiEr
 		return 0, nil, err
 	}
 	if m.state == "destroyed" {
-		return 0, nil, fail(http.StatusPreconditionFailed, "machine is destroyed")
+		return 0, nil, fail(http.StatusPreconditionFailed, "machine is destroyed") // [made]
 	}
 	if err := m.locked(r); err != nil {
 		return 0, nil, err
@@ -936,6 +937,7 @@ func (f *fake) listIPs(r *http.Request, _ map[string]any) (int, any, *apiError) 
 
 func (f *fake) assignIP(r *http.Request, in map[string]any) (int, any, *apiError) {
 	a := f.app(r.PathValue("app"))
+	// [go] flaps_ip_assignments.go has the types and the shape. Whether asking twice gives a second address is [open]; here it does, because that is what a careless retry would suffer from.
 	n := len(a.ips) + 1
 	ip := map[string]any{"ip": fmt.Sprintf("2a09:8280:1::%d", n), "region": "global", "created_at": time.Now().Format(time.RFC3339Nano)}
 	switch in["type"] {
