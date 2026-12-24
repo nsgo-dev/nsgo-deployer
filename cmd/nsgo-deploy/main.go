@@ -11,24 +11,31 @@ import (
 	"os/signal"
 	"syscall"
 
+	"golang.org/x/term"
+
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/dockerhost"
 	"github.com/nsgo-dev/nsgo-deployer/project"
 )
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	stat, err := os.Stdin.Stat()
 	c := command{
 		in: os.Stdin, out: os.Stdout, err: os.Stderr,
-		tty:  err == nil && stat.Mode()&os.ModeCharDevice != 0,
+		tty:  term.IsTerminal(int(os.Stdin.Fd())),
 		load: func(file string) (targets, error) { return load(file) },
 	}
-	switch err := c.run(ctx, os.Args[1:]); {
+	err := c.run(ctx, os.Args[1:])
+	var key *dockerhost.HostKeyError
+	switch {
 	case errors.Is(err, errUsage):
 		os.Exit(2)
 	case err != nil:
 		fmt.Fprintln(os.Stderr, "nsgo-deploy:", err)
+		if errors.As(err, &key) && !key.Known {
+			fmt.Fprintf(os.Stderr, "If that is the fingerprint of your server, add this to the target's dockerhost settings:\n  hostKey: %q\n", key.Key)
+		}
 		os.Exit(1)
 	}
 }
