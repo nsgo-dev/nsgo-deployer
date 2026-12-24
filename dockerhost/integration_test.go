@@ -38,7 +38,7 @@ func TestIntegration(t *testing.T) {
 			"Lifecycle": testLifecycle, "NoFailedRequests": testNoFailedRequests, "BrokenRelease": testBrokenRelease, "Crash": testCrash,
 			"TwoAtOnce": testTwoAtOnce, "Superseded": testSuperseded, "Cancel": testCancel, "Frozen": testFrozen, "Rollback": testRollback, "History": testHistory,
 			"TwoApps": testTwoApps, "Worker": testWorker, "ScaleAndStop": testScaleAndStop, "Logs": testLogs, "HostKey": testHostKey,
-			"StrictServer": testStrictServer, "Adopt": testAdopt, "Drift": testDrift, "Registry": testRegistry, "TLS": testTLS,
+			"StrictServer": testStrictServer, "Adopt": testAdopt, "Drift": testDrift, "Restarts": testRestarts, "LostRelease": testLostRelease, "Registry": testRegistry, "TLS": testTLS,
 		} {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
@@ -179,6 +179,19 @@ func testFirstAndLastApp(t *testing.T) {
 	if got := resources(y.deploy(y.app())); !strings.Contains(got, "update Proxy/") {
 		t.Errorf("got %s", got)
 	}
+	y.serves("v1 first")
+
+	// Somebody removes every container, but the volume of the proxy still knows revision 2. While the proxy is away a plan cannot see that, so the first one may be refused, but not the second.
+	y.deploy(y.app(func(a *app) { a.Env["NOTE"] = "second" }))
+	for _, name := range append(y.containers(), proxyName) {
+		if err := y.h.remove(t.Context(), name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := y.apply(y.plan(y.app())); err != nil && !errors.Is(err, deployer.ErrStale) {
+		t.Errorf("got %v", err)
+	}
+	y.deploy(y.app())
 	y.serves("v1 first")
 	y.destroy()
 	y.nothingLeft(true)
@@ -1076,6 +1089,83 @@ func testDrift(t *testing.T) {
 	}
 	if err := x.h.remove(t.Context(), c.ID); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// testRestarts checks that crashes an app has recovered from are not held against it, while a crash loop is still noticed.
+func testRestarts(t *testing.T) {
+	x := newTester(t, "restarts")
+	x.deploy(x.app())
+	name := x.containers()[0]
+	for n := 1; n <= trialRestarts+1; n++ {
+		_, _, _ = get(x.domain, "/exit")
+		poll(t, func() bool {
+			res, err := x.h.docker.ContainerInspect(t.Context(), name, client.ContainerInspectOptions{})
+			return err == nil && res.Container.RestartCount == n && res.Container.State.Running && x.h.probe(t.Context(), address(res.Container), 8080, "/healthz", "") == nil
+		})
+	}
+	if s := x.status(); s.State != deployer.Running || s.Ready != 1 || len(s.Problems) > 0 {
+		t.Errorf("a healthy app that crashed long ago gives %+v", s)
+	}
+	x.settled(x.app())
+	x.deploy(x.app(func(a *app) { a.Replicas = with(2) }))
+	if s := x.status(); s.State != deployer.Running || s.Ready != 2 {
+		t.Errorf("got %+v", s)
+	}
+	x.destroy()
+
+	// This container is started under the policy that restarts for ever, so Docker never gives up on it.
+	broken := x.app(func(a *app) { a.Image = image("crash"); a.Replicas = with(0) })
+	x.deploy(broken)
+	broken.Replicas = with(1)
+	begin := time.Now()
+	if err := x.apply(x.plan(broken)); !errors.Is(err, deployer.ErrUnhealthy) || !errors.Is(err, errCrashed) {
+		t.Errorf("a crash loop gives %v", err)
+	}
+	if took := time.Since(begin); took > x.timeout {
+		t.Errorf("it took %s to notice a crash loop", took)
+	}
+	x.destroy()
+}
+
+// testLostRelease interrupts a deploy right after the switch and then loses the new container, so the route is of a later revision than anything that is left.
+func testLostRelease(t *testing.T) {
+	x := newTester(t, "lost")
+	for _, count := range []int{1, 0} {
+		x.deploy(x.app())
+		ctx, cancel := context.WithCancel(t.Context())
+		err := x.plan(x.app(func(a *app) { a.Image = image("v2") })).Apply(ctx, func(e deployer.Event) {
+			if e.Done && strings.Contains(e.Message, "Route/") {
+				cancel()
+			}
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v", err)
+		}
+		x.serves("v2 first")
+		names := x.containers()
+		if len(names) != 2 {
+			t.Fatalf("got %v", names)
+		}
+		if err := x.h.remove(t.Context(), names[1]); err != nil {
+			t.Fatal(err)
+		}
+		if code, _ := x.get("/"); code != 502 {
+			t.Errorf("the route should lead nowhere now, got %d", code)
+		}
+		if s := x.status(); s.State != deployer.Failing || !strings.Contains(fmt.Sprint(s.Problems), "a container that is gone") {
+			t.Errorf("got %+v", s)
+		}
+		x.deploy(x.app(func(a *app) { a.Replicas = with(count) }))
+		if count > 0 {
+			x.serves("v1 first")
+		} else if code, _ := x.get("/"); code != 404 {
+			t.Errorf("a stopped app gives %d", code)
+		}
+		// The next release is later than both.
+		x.deploy(x.app(func(a *app) { a.Image = image("v2"); a.Replicas = with(1) }))
+		x.serves("v2 first")
+		x.destroy()
 	}
 }
 

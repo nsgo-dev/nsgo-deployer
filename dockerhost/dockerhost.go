@@ -79,12 +79,12 @@ type Registry struct {
 
 // Target deploys apps to one server. It connects for each call and holds no connection in between.
 type Target struct {
-	cfg              Config
-	timeout          time.Duration
-	stall, keepalive time.Duration // constants, except in tests
-	auth             []ssh.AuthMethod
-	hostKey          ssh.PublicKey
-	secrets          []string // our own credentials, to keep out of messages
+	cfg                      Config
+	timeout                  time.Duration
+	stall, keepalive, settle time.Duration // constants, except in tests
+	auth                     []ssh.AuthMethod
+	hostKey                  ssh.PublicKey
+	secrets                  []string // our own credentials, to keep out of messages
 }
 
 var _ deployer.Target = (*Target)(nil)
@@ -95,7 +95,7 @@ var domainName = regexp.MustCompile(`^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-
 func New(cfg Config) (*Target, error) {
 	var errs []error
 	fail := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
-	t := &Target{cfg: cfg, stall: stallLimit, keepalive: keepalive}
+	t := &Target{cfg: cfg, stall: stallLimit, keepalive: keepalive, settle: settle}
 	if cfg.Host == "" {
 		fail("host is required")
 	}
@@ -287,8 +287,12 @@ func (t *Target) status(ctx context.Context, h *host, l *live) deployer.Status {
 		s.URLs = t.urls()
 		if l.proxy != proxyRunning {
 			s.Problems = append(s.Problems, "the proxy container "+proxyName+" is not running")
-		} else if _, ok := l.routes[l.app]; !ok {
+		} else if route, ok := l.routes[l.app]; !ok {
 			s.Problems = append(s.Problems, "the proxy has no route for this app")
+		} else if slices.ContainsFunc(route.Targets, func(to string) bool {
+			return !slices.ContainsFunc(l.replicas, func(r replica) bool { return to == target(r.id, r.rel.Port) })
+		}) {
+			s.Problems = append(s.Problems, "the proxy sends requests to a container that is gone")
 		}
 	}
 	switch {

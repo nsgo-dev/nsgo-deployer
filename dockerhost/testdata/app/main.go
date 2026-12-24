@@ -45,6 +45,7 @@ func main() {
 			http.Error(w, "sick", http.StatusInternalServerError)
 		}
 	})
+	http.HandleFunc("GET /exit", func(http.ResponseWriter, *http.Request) { os.Exit(1) })
 	http.HandleFunc("GET /env/{name}", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, os.Getenv(r.PathValue("name"))) })
 	http.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
 		time.Sleep(20 * time.Millisecond) // so a switch always meets requests in flight

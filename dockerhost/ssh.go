@@ -55,9 +55,17 @@ type host struct {
 	giveUp  context.CancelCauseFunc
 }
 
+// hide keeps values out of every message from now on. Following the logs reads the same containers every second, so values that are known already cost nothing.
 func (h *host) hide(values ...string) {
-	h.secrets = append(h.secrets, values...)
-	h.red = redact.New(h.secrets...)
+	known := len(h.secrets)
+	for _, v := range values {
+		if !slices.Contains(h.secrets, v) {
+			h.secrets = append(h.secrets, v)
+		}
+	}
+	if len(h.secrets) > known {
+		h.red = redact.New(h.secrets...)
+	}
 }
 
 func (h *host) close() {

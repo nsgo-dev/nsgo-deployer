@@ -321,19 +321,12 @@ var (
 	errStarting = errors.New("is still starting")
 )
 
-// check returns why a container cannot do its work right now, or nil. An app with a port must answer its health request. A worker must be running, and healthy if its image defines a HEALTHCHECK.
+// check returns why a container cannot do its work right now, or nil. It ignores the restart count, which Docker keeps for as long as the container lives: an app that crashed three times in a year is not failing. An app with a port must answer its health request. A worker must be running, and healthy if its image defines a HEALTHCHECK.
 func (h *host) check(ctx context.Context, t *Target, info container.InspectResponse, rel release) error {
 	s := info.State
 	switch {
-	case s.Status == container.StateExited || s.Status == container.StateDead || info.RestartCount >= trialRestarts:
-		why := fmt.Sprintf("exit code %d", s.ExitCode)
-		if s.OOMKilled {
-			why += ", out of memory"
-		}
-		if s.Error != "" {
-			why += ", " + s.Error
-		}
-		return fmt.Errorf("%w (%s)", errCrashed, why)
+	case s.Status == container.StateExited || s.Status == container.StateDead:
+		return crashed(s)
 	case !s.Running || s.Restarting || s.Paused:
 		return fmt.Errorf("is %s", s.Status)
 	case rel.Port == 0:
@@ -347,6 +340,17 @@ func (h *host) check(ctx context.Context, t *Target, info container.InspectRespo
 		return errStarting
 	}
 	return h.probe(ctx, ip, rel.Port, healthPath(rel), t.healthHost())
+}
+
+func crashed(s *container.State) error {
+	why := fmt.Sprintf("exit code %d", s.ExitCode)
+	if s.OOMKilled {
+		why += ", out of memory"
+	}
+	if s.Error != "" {
+		why += ", " + s.Error
+	}
+	return fmt.Errorf("%w (%s)", errCrashed, why)
 }
 
 func address(info container.InspectResponse) netip.Addr {

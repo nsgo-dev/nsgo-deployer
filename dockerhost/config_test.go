@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/moby/moby/api/types/container"
+
 	"github.com/nsgo-dev/nsgo-deployer"
 )
 
@@ -79,5 +81,29 @@ func TestNew(t *testing.T) {
 		if _, err := New(c); err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "MARKER") {
 			t.Errorf("want an error containing %q, got %v", want, err)
 		}
+	}
+}
+
+// TestReadAgain reads the same container many times, as following the logs does.
+func TestReadAgain(t *testing.T) {
+	info := container.InspectResponse{
+		ID:         strings.Repeat("a", 64),
+		HostConfig: &container.HostConfig{},
+		Config: &container.Config{
+			Env:    []string{"TOKEN=MARKER-token", "FOUND=MARKER-found"},
+			Labels: map[string]string{labelRevision: "1", labelRelease: `{"secrets":["TOKEN"],"kept":["FOUND"]}`, labelHistory: "[]"},
+		},
+	}
+	h := &host{}
+	for range 100 {
+		if _, err := h.replica("app.1.1", info); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(h.secrets) != 2 {
+		t.Errorf("2 secrets are held as %d", len(h.secrets))
+	}
+	if got := h.red.String("MARKER-token MARKER-found"); strings.Contains(got, "MARKER") {
+		t.Errorf("got %q", got)
 	}
 }

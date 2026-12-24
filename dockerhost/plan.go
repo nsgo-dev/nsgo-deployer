@@ -256,10 +256,13 @@ func (b *builder) sameRelease(count int) {
 			final = append(final, name)
 		}
 	}
-	b.finish(final, &rel, b.l.cur, obsolete, park)
+	// The proxy may have been switched to a later release whose containers are gone. The route has to keep up with that revision, or the proxy would refuse this one as too old for ever.
+	b.finish(final, &rel, max(b.l.cur, b.l.fence), obsolete, park)
 }
 
 // finish adds what follows once the containers exist: wait until they are healthy, move the traffic, and only then stop and remove what is no longer needed.
+//
+// rev is the revision the proxy is switched to.
 func (b *builder) finish(final []string, rel *release, rev int, obsolete []replica, park *replica) {
 	touched := len(b.steps) > 0
 	if len(final) > 0 {

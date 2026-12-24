@@ -260,8 +260,10 @@ func (r *run) wait(ctx context.Context, names []string, rel release, fresh bool)
 	settling := fresh && rel.HealthPath == ""
 	var steady time.Time
 	var starts string
+	restarts := map[string]int{} // by name, when we first looked; the count goes back to the start of the container's life
 	for {
 		var waiting error
+		asked := time.Now() // an answer may take long, and says nothing about the time after this
 		name, now := "", ""
 		for _, name = range names {
 			res, err := r.h.docker.ContainerInspect(ctx, r.ids[name], client.ContainerInspectOptions{})
@@ -271,6 +273,13 @@ func (r *run) wait(ctx context.Context, names []string, rel release, fresh bool)
 				return err
 			}
 			now += res.Container.State.StartedAt + " "
+			if _, seen := restarts[name]; !seen {
+				restarts[name] = res.Container.RestartCount
+			}
+			if res.Container.RestartCount-restarts[name] >= trialRestarts {
+				waiting = crashed(res.Container.State)
+				break
+			}
 			if waiting = r.h.check(ctx, r.t, res.Container, rel); waiting != nil {
 				break
 			}
@@ -285,11 +294,11 @@ func (r *run) wait(ctx context.Context, names []string, rel release, fresh bool)
 			return nil
 		case now != starts:
 			starts, steady = now, time.Now()
-		case time.Since(steady) >= settle:
+		case asked.Sub(steady) >= r.t.settle:
 			return nil
 		}
 		// A container that already runs well gets its time to settle even if the deadline passes meanwhile.
-		if errors.Is(waiting, errCrashed) || waiting != nil && time.Now().After(deadline) || time.Now().After(deadline.Add(settle)) {
+		if errors.Is(waiting, errCrashed) || time.Now().After(deadline) && (waiting != nil || steady.After(deadline)) {
 			if err := r.alone(ctx); err != nil {
 				return err // a newer deploy stops our containers, which is no crash
 			}
