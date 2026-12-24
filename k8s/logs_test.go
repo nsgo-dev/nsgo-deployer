@@ -1,0 +1,214 @@
+package k8s
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
+
+	"github.com/nsgo-dev/nsgo-deployer"
+)
+
+// fakeLogs serves one Deployment with two pods, which envtest cannot run. Pod a crashed once. Logs that are followed stay open.
+func fakeLogs(t *testing.T, secretsAllowed bool) *Target {
+	t.Helper()
+	secret := &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "theirs"}, Key: "k"}}
+	spec := corev1.PodSpec{Containers: []corev1.Container{{Name: "proxy"}, {Name: "web", Image: "web:1", Env: []corev1.EnvVar{{Name: "K", ValueFrom: secret}}}}}
+	pod := func(name string, restarts int32, state corev1.ContainerState) corev1.Pod {
+		return corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID("uid-" + name)}, Spec: spec, Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{
+				{Name: "proxy", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+				{Name: "web", RestartCount: restarts, State: state},
+			},
+		}}
+	}
+	list := corev1.PodList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}, Items: []corev1.Pod{
+		pod("a", 1, corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff", Message: "saw " + marker}}),
+		pod("b", 0, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}),
+	}}
+	answers := map[string]any{
+		"/apis/apps/v1/namespaces/default/deployments/web": appsv1.Deployment{
+			TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"}, ObjectMeta: metav1.ObjectMeta{Name: "web"},
+			Spec: appsv1.DeploymentSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"x": "y"}}, Template: corev1.PodTemplateSpec{Spec: spec}},
+		},
+		"/apis/apps/v1/namespaces/default/replicasets": appsv1.ReplicaSetList{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "ReplicaSetList"}},
+		"/api/v1/namespaces/default/pods":              list,
+		"/api/v1/namespaces/default/secrets":           corev1.SecretList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "SecretList"}},
+		"/api/v1/namespaces/default/secrets/theirs":    corev1.Secret{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"}, ObjectMeta: metav1.ObjectMeta{Name: "theirs"}, Data: map[string][]byte{"k": []byte(marker)}},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if name, ok := strings.CutPrefix(r.URL.Path, "/api/v1/namespaces/default/pods/"); ok {
+			q := r.URL.Query()
+			if q.Get("container") != "web" {
+				t.Errorf("reads container %q", q.Get("container"))
+			}
+			switch strings.TrimSuffix(name, "/log") + q.Get("previous") {
+			case "atrue":
+				fmt.Fprintf(w, "2026-01-01T00:00:01Z a1 %s\n2026-01-01T00:00:03.5Z a2\n", marker)
+			case "b":
+				fmt.Fprint(w, "2026-01-01T00:00:02Z b1\n2026-01-01T00:00:03.6Z b2 no newline")
+			case "a":
+				fmt.Fprint(w, "2026-01-01T00:00:03.5Z a2\n")
+			}
+			if q.Get("follow") == "true" {
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		answer := answers[r.URL.Path]
+		if answer == nil || strings.Contains(r.URL.Path, "/secrets") && !secretsAllowed {
+			w.WriteHeader(http.StatusForbidden)
+			answer = metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Failure", Code: 403, Reason: metav1.StatusReasonForbidden, Message: "not allowed"}
+		}
+		_ = json.NewEncoder(w).Encode(answer)
+	}))
+	t.Cleanup(srv.Close)
+	target, err := New(Config{REST: &rest.Config{Host: srv.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return target
+}
+
+func TestLogs(t *testing.T) {
+	t.Parallel()
+	target := fakeLogs(t, true)
+	var got []string
+	for l, err := range target.Logs(t.Context(), "web", deployer.LogOptions{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, l.Instance+": "+l.Text)
+	}
+	if want := []string{"a: a1 [secret]", "b: b1", "a: a2", "b: b2 no newline"}; !slices.Equal(got, want) {
+		t.Errorf("got %q", got)
+	}
+
+	// Following ends when the caller stops reading, although the logs stay open.
+	seen := map[string]bool{}
+	for l, err := range target.Logs(t.Context(), "web", deployer.LogOptions{Follow: true}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if seen[l.Instance] = true; len(seen) == 2 {
+			break
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	var last error
+	for _, err := range target.Logs(ctx, "web", deployer.LogOptions{Follow: true}) {
+		last = err
+	}
+	if !errors.Is(last, context.DeadlineExceeded) {
+		t.Errorf("a cancelled follow ends with %v", last)
+	}
+}
+
+// Without the right to read Secrets nothing can be masked, so nothing that might need it is shown.
+func TestSecretsForbidden(t *testing.T) {
+	t.Parallel()
+	target := fakeLogs(t, false)
+	n := 0
+	for l, err := range target.Logs(t.Context(), "web", deployer.LogOptions{}) {
+		if n++; err == nil || l != (deployer.LogLine{}) || !strings.Contains(err.Error(), "masked") {
+			t.Errorf("got %+v, %v", l, err)
+		}
+	}
+	if n != 1 {
+		t.Errorf("%d results", n)
+	}
+	s, err := target.Status(t.Context(), "web")
+	if err != nil || !slices.Equal(s.Problems, []string{"pod a: CrashLoopBackOff"}) || s.Image != "" && s.Image != "web:1" {
+		t.Errorf("%+v %v", s, err)
+	}
+	if _, err := target.Releases(t.Context(), "web"); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestKubeconfigHelper(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config")
+	ran := filepath.Join(t.TempDir(), "ran")
+	config := `{"apiVersion": "v1", "kind": "Config", "current-context": "c",
+		"clusters": [{"name": "c", "cluster": {"server": "https://127.0.0.1:1"}}],
+		"contexts": [{"name": "c", "context": {"cluster": "c", "user": "u", "namespace": "shop"}}],
+		"users": [{"name": "u", "user": {"exec": {"apiVersion": "client.authentication.k8s.io/v1", "interactiveMode": "Never", "command": "touch", "args": ["` + ran + `"]}}}]}`
+	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "none"))
+	if _, err := New(Config{Kubeconfig: path}); err == nil || !strings.Contains(err.Error(), "touch") || !strings.Contains(err.Error(), "AllowExec") {
+		t.Errorf("a helper in another file: %v", err)
+	}
+	if target, err := New(Config{Kubeconfig: path, AllowExec: true}); err != nil || target.namespace != "shop" {
+		t.Errorf("AllowExec: %v", err)
+	}
+	t.Setenv("KUBECONFIG", path)
+	for _, cfg := range []Config{{}, {Kubeconfig: path}} {
+		if _, err := New(cfg); err != nil {
+			t.Errorf("the standard kubeconfig: %v", err)
+		}
+	}
+	if _, err := os.Stat(ran); err == nil {
+		t.Error("New ran the helper")
+	}
+}
+
+func TestConfigErrors(t *testing.T) {
+	t.Parallel()
+	conn := &rest.Config{Host: "http://127.0.0.1:1", BearerToken: marker}
+	for _, cfg := range []Config{{CPU: "a lot"}, {Memory: "1 gig"}, {DeploymentPatch: json.RawMessage(`{`)}, {DeploymentPatch: json.RawMessage(`[]`)}} {
+		cfg.REST = conn
+		if _, err := New(cfg); err == nil {
+			t.Errorf("%+v was accepted", cfg)
+		}
+	}
+	target, err := New(Config{REST: conn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.redactor(nil).Error(errors.New("token " + marker)); strings.Contains(err.Error(), marker) {
+		t.Error("the connection's token is not masked")
+	}
+}
+
+func TestPatch(t *testing.T) {
+	t.Parallel()
+	app := deployer.App{Name: "web", Image: "web:1", Port: 80, HealthPath: "/", Replicas: new(2)}
+	for patch, path := range map[string]string{
+		`{"metadata":{"name":"other"}}`:                                                                                "metadata.name",
+		`{"metadata":{"labels":{"nsgo-deployer/app":null}}}`:                                                           "metadata.labels.nsgo-deployer/app",
+		`{"spec":{"replicas":5}}`:                                                                                      "spec.replicas",
+		`{"spec":{"selector":{"matchLabels":{"a":"b"}}}}`:                                                              "spec.selector",
+		`{"spec":{"template":{"metadata":{"labels":{"nsgo-deployer/app":"x"}}}}}`:                                      "spec.template.metadata.labels",
+		`{"spec":{"template":{"spec":{"containers":[{"name":"web","image":"evil"}]}}}}`:                                "containers[web].image",
+		`{"spec":{"template":{"spec":{"containers":[{"name":"web","env":[{"name":"A","value":"` + marker + `"}]}]}}}}`: "containers[web].env[A]",
+		`{"spec":{"template":{"spec":{"containers":[{"name":"web","$patch":"delete"}]}}}}`:                             "containers[web]",
+		`{"spec":{"strategy":{"type":"Recreate"},"template":{"spec":{"containers":[{"name":"side","image":"s"}]}}}}`:   "",
+	} {
+		target := &Target{}
+		l := &live{container: app.Name}
+		template := target.template(app, l, []any{map[string]any{"name": "A", "value": "1"}})
+		err := target.build(&want{app: app.Name, replicas: app.Replicas}, l, template, app.Port, []byte(patch))
+		if path == "" && err != nil || path != "" && (err == nil || !strings.Contains(err.Error(), path) || strings.Contains(err.Error(), marker)) {
+			t.Errorf("%s: %v", patch, err)
+		}
+	}
+}
