@@ -103,3 +103,12 @@ func TestWaitUntouched(t *testing.T) {
 		})
 	}
 }
+
+// On a slow server the time to become healthy can end between two crashes, and then this is all the user gets to see.
+func TestCheckRestarting(t *testing.T) {
+	state := &container.State{Status: container.StateRestarting, Running: true, Restarting: true, ExitCode: 3, OOMKilled: true}
+	err := (&host{}).check(t.Context(), nil, container.InspectResponse{State: state}, release{})
+	if err == nil || !strings.Contains(err.Error(), "is restarting (exit code 3, out of memory)") {
+		t.Errorf("got %v", err)
+	}
+}

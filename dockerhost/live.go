@@ -327,7 +327,9 @@ func (h *host) check(ctx context.Context, t *Target, info container.InspectRespo
 	switch {
 	case s.Status == container.StateExited || s.Status == container.StateDead:
 		return crashed(s)
-	case !s.Running || s.Restarting || s.Paused:
+	case s.Restarting:
+		return fmt.Errorf("is restarting (%s)", ending(s))
+	case !s.Running || s.Paused:
 		return fmt.Errorf("is %s", s.Status)
 	case rel.Port == 0:
 		if s.Health != nil && s.Health.Status != container.Healthy && s.Health.Status != container.NoHealthcheck {
@@ -342,7 +344,10 @@ func (h *host) check(ctx context.Context, t *Target, info container.InspectRespo
 	return h.probe(ctx, ip, rel.Port, healthPath(rel), t.healthHost())
 }
 
-func crashed(s *container.State) error {
+func crashed(s *container.State) error { return fmt.Errorf("%w (%s)", errCrashed, ending(s)) }
+
+// ending says how a container's program ended the last time. Docker keeps this until the program runs again.
+func ending(s *container.State) string {
 	why := fmt.Sprintf("exit code %d", s.ExitCode)
 	if s.OOMKilled {
 		why += ", out of memory"
@@ -350,7 +355,7 @@ func crashed(s *container.State) error {
 	if s.Error != "" {
 		why += ", " + s.Error
 	}
-	return fmt.Errorf("%w (%s)", errCrashed, why)
+	return why
 }
 
 func address(info container.InspectResponse) netip.Addr {
