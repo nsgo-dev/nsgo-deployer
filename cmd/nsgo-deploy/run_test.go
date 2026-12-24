@@ -1,0 +1,140 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"iter"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nsgo-dev/nsgo-deployer"
+)
+
+type fakeTarget struct {
+	deployer.Target
+	planned  deployer.App
+	rollback string
+	applied  bool
+	fail     error
+	empty    bool
+	releases []deployer.Release
+}
+
+func (f *fakeTarget) plan() *deployer.Plan {
+	changes := []deployer.Change{{Action: deployer.Update, Resource: "Thing/web", Fields: []deployer.FieldChange{{Path: "image", Old: "a", New: "b", Drift: true}}}}
+	if f.empty {
+		changes = nil
+	}
+	return deployer.NewPlan(changes, []string{"careful"}, func(_ context.Context, emit func(deployer.Event)) error {
+		f.applied = true
+		emit(deployer.Event{Change: -1, Message: "waiting"})
+		return f.fail
+	})
+}
+func (f *fakeTarget) Plan(_ context.Context, app deployer.App) (*deployer.Plan, error) {
+	f.planned = app
+	return f.plan(), nil
+}
+func (f *fakeTarget) PlanRollback(_ context.Context, _, release string) (*deployer.Plan, error) {
+	f.rollback = release
+	return f.plan(), nil
+}
+func (f *fakeTarget) Releases(context.Context, string) ([]deployer.Release, error) {
+	return f.releases, nil
+}
+func (f *fakeTarget) Logs(_ context.Context, _ string, o deployer.LogOptions) iter.Seq2[deployer.LogLine, error] {
+	return func(yield func(deployer.LogLine, error) bool) {
+		if yield(deployer.LogLine{Instance: "web-1", Text: "hello"}, nil) {
+			yield(deployer.LogLine{}, errors.New("stream broke"))
+		}
+	}
+}
+
+type fakeProject struct{ t *fakeTarget }
+
+func (p fakeProject) Targets() []string { return []string{"prod", "staging"} }
+func (p fakeProject) Open(name string) (deployer.Target, deployer.App, error) {
+	if name != "prod" {
+		return nil, deployer.App{}, errors.New("no target " + name)
+	}
+	return p.t, deployer.App{Name: "web", Image: "a"}, nil
+}
+
+func runWith(t *testing.T, f *fakeTarget, tty bool, in string, args ...string) (string, error) {
+	t.Helper()
+	var out strings.Builder
+	c := command{in: strings.NewReader(in), out: &out, err: &out, tty: tty, load: func(string) (targets, error) { return fakeProject{f}, nil }}
+	err := c.run(t.Context(), args)
+	return out.String(), err
+}
+
+func TestApplyAsksFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name, in string
+		tty      bool
+		args     []string
+		applied  bool
+	}{
+		{"yes", "y\n", true, []string{"apply", "prod"}, true},
+		{"no", "\n", true, []string{"apply", "prod"}, false},
+		{"end of input", "", true, []string{"apply", "prod"}, false},
+		{"no terminal", "y\n", false, []string{"apply", "prod"}, false},
+		{"flag after target", "", false, []string{"apply", "prod", "-yes"}, true},
+		{"plan never applies", "y\n", true, []string{"plan", "-yes", "prod"}, false},
+	} {
+		f := &fakeTarget{}
+		out, err := runWith(t, f, tc.tty, tc.in, tc.args...)
+		if f.applied != tc.applied || (err == nil) != (tc.applied || tc.args[0] == "plan") {
+			t.Errorf("%s: applied %v, error %v", tc.name, f.applied, err)
+		}
+		if !strings.Contains(out, "warning: careful") || !strings.Contains(out, "image: a -> b  (changed outside nsgo-deploy)") {
+			t.Errorf("%s: the plan was not shown: %s", tc.name, out)
+		}
+	}
+}
+
+func TestEmptyPlanStillWaits(t *testing.T) {
+	f := &fakeTarget{empty: true}
+	if _, err := runWith(t, f, false, "", "apply", "prod"); err != nil || !f.applied {
+		t.Errorf("applied %v, error %v", f.applied, err)
+	}
+}
+
+func TestImageFlagAndStaleHint(t *testing.T) {
+	f := &fakeTarget{fail: deployer.ErrStale}
+	_, err := runWith(t, f, false, "", "apply", "-yes", "-image", "b", "prod")
+	if !errors.Is(err, deployer.ErrStale) || !strings.Contains(err.Error(), "again") || f.planned.Image != "b" {
+		t.Errorf("image %q, error %v", f.planned.Image, err)
+	}
+}
+
+func TestRollbackPicksLastHealthy(t *testing.T) {
+	f := &fakeTarget{releases: []deployer.Release{
+		{ID: "r5", Current: true}, {ID: "r4"}, {ID: "r3", Healthy: true, NoRollback: "image is gone"}, {ID: "r2", Healthy: true, Time: time.Now()}, {ID: "r1", Healthy: true},
+	}}
+	if _, err := runWith(t, f, false, "", "rollback", "prod", "-yes"); err != nil || f.rollback != "r2" {
+		t.Errorf("rolled back to %q, error %v", f.rollback, err)
+	}
+	if _, err := runWith(t, f, false, "", "rollback", "prod", "r4", "-yes"); err != nil || f.rollback != "r4" {
+		t.Errorf("rolled back to %q, error %v", f.rollback, err)
+	}
+	f.releases = f.releases[:2]
+	if _, err := runWith(t, f, false, "", "rollback", "prod", "-yes"); err == nil {
+		t.Error("rolled back to a release that never worked")
+	}
+}
+
+func TestOtherCommands(t *testing.T) {
+	if out, err := runWith(t, &fakeTarget{}, false, "", "targets"); err != nil || out != "prod\nstaging\n" {
+		t.Errorf("targets: %q, %v", out, err)
+	}
+	if out, err := runWith(t, &fakeTarget{}, false, "", "logs", "prod"); err == nil || !strings.Contains(out, "web-1 hello") {
+		t.Errorf("logs: %q, %v", out, err)
+	}
+	for _, args := range [][]string{nil, {"deploy"}, {"plan"}, {"plan", "a", "b"}, {"rollback", "a", "b", "c"}, {"plan", "-nope", "prod"}} {
+		if _, err := runWith(t, &fakeTarget{}, false, "", args...); !errors.Is(err, errUsage) {
+			t.Errorf("%v: %v", args, err)
+		}
+	}
+}
