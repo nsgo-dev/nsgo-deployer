@@ -1,10 +1,12 @@
 package k8s
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -178,6 +180,93 @@ func TestLogsOfAnotherRelease(t *testing.T) {
 	if !slices.Equal(got, []string{"old/log has [secret]"}) {
 		t.Errorf("got %q", got)
 	}
+}
+
+// A container reads its Secret when it starts, which may be long after its pod was first seen, and again after a restart.
+func TestSecretThatComesLate(t *testing.T) {
+	t.Parallel()
+	const waiting, running, changed = 0, 1, 2
+	// The pod waits for a Secret that does not exist yet. Once it runs, the Secret changes in the instant its log or its events are read.
+	fake := func(t *testing.T, secret string, step int32) *Target {
+		var at, looks atomic.Int32
+		at.Store(step)
+		cfg := rest.CopyConfig(fakeLogs(t, true).cfg.REST)
+		cfg.Wrap(func(next http.RoundTripper) http.RoundTripper {
+			return tripper(func(req *http.Request) (*http.Response, error) {
+				code, answer := http.StatusOK, any(nil)
+				switch strings.TrimPrefix(req.URL.Path, "/api/v1/namespaces/default/") {
+				case "pods":
+					state := corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CreateContainerConfigError"}}
+					if looks.Add(1) == 2 {
+						at.CompareAndSwap(waiting, running)
+					}
+					if at.Load() != waiting {
+						state = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+					}
+					answer = corev1.PodList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}, Items: []corev1.Pod{{
+						ObjectMeta: metav1.ObjectMeta{Name: "late", UID: "uid-late"},
+						Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web", EnvFrom: []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: secret}}}}}}},
+						Status:     corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "web", State: state}}},
+					}}}
+				case "secrets/" + secret:
+					switch at.Load() {
+					case waiting:
+						code, answer = 404, metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Failure", Code: 404, Reason: metav1.StatusReasonNotFound}
+					case running:
+						answer = corev1.Secret{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"}, ObjectMeta: metav1.ObjectMeta{Name: secret}, Data: map[string][]byte{"k": []byte("value-one")}}
+					default:
+						answer = corev1.Secret{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"}, ObjectMeta: metav1.ObjectMeta{Name: secret}, Data: map[string][]byte{"k": []byte("value-two")}}
+					}
+				case "pods/late/log":
+					at.Store(changed)
+					return &http.Response{StatusCode: 200, Header: http.Header{}, Request: req, Body: io.NopCloser(strings.NewReader("2026-01-01T00:00:01Z from value-one to value-two\n"))}, nil
+				case "events":
+					at.Store(changed)
+					answer = corev1.EventList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "EventList"}, Items: []corev1.Event{{Reason: "Unhealthy", Message: "the probe saw value-two"}}}
+				default:
+					return next.RoundTrip(req)
+				}
+				body, err := json.Marshal(answer)
+				return &http.Response{StatusCode: code, Header: http.Header{"Content-Type": {"application/json"}}, Request: req, Body: io.NopCloser(bytes.NewReader(body))}, err
+			})
+		})
+		target, err := New(Config{REST: cfg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		target.poll = 20 * time.Millisecond
+		return target
+	}
+	for _, c := range []struct {
+		name, secret string
+		follow       bool
+		step         int32
+	}{
+		{"followed log", "theirs", true, waiting},
+		{"followed log with a Secret of ours", secretPrefix("web") + "late", true, waiting},
+		{"recorded log", "theirs", false, running},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			n := 0
+			for l, err := range fake(t, c.secret, c.step).Logs(ctx, "web", deployer.LogOptions{Follow: c.follow}) {
+				if n++; err != nil || l.Text != "from [secret] to [secret]" {
+					t.Errorf("got %q, %v", l.Text, err)
+				}
+				break
+			}
+			if n == 0 {
+				t.Error("no line")
+			}
+		})
+	}
+	t.Run("status", func(t *testing.T) {
+		s, err := fake(t, "theirs", running).Status(t.Context(), "web")
+		if err != nil || !slices.Equal(s.Problems, []string{"pod late: Unhealthy: the probe saw [secret]"}) {
+			t.Errorf("%q %v", s.Problems, err)
+		}
+	})
 }
 
 // Without the right to read Secrets nothing can be masked, so nothing that might need it is shown.
