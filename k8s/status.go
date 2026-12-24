@@ -66,24 +66,27 @@ type trouble struct {
 
 // diagnose says what keeps a pod from becoming ready, or returns an empty text if it is merely starting.
 func diagnose(p *corev1.Pod) trouble {
+	say := func(reason, message string) string {
+		return strings.TrimSuffix(fmt.Sprintf("pod %s: %s: %s", p.Name, reason, message), ": ")
+	}
 	for _, c := range slices.Concat(p.Status.InitContainerStatuses, p.Status.ContainerStatuses) {
-		w, term := c.State.Waiting, c.State.Terminated
-		say := func(reason, message string) string {
-			return strings.TrimSuffix(fmt.Sprintf("pod %s: %s: %s", p.Name, reason, message), ": ")
-		}
+		w := c.State.Waiting
 		if w != nil && w.Reason == "CrashLoopBackOff" {
 			text := say(w.Reason, w.Message)
 			if last := c.LastTerminationState.Terminated; last != nil {
-				text = say(w.Reason, fmt.Sprintf("the container exited with code %d (%s) and was restarted %d times", last.ExitCode, last.Reason, c.RestartCount))
+				text = say(w.Reason, fmt.Sprintf("the container exited with code %d (%s), restarts: %d", last.ExitCode, last.Reason, c.RestartCount))
 			}
-			// The first crash is often an app that started before its database.
-			return trouble{text: text, failing: c.RestartCount >= 2}
+			return trouble{text: text, failing: c.RestartCount > 0}
 		}
 		if w != nil && w.Reason != "" && w.Reason != "ContainerCreating" && w.Reason != "PodInitializing" {
 			return trouble{text: say(w.Reason, w.Message), failing: true, final: w.Reason == "InvalidImageName" || w.Reason == "ErrImageNeverPull"}
 		}
-		if term != nil && term.ExitCode != 0 {
-			return trouble{text: say(term.Reason, fmt.Sprintf("the container exited with code %d", term.ExitCode))}
+	}
+	// An init container is meant to finish, the others are not, not even with code 0.
+	for i, c := range slices.Concat(p.Status.ContainerStatuses, p.Status.InitContainerStatuses) {
+		if term := c.State.Terminated; term != nil && (term.ExitCode != 0 || i < len(p.Status.ContainerStatuses)) {
+			// The first crash is often an app that started before its database, so one alone is no failure.
+			return trouble{text: say(term.Reason, fmt.Sprintf("the container exited with code %d, restarts: %d", term.ExitCode, c.RestartCount)), failing: c.RestartCount > 0}
 		}
 	}
 	for _, c := range p.Status.Conditions {

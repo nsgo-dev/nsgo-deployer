@@ -212,3 +212,33 @@ func TestPatch(t *testing.T) {
 		}
 	}
 }
+
+func TestDiagnose(t *testing.T) {
+	t.Parallel()
+	exited := func(code, restarts int32) corev1.ContainerStatus {
+		return corev1.ContainerStatus{RestartCount: restarts, State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: code, Reason: "Why"}}}
+	}
+	waiting := func(reason string, restarts int32) corev1.ContainerStatus {
+		return corev1.ContainerStatus{RestartCount: restarts, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason}}}
+	}
+	for name, tc := range map[string]struct {
+		init, main     corev1.ContainerStatus
+		text           string
+		failing, final bool
+	}{
+		"starting":           {main: waiting("ContainerCreating", 0)},
+		"init done":          {init: exited(0, 0), main: waiting("PodInitializing", 0)},
+		"init failed twice":  {init: exited(1, 1), main: waiting("PodInitializing", 0), text: "code 1", failing: true},
+		"one crash":          {main: exited(1, 0), text: "code 1"},
+		"two crashes":        {main: exited(1, 1), text: "code 1", failing: true},
+		"ends without error": {main: exited(0, 1), text: "code 0", failing: true},
+		"crash loop":         {main: waiting("CrashLoopBackOff", 1), text: "CrashLoopBackOff", failing: true},
+		"pull error":         {main: waiting("ErrImagePull", 0), text: "ErrImagePull", failing: true},
+		"bad name":           {main: waiting("InvalidImageName", 0), text: "InvalidImageName", failing: true, final: true},
+	} {
+		p := &corev1.Pod{Status: corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{tc.init}, ContainerStatuses: []corev1.ContainerStatus{tc.main}}}
+		if got := diagnose(p); got.failing != tc.failing || got.final != tc.final || (got.text == "") != (tc.text == "") || !strings.Contains(got.text, tc.text) {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+}
