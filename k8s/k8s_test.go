@@ -1,0 +1,726 @@
+package k8s
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv1 "k8s.io/api/autoscaling/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/rest"
+
+	"github.com/nsgo-dev/nsgo-deployer"
+)
+
+func TestSecondDeployIsEmpty(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	target := c.target(func(cfg *Config) {
+		cfg.CPU, cfg.Memory, cfg.PullSecret = "1000m", "256Mi", "registry"
+		cfg.DeploymentPatch = json.RawMessage(`{"spec":{"revisionHistoryLimit":5,"template":{"spec":{"terminationGracePeriodSeconds":5,"containers":[{"name":"web","args":["--serve"]}]}}}}`)
+	})
+	p := c.plan(target, web())
+	if got := resources(p); got != "create Secret, create Service/web, create Deployment/web" {
+		t.Fatal(got)
+	}
+	if l := c.secrets(); len(l) != 0 {
+		t.Fatal("Plan wrote something")
+	}
+	c.apply(p, nil)
+	before := c.deployment()
+	if n := before.Spec.Template.Spec.Containers[0]; n.Args[0] != "--serve" || *before.Spec.RevisionHistoryLimit != 5 || n.Resources.Limits.Memory().String() != "256Mi" {
+		t.Errorf("settings are missing: %+v", n)
+	}
+
+	again := c.plan(target, web())
+	if !again.Empty() {
+		t.Fatalf("an unchanged app plans %s %+v", resources(again), again.Changes)
+	}
+	c.apply(again, nil)
+	if after := c.deployment(); after.ResourceVersion != before.ResourceVersion {
+		t.Error("an empty plan changed the Deployment")
+	}
+	// Leaving the values out keeps them, so it is no change either.
+	if p := c.plan(target, web(func(a *deployer.App) { a.Secrets = map[string]deployer.Secret{"KEY": {}, "DB": {}} })); !p.Empty() {
+		t.Errorf("kept secrets plan %s", resources(p))
+	}
+	s, err := target.Status(t.Context(), "web")
+	c.must(err)
+	if s.State != deployer.Running || s.Ready != 1 || s.Wanted != 1 || s.Image != web().Image || s.Release == "" || len(s.Problems) != 0 {
+		t.Errorf("status %+v", s)
+	}
+}
+
+func TestUpdate(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	c.deploy(web())
+	target := c.target()
+	next := web(func(a *deployer.App) {
+		a.Port = 9090
+		a.Env = map[string]string{"MODE": "green", "DB": "sqlite"} // OLD goes, DB is no longer a secret
+		a.Secrets = map[string]deployer.Secret{"KEY": {}}
+	})
+	p := c.plan(target, next)
+	if got := resources(p); got != "create Secret, update Service/web, update Deployment/web, delete Secret" {
+		t.Fatal(got)
+	}
+	if f := field(p, "env[MODE].value"); f == nil || f.Old != "blue" || f.New != "green" || f.Drift {
+		t.Errorf("MODE: %+v", f)
+	}
+	if f := field(p, "env[OLD].value"); f == nil || f.New != "" || f.Old != "[secret]" {
+		t.Errorf("OLD, which App.Env no longer names: %+v", f)
+	}
+	c.apply(p, nil)
+	d := c.deployment()
+	if got := envOf(d); got["MODE"] != "green" || got["DB"] != "sqlite" || got["PORT"] != "9090" || !strings.HasPrefix(got["KEY"], "secret:web-env-") || len(got) != 4 {
+		t.Errorf("env %v", got)
+	}
+	if ports := d.Spec.Template.Spec.Containers[0].Ports; len(ports) != 1 || ports[0].ContainerPort != 9090 {
+		t.Errorf("ports %+v", ports)
+	}
+	if ports := c.service().Spec.Ports; len(ports) != 1 || ports[0].Port != 9090 {
+		t.Errorf("service ports %+v", ports)
+	}
+	if l := c.secrets(); len(l) != 1 || string(l[0].Data["KEY"]) != marker || len(l[0].Data) != 1 || !*l[0].Immutable {
+		t.Errorf("%d secrets", len(l))
+	}
+	if p := c.plan(target, next); !p.Empty() {
+		t.Errorf("then plans %s", resources(p))
+	}
+
+	// A worker needs no Service, and an app without secrets no Secret.
+	worker := web(func(a *deployer.App) { a.Port, a.HealthPath, a.Secrets = 0, "", nil })
+	p = c.plan(target, worker)
+	if got := resources(p); got != "update Deployment/web, delete Service/web, delete Secret" {
+		t.Fatal(got)
+	}
+	c.apply(p, nil)
+	if p := c.plan(target, worker); !p.Empty() {
+		t.Errorf("then plans %s", resources(p))
+	}
+}
+
+// endState is everything a deploy leaves behind, with random names replaced.
+func (c *cluster) endState() string {
+	c.Helper()
+	d, svc := c.deployment(), c.service()
+	text := func(v any) string { b, _ := json.Marshal(v); return string(b) }
+	out := text(d.Spec) + text(d.Labels) + text(svc.Labels) + text(svc.Spec.Ports) + text(svc.Spec.Selector) + d.Annotations[templateAnnotation]
+	for _, s := range c.secrets() {
+		out += text(s.Data) + text(s.Labels)
+		out = strings.ReplaceAll(out, s.Name, "SECRET")
+	}
+	out = strings.ReplaceAll(out, d.Spec.Template.Annotations[releaseAnnotation], "RELEASE")
+	owned, _ := json.Marshal(d.Annotations[templateAnnotation])
+	return out + string(owned)
+}
+
+func TestCutConnection(t *testing.T) {
+	next := web(image("b"), func(a *deployer.App) {
+		a.Port = 9090
+		a.Env = map[string]string{"MODE": "green"}
+		a.Secrets = map[string]deployer.Secret{"KEY": deployer.NewSecret("rotated-value")}
+	})
+	for name, first := range map[string]bool{"first deploy": true, "later deploy": false} {
+		t.Run(name, func(t *testing.T) {
+			c := newCluster(t)
+			c.controllers()
+			goal := web()
+			prepare := func() {}
+			if !first {
+				goal, prepare = next, func() { c.deploy(web()) }
+			}
+			reset := func() { c.apply(c.target().PlanDestroy(c.Context(), "web")) }
+			prepare()
+			c.deploy(goal)
+			want := c.endState()
+			cuts := 0
+			for limit := int32(1); ; limit++ {
+				reset()
+				prepare()
+				cut := &cutter{limit: limit}
+				broken := c.target(func(cfg *Config) {
+					cfg.REST = rest.CopyConfig(c.cfg)
+					cfg.REST.Wrap(func(rt http.RoundTripper) http.RoundTripper { return &cutTripper{cut, rt} })
+				})
+				p := c.plan(broken, goal)
+				if err := p.Apply(t.Context(), nil); err == nil {
+					break
+				} else if !strings.Contains(err.Error(), errCut.Error()) {
+					t.Fatalf("cut after write %d: %v", limit, err)
+				}
+				cuts++
+				c.deploy(goal)
+				if got := c.endState(); got != want {
+					t.Errorf("cut after write %d ends as\n%s\nwant\n%s", limit, got, want)
+				}
+				if p := c.plan(c.target(), goal); !p.Empty() {
+					t.Errorf("cut after write %d: then plans %s", limit, resources(p))
+				}
+				// Whatever the interrupted run left behind, a field dropped later really goes, and the plan says so.
+				without := goal
+				without.Env = map[string]string{}
+				p = c.plan(c.target(), without)
+				if f := field(p, "env[MODE].value"); f == nil || f.New != "" {
+					t.Errorf("cut after write %d: the plan does not show that MODE goes: %+v", limit, p.Changes)
+				}
+				c.apply(p, nil)
+				if _, still := envOf(c.deployment())["MODE"]; still {
+					t.Errorf("cut after write %d: MODE survived its removal", limit)
+				}
+			}
+			if cuts < 4 {
+				t.Errorf("only %d cuts were tried", cuts)
+			}
+		})
+	}
+}
+
+func TestTwoWriters(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	letters := "abcdef"
+	for round := range 3 {
+		var plans []*deployer.Plan
+		var apps []deployer.App
+		for i := range 2 {
+			app := web(image(letters[2*round+i:2*round+i+1]), func(a *deployer.App) {
+				a.Secrets = map[string]deployer.Secret{"KEY": deployer.NewSecret(fmt.Sprintf("value-%d-%d", round, i))}
+			})
+			apps, plans = append(apps, app), append(plans, c.plan(c.target(), app))
+		}
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		for i, p := range plans {
+			wg.Go(func() { errs[i] = p.Apply(t.Context(), nil) })
+		}
+		wg.Wait()
+		winner := slices.IndexFunc(errs, func(err error) bool { return err == nil })
+		if winner < 0 || !errors.Is(errs[1-winner], deployer.ErrStale) || errors.Is(errs[1-winner], deployer.ErrNotOwned) {
+			t.Fatalf("round %d: %v", round, errs)
+		}
+		if p := c.plan(c.target(), apps[winner]); !p.Empty() {
+			t.Errorf("round %d: the winner's app is not what runs: %s", round, resources(p))
+		}
+		if l := c.secrets(); len(l) != 1 {
+			t.Errorf("round %d leaves %d secrets", round, len(l))
+		}
+	}
+}
+
+func TestStale(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	c.deploy(web())
+	next := web(image("b"))
+
+	p := c.plan(c.target(), next)
+	d := c.deployment()
+	// What a crash loop and an autoscaler do.
+	d.Status.UnavailableReplicas = 1
+	d.Status.Conditions = []appsv1.DeploymentCondition{{Type: appsv1.DeploymentProgressing, Status: corev1.ConditionTrue, Reason: "ReplicaSetUpdated"}}
+	_, err := c.kube.AppsV1().Deployments(c.ns).UpdateStatus(t.Context(), d, metav1.UpdateOptions{FieldManager: "kube-controller-manager"})
+	c.must(err)
+	c.scale(4)
+	c.apply(p, nil)
+	if d := c.deployment(); *d.Spec.Replicas != 4 || d.Spec.Template.Spec.Containers[0].Image != next.Image {
+		t.Errorf("%d replicas of %s", *d.Spec.Replicas, d.Spec.Template.Spec.Containers[0].Image)
+	}
+
+	stale := func(what string, p *deployer.Plan, outside func()) {
+		t.Helper()
+		outside()
+		secrets, version := len(c.secrets()), ""
+		if d, err := c.kube.AppsV1().Deployments(c.ns).Get(t.Context(), "web", metav1.GetOptions{}); err == nil {
+			version = d.Spec.Template.Annotations[releaseAnnotation]
+		}
+		if err := p.Apply(t.Context(), nil); !errors.Is(err, deployer.ErrStale) {
+			t.Errorf("%s: %v", what, err)
+		}
+		if len(c.secrets()) != secrets {
+			t.Errorf("%s: a stale plan still wrote a Secret", what)
+		}
+		if d, err := c.kube.AppsV1().Deployments(c.ns).Get(t.Context(), "web", metav1.GetOptions{}); err == nil && d.Spec.Template.Annotations[releaseAnnotation] != version {
+			t.Errorf("%s: a stale plan still wrote the Deployment", what)
+		}
+	}
+	rotated := web(image("c"), func(a *deployer.App) { a.Secrets["KEY"] = deployer.NewSecret("another-value") })
+	stale("outside edit", c.plan(c.target(), rotated), func() {
+		c.edit(func(d *appsv1.Deployment) { d.Spec.Template.Spec.Containers[0].Image = "example.com/hotfix:1" })
+	})
+	stale("scaled although replicas are set", c.plan(c.target(), web(func(a *deployer.App) { a.Replicas = new(2) })), func() { c.scale(5) })
+	stale("Service edited", c.plan(c.target(), web(func(a *deployer.App) { a.Port = 81 })), func() {
+		s := c.service()
+		s.Annotations = map[string]string{"note": "mine"}
+		_, err := c.kube.CoreV1().Services(c.ns).Update(t.Context(), s, metav1.UpdateOptions{})
+		c.must(err)
+	})
+	stale("deleted", c.plan(c.target(), rotated), func() {
+		c.must(c.kube.AppsV1().Deployments(c.ns).Delete(t.Context(), "web", metav1.DeleteOptions{}))
+	})
+}
+
+// scale sets the count like an autoscaler, through the scale subresource.
+func (c *cluster) scale(n int32) {
+	c.Helper()
+	d := c.deployment()
+	_, err := c.kube.AppsV1().Deployments(c.ns).UpdateScale(c.Context(), "web", &autoscalingv1.Scale{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: c.ns, UID: d.UID}, Spec: autoscalingv1.ScaleSpec{Replicas: n}}, metav1.UpdateOptions{FieldManager: "kube-controller-manager"})
+	c.must(err)
+}
+
+func TestDrift(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	c.deploy(web())
+	c.edit(func(d *appsv1.Deployment) {
+		e := d.Spec.Template.Spec.Containers[0].Env
+		e[slices.IndexFunc(e, func(e corev1.EnvVar) bool { return e.Name == "MODE" })].Value = "hotfix"
+		d.Spec.Template.Spec.Containers[0].Env = append(e, corev1.EnvVar{Name: "EXTRA", Value: "extra-" + marker})
+	})
+	p := c.plan(c.target(), web(image("b")))
+	if f := field(p, "env[MODE].value"); f == nil || !f.Drift || f.Old != "hotfix" || f.New != "blue" {
+		t.Errorf("MODE: %+v", f)
+	}
+	if f := field(p, "[web].image"); f == nil || f.Drift {
+		t.Errorf("image: %+v", f)
+	}
+	if !slices.ContainsFunc(p.Warnings, func(w string) bool { return strings.Contains(w, "EXTRA") && !strings.Contains(w, marker) }) {
+		t.Errorf("warnings %q", p.Warnings)
+	}
+	c.apply(p, nil)
+	if got := envOf(c.deployment()); got["MODE"] != "blue" || got["EXTRA"] != "extra-"+marker {
+		t.Errorf("env %v", got)
+	}
+}
+
+func (c *cluster) foreign(labels map[string]string) *appsv1.Deployment {
+	c.Helper()
+	pod := map[string]string{"run": "other"}
+	d, err := c.kube.AppsV1().Deployments(c.ns).Create(c.Context(), &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Labels: labels},
+		Spec: appsv1.DeploymentSpec{Replicas: new(int32(3)), Selector: &metav1.LabelSelector{MatchLabels: pod}, Template: corev1.PodTemplateSpec{
+			ObjectMeta: metav1.ObjectMeta{Labels: pod},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "nginx", Image: "nginx:1", Env: []corev1.EnvVar{{Name: "THEIRS", Value: "x"}, {Name: "KEY", Value: "live"}}, Ports: []corev1.ContainerPort{{Name: "web", ContainerPort: 8080}}}}},
+		}},
+	}, metav1.CreateOptions{FieldManager: "kubectl-create"})
+	c.must(err)
+	return d
+}
+
+func TestNotOwned(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	p := c.plan(c.target(), web())
+	c.foreign(nil)
+	if err := p.Apply(t.Context(), nil); !errors.Is(err, deployer.ErrNotOwned) || !errors.Is(err, deployer.ErrStale) {
+		t.Errorf("created after the plan: %v", err)
+	}
+	if n := len(c.secrets()); n != 0 {
+		t.Errorf("%d secrets were written", n)
+	}
+	if _, err := c.target().Plan(t.Context(), web()); !errors.Is(err, deployer.ErrNotOwned) {
+		t.Errorf("Plan: %v", err)
+	}
+	if _, err := c.target(adopt).PlanDestroy(t.Context(), "web"); !errors.Is(err, deployer.ErrNotOwned) {
+		t.Errorf("PlanDestroy: %v", err)
+	}
+	if _, err := c.target().PlanRollback(t.Context(), "web", "x"); !errors.Is(err, deployer.ErrNotOwned) {
+		t.Errorf("PlanRollback: %v", err)
+	}
+
+	// Adopting keeps what the existing objects are known by.
+	_, err := c.kube.CoreV1().Services(c.ns).Create(t.Context(), &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "web"}, Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeNodePort, Selector: map[string]string{"run": "other"}, Ports: []corev1.ServicePort{{Name: "main", Port: 8080, TargetPort: intstr.FromInt32(8080)}}}}, metav1.CreateOptions{})
+	c.must(err)
+	app := web(func(a *deployer.App) { a.Secrets = map[string]deployer.Secret{"KEY": {}} })
+	p = c.plan(c.target(adopt), app)
+	if len(p.Warnings) != 3 {
+		t.Errorf("warnings %q", p.Warnings)
+	}
+	c.apply(p, nil)
+	d := c.deployment()
+	box := d.Spec.Template.Spec.Containers
+	if len(box) != 1 || box[0].Name != "nginx" || box[0].Image != app.Image || box[0].Ports[0].Name != "web" || *d.Spec.Replicas != 3 {
+		t.Errorf("adopted as %+v", d.Spec)
+	}
+	if env := envOf(d); env["THEIRS"] != "x" || env["KEY"] != "live" || env["MODE"] != "blue" {
+		t.Errorf("env %v", env)
+	}
+	if s := c.service().Spec; s.Type != corev1.ServiceTypeNodePort || !maps.Equal(s.Selector, map[string]string{"run": "other"}) || s.Ports[0].Name != "main" || s.Ports[0].TargetPort != intstr.FromInt32(8080) {
+		t.Errorf("Service %+v", s)
+	}
+	if p := c.plan(c.target(), app); !p.Empty() {
+		t.Errorf("after adopting, plans %s", resources(p))
+	}
+}
+
+func TestKeepSecrets(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	noValues := web(func(a *deployer.App) {
+		a.Secrets = map[string]deployer.Secret{"KEY": {}, "DB": {}}
+		a.Env["MODE"] = "green"
+	})
+	if _, err := c.target().Plan(t.Context(), noValues); err == nil || !strings.Contains(err.Error(), "DB, KEY") {
+		t.Errorf("nothing to keep: %v", err)
+	}
+	c.deploy(web())
+	before := c.secrets()
+	p := c.plan(c.target(), noValues)
+	if got := resources(p); got != "update Deployment/web" {
+		t.Fatal(got)
+	}
+	c.apply(p, nil)
+	after := c.secrets()
+	if len(after) != 1 || after[0].UID != before[0].UID || envOf(c.deployment())["MODE"] != "green" {
+		t.Error("changing one variable touched the Secret")
+	}
+	noValues.Secrets["NEW"] = deployer.Secret{}
+	if _, err := c.target().Plan(t.Context(), noValues); err == nil || !strings.Contains(err.Error(), "NEW") || strings.Contains(err.Error(), "KEY") {
+		t.Errorf("one missing: %v", err)
+	}
+	// One value changes, the other is kept.
+	c.deploy(web(func(a *deployer.App) {
+		a.Secrets = map[string]deployer.Secret{"KEY": deployer.NewSecret("rotated"), "DB": {}}
+	}))
+	if l := c.secrets(); len(l) != 1 || string(l[0].Data["KEY"]) != "rotated" || string(l[0].Data["DB"]) != "postgres-password" {
+		t.Errorf("%d secrets after the rotation", len(l))
+	}
+}
+
+func TestReplicas(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	count := func(n int32, app deployer.App) {
+		t.Helper()
+		c.deploy(app)
+		if got := *c.deployment().Spec.Replicas; got != n {
+			t.Errorf("%d replicas, want %d", got, n)
+		}
+	}
+	with := func(n int, letter string) deployer.App {
+		return web(image(letter), func(a *deployer.App) { a.Replicas = &n })
+	}
+	count(1, web())
+	count(3, with(3, "b"))
+	count(3, web(image("c")))
+	count(3, web(image("d"))) // still ours after being sent back once
+	c.scale(5)
+	count(5, web(image("e")))
+	count(0, with(0, "e"))
+	if s, err := c.target().Status(t.Context(), "web"); err != nil || s.State != deployer.Idle || s.Wanted != 0 {
+		t.Errorf("stopped: %+v %v", s, err)
+	}
+	count(0, web(image("f")))
+	release := c.deployment().Spec.Template.Annotations[releaseAnnotation]
+	p := c.plan(c.target(), with(2, "f"))
+	if f := field(p, "spec.replicas"); f == nil || f.Old != "0" || f.New != "2" || len(p.Changes) != 1 {
+		t.Errorf("scaling: %+v", p.Changes)
+	}
+	c.apply(p, nil)
+	if c.deployment().Spec.Template.Annotations[releaseAnnotation] != release {
+		t.Error("scaling made a new release")
+	}
+}
+
+func TestReleasesAndRollback(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	target := c.target()
+	if r, err := target.Releases(t.Context(), "web"); err != nil || len(r) != 0 {
+		t.Errorf("never deployed: %v %v", r, err)
+	}
+	if _, err := target.PlanRollback(t.Context(), "web", "x"); !errors.Is(err, deployer.ErrNoRelease) {
+		t.Errorf("never deployed: %v", err)
+	}
+	c.deploy(web())
+	leaked := c.secrets()[0].Name
+	c.deploy(web(image("b"), func(a *deployer.App) {
+		a.Port = 9090
+		a.Env = map[string]string{"MODE": "green"}
+		a.Secrets = map[string]deployer.Secret{"KEY": deployer.NewSecret("rotated-value"), "DB": {}}
+	}))
+	c.edit(func(d *appsv1.Deployment) {
+		box := &d.Spec.Template.Spec.Containers[0]
+		box.Env = append(box.Env, corev1.EnvVar{Name: "THEIRS", Value: "x"})
+	})
+	bad := func(tag string) {
+		t.Helper()
+		err := c.plan(target, web(func(a *deployer.App) {
+			a.Image = "bad:" + tag
+			a.Secrets = map[string]deployer.Secret{"KEY": {}, "DB": {}}
+		})).Apply(t.Context(), nil)
+		if !errors.Is(err, deployer.ErrUnhealthy) || !strings.Contains(err.Error(), "ImagePullBackOff") || strings.Contains(err.Error(), marker) {
+			t.Errorf("bad image: %v", err)
+		}
+	}
+	bad("1")
+	bad("2")
+	if s, err := target.Status(t.Context(), "web"); err != nil || s.State != deployer.Failing || len(s.Problems) == 0 {
+		t.Errorf("status of a bad release: %+v %v", s, err)
+	}
+
+	list, err := target.Releases(t.Context(), "web")
+	c.must(err)
+	var got []string
+	for _, r := range list {
+		got = append(got, fmt.Sprintf("%s healthy=%v current=%v rollback=%v", r.Image[:min(20, len(r.Image))], r.Healthy, r.Current, r.NoRollback == ""))
+	}
+	want := []string{
+		"bad:2 healthy=false current=true rollback=true",
+		"bad:1 healthy=false current=false rollback=true",
+		"example.com/web@sha2 healthy=false current=false rollback=false", // the outside edit; replaced before it was recorded as healthy
+		"example.com/web@sha2 healthy=true current=false rollback=true",
+		"example.com/web@sha2 healthy=true current=false rollback=true",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("releases\n%s", strings.Join(got, "\n"))
+	}
+	if _, err := target.PlanRollback(t.Context(), "web", list[2].ID); !errors.Is(err, deployer.ErrNoRelease) || !strings.Contains(err.Error(), "outside") {
+		t.Errorf("rolling back to an outside edit: %v", err)
+	}
+	if _, err := target.PlanRollback(t.Context(), "web", "nope"); !errors.Is(err, deployer.ErrNoRelease) {
+		t.Errorf("unknown release: %v", err)
+	}
+
+	first := list[4]
+	c.must(c.kube.CoreV1().Pods(c.ns).DeleteCollection(t.Context(), metav1.DeleteOptions{}, metav1.ListOptions{}))
+	c.apply(target.PlanRollback(t.Context(), "web", first.ID))
+	d := c.deployment()
+	env := envOf(d)
+	if d.Spec.Template.Spec.Containers[0].Image != web().Image || env["MODE"] != "blue" || env["OLD"] != "1" || env["PORT"] != "8080" || env["THEIRS"] != "x" {
+		t.Errorf("rolled back to %s %v", d.Spec.Template.Spec.Containers[0].Image, env)
+	}
+	if p := c.service().Spec.Ports; len(p) != 1 || p[0].Port != 8080 {
+		t.Errorf("Service ports %+v", p)
+	}
+	s := c.secrets()
+	if len(s) != 1 || s[0].Name == leaked || string(s[0].Data["KEY"]) != "rotated-value" || env["KEY"] != "secret:"+s[0].Name {
+		t.Errorf("rollback did not use today's secrets: %v", env)
+	}
+	list, err = target.Releases(t.Context(), "web")
+	c.must(err)
+	if len(list) != 6 || !list[0].Current || list[0].ID == first.ID || list[0].Image != first.Image || !list[0].Healthy {
+		t.Errorf("after the rollback: %+v", list[0])
+	}
+	// The rolled back state is what the original app describes, apart from the secret.
+	if p := c.plan(target, web(func(a *deployer.App) { a.Secrets = map[string]deployer.Secret{"KEY": {}, "DB": {}} })); !p.Empty() {
+		t.Errorf("the original app then plans %+v", p.Changes)
+	}
+
+	// A release that needs a secret which is gone cannot come back.
+	c.deploy(web(image("c"), func(a *deployer.App) { a.Secrets = nil }))
+	if _, err := target.PlanRollback(t.Context(), "web", first.ID); !errors.Is(err, deployer.ErrNoRelease) || !strings.Contains(err.Error(), "DB, KEY") {
+		t.Errorf("secrets are gone: %v", err)
+	}
+}
+
+func TestDestroy(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	target := c.target()
+	if p, err := target.PlanDestroy(t.Context(), "web"); err != nil || !p.Empty() {
+		t.Errorf("nothing there: %v", err)
+	}
+	c.deploy(web())
+	p, err := target.PlanDestroy(t.Context(), "web")
+	c.must(err)
+	if got := resources(p); got != "delete Service/web, delete Deployment/web, delete Secret" {
+		t.Fatal(got)
+	}
+	c.apply(p, nil)
+	if s, err := target.Status(t.Context(), "web"); err != nil || s.State != deployer.Absent {
+		t.Errorf("%+v %v", s, err)
+	}
+	if n := len(c.secrets()); n != 0 {
+		t.Errorf("%d secrets left", n)
+	}
+	// Someone else's Service next to our worker stays.
+	c.deploy(web(func(a *deployer.App) { a.Port, a.HealthPath = 0, "" }))
+	_, err = c.kube.CoreV1().Services(c.ns).Create(t.Context(), &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "web"}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}}}, metav1.CreateOptions{})
+	c.must(err)
+	p, err = target.PlanDestroy(t.Context(), "web")
+	c.must(err)
+	if got := resources(p); got != "delete Deployment/web, delete Secret" || len(p.Warnings) != 1 {
+		t.Errorf("%s %q", got, p.Warnings)
+	}
+	c.apply(p, nil)
+	c.service()
+}
+
+func TestGitOps(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	for name, tc := range map[string]struct {
+		labels, annotations map[string]string
+		manager             string
+		want                string // empty: not managed by GitOps
+	}{
+		"argo annotation":      {annotations: map[string]string{"argocd.argoproj.io/tracking-id": "shop:apps/Deployment:default/web"}, want: `Argo CD application "shop"`},
+		"argo own label":       {labels: map[string]string{"argocd.argoproj.io/instance": "shop"}, want: `Argo CD application "shop"`},
+		"argo standard label":  {labels: map[string]string{"app.kubernetes.io/instance": "shop"}, manager: "argocd-controller", want: `Argo CD application "shop"`},
+		"flux kustomization":   {labels: map[string]string{"kustomize.toolkit.fluxcd.io/name": "apps", "kustomize.toolkit.fluxcd.io/namespace": "flux-system"}, want: `Flux Kustomization "flux-system/apps"`},
+		"flux helm release":    {labels: map[string]string{"helm.toolkit.fluxcd.io/name": "shop", "helm.toolkit.fluxcd.io/namespace": "default"}, want: `Flux HelmRelease "default/shop"`},
+		"plain helm, not argo": {labels: map[string]string{"app.kubernetes.io/instance": "shop"}, manager: "helm"},
+	} {
+		c.apply(c.target().PlanDestroy(t.Context(), "web"))
+		c.deploy(web())
+		release := c.deployment().Spec.Template.Annotations[releaseAnnotation]
+		d := c.deployment()
+		for k, v := range tc.labels {
+			d.Labels[k] = v
+		}
+		for k, v := range tc.annotations {
+			d.Annotations[k] = v
+		}
+		d.ResourceVersion = ""
+		_, err := c.kube.AppsV1().Deployments(c.ns).Update(t.Context(), d, metav1.UpdateOptions{FieldManager: tc.manager})
+		c.must(err)
+
+		target := c.target(adopt)
+		_, plan := target.Plan(t.Context(), web(image("b")))
+		_, rollback := target.PlanRollback(t.Context(), "web", release)
+		_, destroy := target.PlanDestroy(t.Context(), "web")
+		for op, err := range map[string]error{"Plan": plan, "PlanRollback": rollback, "PlanDestroy": destroy} {
+			if tc.want == "" && err != nil || tc.want != "" && (!errors.Is(err, deployer.ErrNotOwned) || !strings.Contains(err.Error(), tc.want)) {
+				t.Errorf("%s: %s: %v", name, op, err)
+			}
+		}
+		if s, err := target.Status(t.Context(), "web"); err != nil || s.State == deployer.Absent || s.Release != release {
+			t.Errorf("%s: Status: %+v %v", name, s, err)
+		}
+		if r, err := target.Releases(t.Context(), "web"); err != nil || len(r) == 0 || strings.Contains(r[0].NoRollback, tc.want) != true {
+			t.Errorf("%s: Releases: %+v %v", name, r, err)
+		}
+	}
+
+	// A Deployment that was never ours, with containers we know nothing about, can still be looked at.
+	c.apply(c.target().PlanDestroy(t.Context(), "web"))
+	c.foreign(map[string]string{"kustomize.toolkit.fluxcd.io/name": "apps", "kustomize.toolkit.fluxcd.io/namespace": "flux-system"})
+	c.edit(func(d *appsv1.Deployment) {
+		d.Spec.Template.Spec.Containers = append(d.Spec.Template.Spec.Containers, corev1.Container{Name: "sidecar", Image: "sidecar"})
+	})
+	if s, err := c.target().Status(t.Context(), "web"); err != nil || s.Image != "nginx:1" || s.Wanted != 3 {
+		t.Errorf("Status: %+v %v", s, err)
+	}
+	if _, err := c.target().Releases(t.Context(), "web"); err != nil {
+		t.Errorf("Releases: %v", err)
+	}
+	for _, err := range c.target().Logs(t.Context(), "web", deployer.LogOptions{}) {
+		t.Errorf("Logs: %v", err)
+	}
+	if _, err := c.target(adopt).Plan(t.Context(), web()); !errors.Is(err, deployer.ErrNotOwned) || !strings.Contains(err.Error(), "Flux") {
+		t.Errorf("Plan: %v", err)
+	}
+
+	// The Service counts too, even when the Deployment is ours or absent.
+	s := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "web", Annotations: map[string]string{"argocd.argoproj.io/tracking-id": "shop:/Service:default/web"}}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}}}
+	c.must(c.kube.AppsV1().Deployments(c.ns).Delete(t.Context(), "web", metav1.DeleteOptions{}))
+	_, err := c.kube.CoreV1().Services(c.ns).Create(t.Context(), s, metav1.CreateOptions{})
+	c.must(err)
+	if _, err := c.target(adopt).Plan(t.Context(), web()); !errors.Is(err, deployer.ErrNotOwned) || !strings.Contains(err.Error(), "shop") {
+		t.Errorf("Plan with their Service: %v", err)
+	}
+}
+
+// TestNoSecretInOutput puts one marker in every secret input and searches everything the target says.
+func TestNoSecretInOutput(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	var out strings.Builder
+	show := func(v any, err error) {
+		if p, ok := v.(*deployer.Plan); ok && p != nil {
+			v = []any{p.Changes, p.Warnings}
+		}
+		b, _ := json.Marshal(v)
+		fmt.Fprintf(&out, "%+v\n%s\n%v\n%+v\n", v, b, err, err)
+	}
+	target := c.target(func(cfg *Config) {
+		cfg.DeploymentPatch = json.RawMessage(`{"metadata":{"annotations":{"x":"` + marker + `"}},"spec":{"template":{"spec":{"containers":[{"name":"web","args":["--key=` + marker + `"],"env":[{"name":"PATCHED","value":"` + marker + `"}]}]}}}}`)
+	})
+	run := func(p *deployer.Plan, err error) {
+		show(p, err)
+		if err == nil {
+			err = p.Apply(t.Context(), func(e deployer.Event) { show(e, nil) })
+			show(nil, err)
+		}
+	}
+	run(target.Plan(t.Context(), web()))
+	first := c.deployment().Spec.Template.Annotations[releaseAnnotation]
+	c.edit(func(d *appsv1.Deployment) {
+		box := &d.Spec.Template.Spec.Containers[0]
+		box.Env = append(box.Env, corev1.EnvVar{Name: "THEIRS", Value: marker})
+		box.Command = []string{"sh", marker}
+	})
+	// KEY moves from secret to plain and back, DB is rotated to the marker.
+	run(target.Plan(t.Context(), web(func(a *deployer.App) { a.Secrets = map[string]deployer.Secret{"DB": deployer.NewSecret(marker)} })))
+	run(target.Plan(t.Context(), web(func(a *deployer.App) { a.Image = "bad:1"; a.Secrets["DB"] = deployer.NewSecret(marker) })))
+	show(target.Status(t.Context(), "web"))
+	show(target.Releases(t.Context(), "web"))
+	run(target.PlanRollback(t.Context(), "web", first))
+	// Errors in which the API server or the patch library repeats its input.
+	broken := c.target(func(cfg *Config) {
+		cfg.DeploymentPatch = json.RawMessage(`{"spec":{"template":{"spec":{"containers":[{"name":"web","env":[{"value":"` + marker + `"}]}]}}}}`)
+	})
+	_, err := broken.Plan(t.Context(), web())
+	show(nil, err)
+	_, err = target.Plan(t.Context(), web(func(a *deployer.App) { a.Env["BAD"] = "x"; a.Image = " " + marker }))
+	show(nil, err)
+	c.must(c.kube.CoreV1().Pods(c.ns).DeleteCollection(t.Context(), metav1.DeleteOptions{}, metav1.ListOptions{}))
+	run(target.PlanDestroy(t.Context(), "web"))
+
+	text := out.String()
+	for _, secret := range []string{marker, base64.StdEncoding.EncodeToString([]byte(marker)), "postgres-password"} {
+		if i := strings.Index(text, secret); i >= 0 {
+			t.Errorf("%s leaked: ...%s...", secret, text[max(0, i-300):min(len(text), i+50)])
+		}
+	}
+	for _, want := range []string{"ImagePullBackOff", "Deployment/web", "[secret]", "example.com/web"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the output has no %s, so this test checks too little", want)
+		}
+	}
+}
+
+func TestCancelStopsWaiting(t *testing.T) {
+	c := newCluster(t) // no controllers, so nothing ever becomes healthy
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	p := c.plan(c.target(), web())
+	err := p.Apply(ctx, nil)
+	var failed *deployer.ApplyError
+	if !errors.As(err, &failed) || !errors.Is(err, context.DeadlineExceeded) || len(failed.Done) != 3 {
+		t.Fatalf("%v", err)
+	}
+	c.controllers()
+	again := c.plan(c.target(), web())
+	if !again.Empty() {
+		t.Errorf("re-attaching plans %s", resources(again))
+	}
+	c.apply(again, nil)
+	list, err := c.target().Releases(t.Context(), "web")
+	if err != nil || len(list) != 1 || !list[0].Healthy {
+		t.Errorf("%+v %v", list, err)
+	}
+}
+
+func TestDiffPath(t *testing.T) {
+	if got := diffPath(`.spec.template.spec.containers[name="web"].env[name="A.B"].value`); got != "spec.template.spec.containers[web].env[A.B].value" {
+		t.Error(got)
+	}
+	if got := diffPath(`.spec.ports[port=80,protocol="TCP"].targetPort`); got != "spec.ports" {
+		t.Error(got)
+	}
+}

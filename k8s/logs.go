@@ -68,7 +68,7 @@ func (t *Target) tail(ctx context.Context, p *corev1.Pod) string {
 		if c.Ready || c.State.Running == nil && c.State.Terminated == nil && c.LastTerminationState.Terminated == nil {
 			continue
 		}
-		params := map[string]string{"tailLines": "10", "limitBytes": strconv.Itoa(16 << 10)}
+		params := map[string]string{"tailLines": "20", "limitBytes": strconv.Itoa(16 << 10)}
 		if c.State.Waiting != nil {
 			params["previous"] = "true"
 		}
