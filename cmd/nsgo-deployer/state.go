@@ -19,6 +19,7 @@ import (
 type app struct {
 	cx       *core.Scope
 	backend  backend
+	secrets  core.Secrets
 	projects *core.Signal[[]*project]
 	selected *core.Signal[string]       // a session's id, or a project's
 	noStore  *core.Signal[bool]         // the system keeps no secrets
@@ -109,9 +110,9 @@ func (s *session) applying() bool {
 	return v.model != nil && v.model.Applying()
 }
 
-func newApp(cx *core.Scope, b backend) *app {
+func newApp(cx *core.Scope, b backend, secrets core.Secrets) *app {
 	a := &app{
-		cx: cx, backend: b, memory: map[string]deployer.Secret{},
+		cx: cx, backend: b, secrets: secrets, memory: map[string]deployer.Secret{},
 		keptStored:  core.NewPersisted(cx, "answers", kept{}, core.PersistOptions{}),
 		filesStored: core.NewPersisted[[]string](cx, "projects", nil, core.PersistOptions{}),
 		lastStored:  core.NewPersisted(cx, "selected", "", core.PersistOptions{}),
@@ -185,7 +186,7 @@ func (a *app) remove(p *project) {
 	}
 	list := slices.DeleteFunc(slices.Clone(a.projects.GetUntracked()), func(q *project) bool { return q == p })
 	a.setProjects(list)
-	if strings.HasPrefix(a.selected.GetUntracked(), p.file) {
+	if file, _, _ := strings.Cut(a.selected.GetUntracked(), "\n"); file == p.file {
 		a.setSelected("")
 	}
 }
@@ -315,6 +316,10 @@ func (a *app) loaded(p *project, targets []target, err error) {
 		}
 	}
 	p.state.Set(projectState{read: true, err: err, sessions: sessions})
+	// A selected target that left the file gives way to its project.
+	if id := a.selected.GetUntracked(); strings.HasPrefix(id, p.file+"\n") && !slices.ContainsFunc(sessions, func(s *session) bool { return s.id() == id }) {
+		a.setSelected(p.id())
+	}
 	a.follow()
 }
 
@@ -353,7 +358,7 @@ func (s *session) connect() {
 			look = append(look, n)
 		}
 	}
-	cx, store := s.cx, a.cx.Secrets()
+	cx, store := s.cx, a.secrets
 	go func() {
 		saved, missing := map[string]bool{}, false
 		for account := range with.Secrets {
@@ -424,7 +429,7 @@ func (s *session) ask() {
 	if back.phase == asking {
 		return
 	}
-	store, memory := s.a.cx.Secrets(), map[string]bool{}
+	store, memory := s.a.secrets, map[string]bool{}
 	for _, n := range s.target.Needs {
 		if _, ok := s.a.memory[s.memoryKey(n)]; ok {
 			memory[n.Account] = true
@@ -458,7 +463,7 @@ func (s *session) forget(n need) {
 	if n.Kind == needAppSecret {
 		return
 	}
-	cx, store := s.cx, s.a.cx.Secrets()
+	cx, store := s.cx, s.a.secrets
 	go func() {
 		if err := store.Delete(n.Account); err != nil && !errors.Is(err, core.ErrSecretsUnavailable) {
 			cx.Post(func() { s.show(sessionView{phase: broken, err: storeError{err}}) })
@@ -473,7 +478,7 @@ func (s *session) save(typed map[string]string, kubeconfig string) {
 		a.kept.Kubeconfigs[s.id()] = kubeconfig
 		a.keep()
 	}
-	cx, store := s.cx, a.cx.Secrets()
+	cx, store := s.cx, a.secrets
 	s.show(sessionView{phase: connecting})
 	values := map[need]string{}
 	for _, n := range s.target.Needs {

@@ -8,13 +8,13 @@ import (
 )
 
 func main() {
-	nsgo.Run(func(cx *core.Scope) { run(cx, platforms()) }, nsgo.WindowSize(1040, 700), nsgo.WindowConstraints(core.WindowConstraints{MinWidth: 720, MinHeight: 480}))
+	nsgo.Run(func(cx *core.Scope) { run(cx, platforms(), cx.Secrets()) }, nsgo.WindowSize(1040, 700), nsgo.WindowConstraints(core.WindowConstraints{MinWidth: 720, MinHeight: 480}))
 }
 
-// run starts the app on b in the app's own scope.
-func run(cx *core.Scope, b backend) {
+// run starts the app in the app's own scope, with the credentials in secrets.
+func run(cx *core.Scope, b backend, secrets core.Secrets) {
 	cx.SetTheme(theme())
-	a := newApp(cx, b)
+	a := newApp(cx, b, secrets)
 	desktop.OnOpenFiles(cx, func(paths []string) { a.add(paths...) })
 	// Quitting would stop an apply half way, so the user is asked first unless the system insists.
 	desktop.OnQuitRequest(cx, func(q *desktop.QuitRequest) {
