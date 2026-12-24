@@ -161,8 +161,11 @@ func (f *File) Open(name string, creds Credentials) (deployer.Target, deployer.A
 	return target, f.app(t, creds), nil
 }
 
-// Destination says in words where the target deploys to, for a person to check before confirming a plan.
-func (t Target) Destination() string {
+// Destination says in words where opened, which Open returned for this target, deploys to. It is for a person to check before confirming a plan. A Kubernetes target answers for itself, because the file may leave the cluster to whatever context is current. With a nil opened the text says only what the file says, which is not enough to confirm a plan for Kubernetes.
+func (t Target) Destination(opened deployer.Target) string {
+	if k, ok := opened.(*k8s.Target); ok {
+		return k.Destination()
+	}
 	switch {
 	case t.K8s != nil:
 		context, namespace := "the current Kubernetes context", "its default namespace"

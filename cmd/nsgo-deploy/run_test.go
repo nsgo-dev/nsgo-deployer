@@ -53,8 +53,10 @@ func (f *fakeTarget) Logs(_ context.Context, _ string, o deployer.LogOptions) it
 
 type fakeProject struct{ t *fakeTarget }
 
-func (p fakeProject) Targets() []string              { return []string{"prod", "staging"} }
-func (p fakeProject) Destination(name string) string { return "the " + name + " place" }
+func (p fakeProject) Targets() []string { return []string{"prod", "staging"} }
+func (p fakeProject) Destination(name string, _ deployer.Target) string {
+	return "the " + name + " place"
+}
 func (p fakeProject) Open(name string) (deployer.Target, deployer.App, error) {
 	if name != "prod" {
 		return nil, deployer.App{}, errors.New("no target " + name)

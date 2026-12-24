@@ -54,7 +54,9 @@ func load(path string) (file, error) {
 
 func (f file) Targets() []string { return f.TargetNames() }
 
-func (f file) Destination(name string) string { return f.File.Targets[name].Destination() }
+func (f file) Destination(name string, opened deployer.Target) string {
+	return f.File.Targets[name].Destination(opened)
+}
 
 func (f file) Open(name string) (deployer.Target, deployer.App, error) {
 	creds := project.Credentials{Secret: os.LookupEnv, SSHHost: os.Getenv("DEPLOY_SSH_HOST"), RegistryServer: os.Getenv("REGISTRY_SERVER")}
