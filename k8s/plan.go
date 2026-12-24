@@ -39,7 +39,8 @@ type live struct {
 	current   *corev1.Secret   // the Secret in use, nil if there is none
 }
 
-func (t *Target) read(ctx context.Context, app string) (*live, error) {
+// read refuses objects that are not ours to change. A Service we neither need nor own is not looked at.
+func (t *Target) read(ctx context.Context, app string, needService, adopt bool) (*live, error) {
 	l := &live{container: app}
 	var err error
 	if l.deployment, err = t.get(ctx, deployments, app); err != nil {
@@ -47,6 +48,14 @@ func (t *Target) read(ctx context.Context, app string) (*live, error) {
 	}
 	if l.service, err = t.get(ctx, services, app); err != nil {
 		return nil, err
+	}
+	if err := refuse(l.deployment, app, adopt); err != nil {
+		return nil, err
+	}
+	if l.service != nil && (needService || isOurs(l.service, app)) {
+		if err := refuse(l.service, app, adopt); err != nil {
+			return nil, err
+		}
 	}
 	if l.secrets, err = t.ownSecrets(ctx, app); err != nil {
 		return nil, err
@@ -211,7 +220,7 @@ func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, er
 }
 
 func (t *Target) plan(ctx context.Context, app deployer.App, given []string) (*deployer.Plan, error) {
-	l, err := t.readChecked(ctx, app.Name, app.Port != 0, t.cfg.Adopt)
+	l, err := t.read(ctx, app.Name, app.Port != 0, t.cfg.Adopt)
 	if err != nil {
 		return nil, err
 	}
@@ -268,7 +277,7 @@ func (t *Target) PlanRollback(ctx context.Context, app, release string) (*deploy
 	if err := deployer.ValidateName(app); err != nil {
 		return nil, err
 	}
-	l, err := t.readChecked(ctx, app, false, false)
+	l, err := t.read(ctx, app, false, false)
 	if err != nil {
 		return nil, t.redactor(nil).Error(err)
 	}
@@ -312,7 +321,7 @@ func (t *Target) PlanRollback(ctx context.Context, app, release string) (*deploy
 		port = int(p)
 	}
 	if port != 0 {
-		// The Service was not needed until the port was known, so it has not been checked.
+		// Whether the Service is needed was not known when it was read.
 		if err := refuse(l.service, app, false); err != nil {
 			return nil, err
 		}
@@ -325,21 +334,6 @@ func (t *Target) PlanRollback(ctx context.Context, app, release string) (*deploy
 		return nil, red.Error(err)
 	}
 	return t.finish(ctx, l, w, nil)
-}
-
-// readChecked reads the live state and refuses objects that are not ours to change. A Service we neither need nor own is not looked at.
-func (t *Target) readChecked(ctx context.Context, app string, needService, adopt bool) (*live, error) {
-	l, err := t.read(ctx, app)
-	if err != nil {
-		return nil, err
-	}
-	if err := refuse(l.deployment, app, adopt); err != nil {
-		return nil, err
-	}
-	if l.service != nil && !needService && !isOurs(l.service, app) {
-		return l, nil
-	}
-	return l, refuse(l.service, app, adopt)
 }
 
 // secretFor names the Secret that holds data: an existing one if its content is the same, so an unchanged app plans no change and an interrupted deploy is picked up again.
@@ -771,7 +765,7 @@ func (t *Target) preview(ctx context.Context, o *object) (*unstructured.Unstruct
 		return t.of(o.kind).Apply(ctx, o.name, onto(o, o.live, false), metav1.ApplyOptions{DryRun: []string{metav1.DryRunAll}, FieldManager: fieldManager, Force: true})
 	}
 	// The object was created and never converted to apply ownership, because that deploy was interrupted. Apply does the conversion first, which a dry run cannot. Replacing the object shows the same result.
-	doc = onto(o, o.live, true)
+	doc = onto(o, o.live, false)
 	if o.keepReplicas {
 		if n, ok, _ := unstructured.NestedInt64(o.live.Object, "spec", "replicas"); ok {
 			if err := unstructured.SetNestedField(doc.Object, n, "spec", "replicas"); err != nil {

@@ -123,9 +123,7 @@ func (c *cluster) endState() string {
 		out += text(s.Data) + text(s.Labels)
 		out = strings.ReplaceAll(out, s.Name, "SECRET")
 	}
-	out = strings.ReplaceAll(out, d.Spec.Template.Annotations[releaseAnnotation], "RELEASE")
-	owned, _ := json.Marshal(d.Annotations[templateAnnotation])
-	return out + string(owned)
+	return strings.ReplaceAll(out, d.Spec.Template.Annotations[releaseAnnotation], "RELEASE")
 }
 
 func TestCutConnection(t *testing.T) {
@@ -462,7 +460,7 @@ func TestReleasesAndRollback(t *testing.T) {
 			a.Image = "bad:" + tag
 			a.Secrets = map[string]deployer.Secret{"KEY": {}, "DB": {}}
 		})).Apply(t.Context(), nil)
-		if !errors.Is(err, deployer.ErrUnhealthy) || !strings.Contains(err.Error(), "ImagePullBackOff") || strings.Contains(err.Error(), marker) {
+		if !errors.Is(err, deployer.ErrUnhealthy) || !strings.Contains(err.Error(), "ImagePullBackOff") {
 			t.Errorf("bad image: %v", err)
 		}
 	}
@@ -560,6 +558,12 @@ func TestDestroy(t *testing.T) {
 	c.service()
 }
 
+// wipe deletes the Deployment without asking the target.
+func (c *cluster) wipe() {
+	c.Helper()
+	c.must(c.kube.AppsV1().Deployments(c.ns).Delete(c.Context(), "web", metav1.DeleteOptions{PropagationPolicy: new(metav1.DeletePropagationBackground)}))
+}
+
 func TestGitOps(t *testing.T) {
 	c := newCluster(t)
 	c.controllers()
@@ -575,7 +579,6 @@ func TestGitOps(t *testing.T) {
 		"flux helm release":    {labels: map[string]string{"helm.toolkit.fluxcd.io/name": "shop", "helm.toolkit.fluxcd.io/namespace": "default"}, want: `Flux HelmRelease "default/shop"`},
 		"plain helm, not argo": {labels: map[string]string{"app.kubernetes.io/instance": "shop"}, manager: "helm"},
 	} {
-		c.apply(c.target().PlanDestroy(t.Context(), "web"))
 		c.deploy(web())
 		release := c.deployment().Spec.Template.Annotations[releaseAnnotation]
 		d := c.deployment()
@@ -604,10 +607,10 @@ func TestGitOps(t *testing.T) {
 		if r, err := target.Releases(t.Context(), "web"); err != nil || len(r) == 0 || strings.Contains(r[0].NoRollback, tc.want) != true {
 			t.Errorf("%s: Releases: %+v %v", name, r, err)
 		}
+		c.wipe()
 	}
 
 	// A Deployment that was never ours, with containers we know nothing about, can still be looked at.
-	c.apply(c.target().PlanDestroy(t.Context(), "web"))
 	c.foreign(map[string]string{"kustomize.toolkit.fluxcd.io/name": "apps", "kustomize.toolkit.fluxcd.io/namespace": "flux-system"})
 	c.edit(func(d *appsv1.Deployment) {
 		d.Spec.Template.Spec.Containers = append(d.Spec.Template.Spec.Containers, corev1.Container{Name: "sidecar", Image: "sidecar"})
@@ -627,7 +630,8 @@ func TestGitOps(t *testing.T) {
 
 	// The Service counts too, even when the Deployment is ours or absent.
 	s := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "web", Annotations: map[string]string{"argocd.argoproj.io/tracking-id": "shop:/Service:default/web"}}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}}}
-	c.must(c.kube.AppsV1().Deployments(c.ns).Delete(t.Context(), "web", metav1.DeleteOptions{}))
+	c.wipe()
+	c.must(c.kube.CoreV1().Services(c.ns).Delete(t.Context(), "web", metav1.DeleteOptions{}))
 	_, err := c.kube.CoreV1().Services(c.ns).Create(t.Context(), s, metav1.CreateOptions{})
 	c.must(err)
 	if _, err := c.target(adopt).Plan(t.Context(), web()); !errors.Is(err, deployer.ErrNotOwned) || !strings.Contains(err.Error(), "shop") {

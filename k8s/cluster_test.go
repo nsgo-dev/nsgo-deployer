@@ -86,6 +86,7 @@ func (c *cluster) target(edit ...func(*Config)) *Target {
 	}
 	t, err := New(cfg)
 	c.must(err)
+	t.poll, t.grace = 50*time.Millisecond, 500*time.Millisecond
 	return t
 }
 

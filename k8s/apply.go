@@ -24,12 +24,6 @@ import (
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
 
-const (
-	pollEvery = time.Second
-	// grace is how long a container may be in trouble before the release counts as failed. One failed pull or crash often fixes itself.
-	grace = 15 * time.Second
-)
-
 // rollout carries out a plan.
 type rollout struct {
 	t       *Target
@@ -329,11 +323,11 @@ func (t *Target) unused(ctx context.Context, secret, app string) error {
 	return nil
 }
 
-func pause(ctx context.Context) error {
+func (t *Target) pause(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-time.After(pollEvery):
+	case <-time.After(t.poll):
 		return nil
 	}
 }
@@ -378,7 +372,7 @@ func (r *rollout) waitHealthy(ctx context.Context, emit func(deployer.Event)) er
 			if since[id].IsZero() {
 				since[id] = time.Now()
 			}
-			return time.Since(since[id]) >= grace
+			return time.Since(since[id]) >= r.t.grace
 		}
 		if c := condition(&d, appsv1.DeploymentReplicaFailure); observed && c.Status == corev1.ConditionTrue {
 			note = c.Message
@@ -415,7 +409,7 @@ func (r *rollout) waitHealthy(ctx context.Context, emit func(deployer.Event)) er
 			said = note
 			emit(deployer.Event{Change: -1, Message: note})
 		}
-		if err := pause(ctx); err != nil {
+		if err := r.t.pause(ctx); err != nil {
 			return err
 		}
 	}
@@ -452,7 +446,7 @@ func (r *rollout) waitGone(ctx context.Context, emit func(deployer.Event)) error
 			said = len(left)
 			emit(deployer.Event{Change: -1, Message: fmt.Sprintf("waiting for %d pods to stop", said)})
 		}
-		if err := pause(ctx); err != nil {
+		if err := r.t.pause(ctx); err != nil {
 			return err
 		}
 	}

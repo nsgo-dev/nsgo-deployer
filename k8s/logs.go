@@ -246,7 +246,7 @@ func (t *Target) follow(ctx context.Context, app string, since time.Time, yield 
 	open := map[types.UID]bool{}
 	last := map[types.UID]time.Time{} // of the lines passed on, to continue after a restart
 	release := ""
-	poll := time.NewTicker(pollEvery)
+	poll := time.NewTicker(t.poll)
 	defer poll.Stop()
 	for {
 		d, err := t.deployment(ctx, app)

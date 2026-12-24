@@ -13,6 +13,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -69,6 +70,10 @@ type Target struct {
 	client    dynamic.Interface
 	core      *rest.RESTClient // only for logs, which are not objects
 	private   []string         // credentials from the configuration, removed from all output
+
+	poll time.Duration
+	// grace is how long a container may be in trouble before the release counts as failed. One failed pull or crash often fixes itself.
+	grace time.Duration
 }
 
 var _ deployer.Target = (*Target)(nil)
@@ -83,7 +88,7 @@ func New(cfg Config) (*Target, error) {
 			return nil, fmt.Errorf("%s %q: %w", name, q, err)
 		}
 	}
-	t := &Target{cfg: cfg}
+	t := &Target{cfg: cfg, poll: time.Second, grace: 15 * time.Second}
 	if len(cfg.DeploymentPatch) > 0 {
 		var patch any
 		if err := json.Unmarshal(cfg.DeploymentPatch, &patch); err != nil {
