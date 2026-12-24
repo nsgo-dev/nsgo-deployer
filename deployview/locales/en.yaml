@@ -58,7 +58,6 @@ drift:
   message: "Changed outside"
   description: A mark on a field whose live value someone changed without this app.
 showNative: "Show the native object of {resource}"
-native: "Native object"
 copy: "Copy"
 apply: "Apply {count, plural, one {{count} change} other {{count} changes}}"
 typeName: "Type {app} to confirm"

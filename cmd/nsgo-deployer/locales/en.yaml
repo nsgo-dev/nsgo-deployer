@@ -45,9 +45,14 @@ accountToken: "Account token"
 registryPassword:
   message: "Password for {account}"
   description: The account is a user at an image registry, such as acme@ghcr.io.
-either:
-  message: "One is enough"
-  description: In place of a credential, where any one of several signs in.
+orPassword:
+  message: "Or a password"
+  description: In place of the private key; either of the two signs in.
+orPrivateKey: "Or a private key"
+orAccountToken:
+  message: "Or an account token"
+  description: In place of Railway's project token; either of the two signs in.
+orProjectToken: "Or a project token"
 destinationChanged: "This target now deploys somewhere else"
 password: "Password"
 passphrase: "Key passphrase"

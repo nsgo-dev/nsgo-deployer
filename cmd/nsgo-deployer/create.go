@@ -214,7 +214,7 @@ func (v *view) projectFields(f *projectForm) core.Node {
 				}
 				return core.View{Style: core.Style{Gap: 8}, Children: rows}
 			})),
-		v.formRow(m.Folder(), v.chosen(f.folder.Get, "folder"), ui.Button{Text: m.Choose(), Variant: ui.ButtonSecondary, TestID: "choose-folder", OnPress: func() {
+		v.formRow(m.Folder(), v.chosen(func() string { return printable.Text(f.folder.Get(), "") }, "", "folder"), ui.Button{Text: m.Choose(), Variant: ui.ButtonSecondary, TestID: "choose-folder", OnPress: func() {
 			a.cx.PickDirectories(core.PickDirectoriesOptions{Title: m.Folder(), Write: true}, func(dirs []core.Directory, err error) {
 				if err != nil {
 					f.err.Set(err)

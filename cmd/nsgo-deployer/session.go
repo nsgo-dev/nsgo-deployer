@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"io"
 	"io/fs"
@@ -223,8 +224,14 @@ func (c credentials) Render(cx *core.Scope) core.Node {
 			hint = m.Saved()
 		case n.Kind == needAppSecret:
 			hint = m.Unchanged()
-		case n.Or:
-			hint = m.Either()
+		case n.Kind == needKeyFile && n.Or:
+			hint = m.OrPassword()
+		case n.Kind == needPassword && n.Or:
+			hint = m.OrPrivateKey()
+		case n.Kind == needProjectToken && n.Or:
+			hint = m.OrAccountToken()
+		case n.Kind == needAccountToken && n.Or:
+			hint = m.OrProjectToken()
 		case n.Optional:
 			hint = m.Optional()
 		}
@@ -245,20 +252,20 @@ func (c credentials) Render(cx *core.Scope) core.Node {
 		case needKeyFile:
 			title = m.PrivateKey()
 		}
-		var forget core.Node = core.View{}
+		var forget []core.Node
 		if saved {
-			forget = ui.IconButton{Icon: lucide.X, Label: m.Clear(), Size: 24, OnPress: func() { s.forget(n) }, TestID: "clear-" + n.Account}
+			forget = []core.Node{ui.IconButton{Icon: lucide.X, Label: m.Clear(), Size: 24, OnPress: func() { s.forget(n) }, TestID: "clear-" + n.Account}}
 		}
 		var field core.Node
 		if n.Kind == needKeyFile {
-			field = v.keyFileRow(cx, title, hint, n, sig, forget)
+			field = v.keyFileRow(cx, title, hint, n, sig, forget...)
 		} else {
-			field = v.formRow(title, ui.Input{Value: sig.Get, OnChange: sig.Set, Masked: true, Placeholder: hint, Label: title, NoAutoCorrect: true, AutoCapitalize: core.AutoCapitalizeNone, TestID: "need-" + n.Account,
+			field = v.formRow(title, append([]core.Node{ui.Input{Value: sig.Get, OnChange: sig.Set, Masked: true, Placeholder: hint, Label: title, NoAutoCorrect: true, AutoCapitalize: core.AutoCapitalizeNone, TestID: "need-" + n.Account,
 				OnSubmit: func(string) {
 					if !core.Untracked(cx, missing) {
 						connect()
 					}
-				}, Style: grow}, forget)
+				}, Style: grow}}, forget...)...)
 		}
 		if n.Kind == needAppSecret {
 			app = append(app, field)
@@ -298,20 +305,20 @@ func (v *view) formRow(title string, controls ...core.Node) core.Node {
 	return row(12, append([]core.Node{label}, controls...)...)
 }
 
-// chosen is what a row whose value comes from a dialog shows in place of a field.
-func (v *view) chosen(text func() string, testID string) core.Node {
-	return core.Text{ContentFunc: text, MaxLines: 1, TestID: testID, Style: ui.TypeBody.Merge(grow), StyleFunc: ui.Colored(v.colors.Text)}
+// chosen is what a row whose value comes from a dialog shows in place of a field: the value, or a hint while there is none.
+func (v *view) chosen(value func() string, hint, testID string) core.Node {
+	return core.Text{ContentFunc: func() string { return cmp.Or(value(), hint) }, MaxLines: 1, EllipsizeMode: core.EllipsizeMiddle, TestID: testID, Style: ui.TypeBody.Merge(grow), StyleFunc: func() core.Style {
+		if value() == "" {
+			return core.Style{Color: v.colors.Faint()}
+		}
+		return core.Style{Color: v.colors.Text()}
+	}}
 }
 
 func (v *view) kubeconfigRow(path *core.Signal[string]) core.Node {
 	m := v.msgs
 	return v.formRow(m.Kubeconfig(),
-		v.chosen(func() string {
-			if p := path.Get(); p != "" {
-				return printable.Text(p, "")
-			}
-			return m.KubeconfigDefault()
-		}, "kubeconfig"),
+		v.chosen(func() string { return printable.Text(path.Get(), "") }, m.KubeconfigDefault(), "kubeconfig"),
 		core.Show{When: func() bool { return path.Get() != "" }, Then: func(*core.Scope) core.Node {
 			return ui.IconButton{Icon: lucide.X, Label: m.Clear(), Size: 24, OnPress: func() { path.Set("") }, TestID: "clear-kubeconfig"}
 		}},
@@ -330,9 +337,9 @@ func (v *view) kubeconfigRow(path *core.Signal[string]) core.Node {
 const maxKeyFile = 64 << 10
 
 // keyFileRow takes a private key from a file, whose name is all it shows.
-func (v *view) keyFileRow(cx *core.Scope, title, hint string, n need, content *core.Signal[string], forget core.Node) core.Node {
-	name := core.NewSignal(cx, hint)
-	return v.formRow(title, v.chosen(name.Get, "need-"+n.Account), forget,
+func (v *view) keyFileRow(cx *core.Scope, title, hint string, n need, content *core.Signal[string], forget ...core.Node) core.Node {
+	name := core.NewSignal(cx, "")
+	return v.formRow(title, append(append([]core.Node{v.chosen(name.Get, hint, "need-"+n.Account)}, forget...),
 		ui.Button{Text: v.msgs.Choose(), Variant: ui.ButtonSecondary, TestID: "choose-" + n.Account, OnPress: func() {
 			v.a.cx.PickFiles(core.PickFilesOptions{Title: title}, func(files []core.File, err error) {
 				if err != nil {
@@ -351,11 +358,11 @@ func (v *view) keyFileRow(cx *core.Scope, title, hint string, n need, content *c
 							return
 						}
 						content.Set(key)
-						name.Set(filepath.Base(file.Path))
+						name.Set(printable.Text(filepath.Base(file.Path), ""))
 					})
 				}()
 			})
-		}})
+		}})...)
 }
 
 func readKey(file core.File) (string, error) {

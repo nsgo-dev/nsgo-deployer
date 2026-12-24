@@ -129,7 +129,6 @@ const (
 	textDelete
 	textRemoved
 	textDrift
-	textNative
 	textCopy
 	textStopWaiting
 	textApplying
@@ -204,7 +203,6 @@ var keyOfText = [numTexts]string{
 	"delete",
 	"removed",
 	"drift",
-	"native",
 	"copy",
 	"stopWaiting",
 	"applying",
@@ -237,23 +235,23 @@ var keyOfText = [numTexts]string{
 }
 
 // textsEn are the messages without arguments in en.
-var textsEn = i18n.NewTexts("Not deployedUpdatingRunningStoppedFailingImageReleaseAddressProblemsLoading…RefreshMore actionsReview changesRoll backRoll back to the last healthy releaseDestroyDestroy…Try againCancelCloseReleasesLogsReleases or logsNo releases yetCurrentHealthyNot verifiedLast healthyWorking out what would change…Could not planAlready up to dateWait until healthyThis release was never seen healthy.WarningsCreateUpdateDeleteremovedChanged outsideNative objectCopyStopApplyingWaiting until healthyDoneNot doneDeployed and healthyRolled back and healthyDestroyedStoppedChanges already made stay, and a rollout that started keeps running. Plan again to continue.The live state changed after this plan was madeNothing more was changed. Plan again to see what is different now.The new release did not become healthyCould not finishPlan againFollowTime rangeLast 15 minutesLast hourLast 24 hoursEverythingNo log linesWaiting for log linesThe log stream brokeReloadCopy all linesCould not read what is runningCould not read the releases",
+var textsEn = i18n.NewTexts("Not deployedUpdatingRunningStoppedFailingImageReleaseAddressProblemsLoading…RefreshMore actionsReview changesRoll backRoll back to the last healthy releaseDestroyDestroy…Try againCancelCloseReleasesLogsReleases or logsNo releases yetCurrentHealthyNot verifiedLast healthyWorking out what would change…Could not planAlready up to dateWait until healthyThis release was never seen healthy.WarningsCreateUpdateDeleteremovedChanged outsideCopyStopApplyingWaiting until healthyDoneNot doneDeployed and healthyRolled back and healthyDestroyedStoppedChanges already made stay, and a rollout that started keeps running. Plan again to continue.The live state changed after this plan was madeNothing more was changed. Plan again to see what is different now.The new release did not become healthyCould not finishPlan againFollowTime rangeLast 15 minutesLast hourLast 24 hoursEverythingNo log linesWaiting for log linesThe log stream brokeReloadCopy all linesCould not read what is runningCould not read the releases",
 	[]uint16{
 		12, 8, 7, 7, 7, 5, 7, 7, 8, 10, 7, 12, 14, 9, 37, 7,
 		10, 9, 6, 5, 8, 4, 16, 15, 7, 7, 12, 12, 32, 14, 18, 18,
-		36, 8, 6, 6, 6, 7, 15, 13, 4, 4, 8, 21, 4, 8, 20, 23,
-		9, 7, 92, 47, 66, 38, 16, 10, 6, 10, 15, 9, 13, 10, 12, 21,
-		20, 6, 14, 30, 27,
+		36, 8, 6, 6, 6, 7, 15, 4, 4, 8, 21, 4, 8, 20, 23, 9,
+		7, 92, 47, 66, 38, 16, 10, 6, 10, 15, 9, 13, 10, 12, 21, 20,
+		6, 14, 30, 27,
 	})
 
 // textsZhHans are the messages without arguments in zh-Hans.
-var textsZhHans = i18n.NewTexts("未部署更新中运行中已停止异常镜像版本地址问题加载中…刷新更多操作查看变更回滚回滚到上一个健康版本销毁销毁…重试取消关闭版本日志版本或日志还没有版本当前健康未验证上一个健康版本正在计算变更…无法生成计划已是最新等待健康这个版本从未被确认为健康。注意创建更新删除已移除外部修改原生对象复制停止正在应用等待健康完成未完成已部署，运行健康已回滚，运行健康已销毁已停止已做的变更会保留，已经开始的发布会继续进行。重新计划即可接着完成。生成计划后，线上状态发生了变化没有再做任何变更。重新计划即可看到现在的差异。新版本未能达到健康状态未能完成重新计划跟随时间范围最近 15 分钟最近 1 小时最近 24 小时全部没有日志等待日志日志流中断重新加载复制全部日志无法读取运行状态无法读取版本",
+var textsZhHans = i18n.NewTexts("未部署更新中运行中已停止异常镜像版本地址问题加载中…刷新更多操作查看变更回滚回滚到上一个健康版本销毁销毁…重试取消关闭版本日志版本或日志还没有版本当前健康未验证上一个健康版本正在计算变更…无法生成计划已是最新等待健康这个版本从未被确认为健康。注意创建更新删除已移除外部修改复制停止正在应用等待健康完成未完成已部署，运行健康已回滚，运行健康已销毁已停止已做的变更会保留，已经开始的发布会继续进行。重新计划即可接着完成。生成计划后，线上状态发生了变化没有再做任何变更。重新计划即可看到现在的差异。新版本未能达到健康状态未能完成重新计划跟随时间范围最近 15 分钟最近 1 小时最近 24 小时全部没有日志等待日志日志流中断重新加载复制全部日志无法读取运行状态无法读取版本",
 	[]uint16{
 		9, 9, 9, 9, 6, 6, 6, 6, 6, 12, 6, 12, 12, 6, 30, 6,
 		9, 6, 6, 6, 6, 6, 15, 15, 6, 6, 9, 21, 21, 18, 12, 12,
-		39, 6, 6, 6, 6, 9, 12, 12, 6, 6, 12, 12, 6, 9, 24, 24,
-		9, 9, 99, 45, 69, 33, 12, 12, 6, 12, 16, 15, 16, 6, 12, 12,
-		15, 12, 18, 24, 18,
+		39, 6, 6, 6, 6, 9, 12, 6, 6, 12, 12, 6, 9, 24, 24, 9,
+		9, 99, 45, 69, 33, 12, 12, 6, 12, 16, 15, 16, 6, 12, 12, 15,
+		12, 18, 24, 18,
 	})
 
 // texts returns the messages without arguments in lang, nil for a
@@ -1003,13 +1001,6 @@ func (msgs Messages) ShowNative(resource string) string {
 		}
 	}
 }
-
-// Native says "Native object"
-// in the language the app shows under cx.
-func Native(cx *core.Scope) string { return textFor(cx, textNative) }
-
-// Native is the package's Native in the language of msgs.
-func (msgs Messages) Native() string { return msgs.text(textNative) }
 
 // Copy says "Copy"
 // in the language the app shows under cx.
