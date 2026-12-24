@@ -192,14 +192,12 @@ func (t *Target) apply(ctx context.Context, version int, changes []deployer.Chan
 	event := func(change int, done bool, message string) {
 		emit(deployer.Event{Time: time.Now(), Change: change, Done: done, Message: message})
 	}
-	var done []deployer.Change
 	for i, c := range changes {
 		event(i, false, "writing "+c.Resource)
 		if err := t.wait(ctx); err != nil {
-			return &deployer.ApplyError{Done: done, Err: err}
+			return err
 		}
 		event(i, true, c.Resource+" written")
-		done = append(done, c)
 	}
 	wanted := replicas(app)
 	if len(changes) > 0 {
@@ -219,14 +217,14 @@ func (t *Target) apply(ctx context.Context, version int, changes []deployer.Chan
 	broken := strings.Contains(app.Image, "broken")
 	for n := range wanted {
 		if err := t.wait(ctx); err != nil {
-			return &deployer.ApplyError{Done: done, Err: err}
+			return err
 		}
 		if broken {
 			const reason = "container exited with code 1: listen tcp :8080: bind: permission denied"
 			t.mu.Lock()
 			t.state, t.problems = deployer.Failing, []string{reason}
 			t.mu.Unlock()
-			return &deployer.ApplyError{Done: done, Err: fmt.Errorf("%s: %w", reason, deployer.ErrUnhealthy)}
+			return fmt.Errorf("%s: %w", reason, deployer.ErrUnhealthy)
 		}
 		t.mu.Lock()
 		t.ready = n + 1
@@ -270,7 +268,7 @@ func (t *Target) PlanDestroy(ctx context.Context, app string) (*deployer.Plan, e
 	return deployer.NewPlan(changes, []string{"https://" + app + ".example.com stops answering"}, func(ctx context.Context, emit func(deployer.Event)) error {
 		for i, c := range changes {
 			if err := t.wait(ctx); err != nil {
-				return &deployer.ApplyError{Done: changes[:i], Err: err}
+				return err
 			}
 			emit(deployer.Event{Time: time.Now(), Change: i, Done: true, Message: c.Resource + " deleted"})
 		}

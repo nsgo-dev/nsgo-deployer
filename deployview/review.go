@@ -47,9 +47,8 @@ func (v *view) title(r *review) core.Node {
 	return row(10, core.Edges{}, children...)
 }
 
-// phase is what a review shows in p and what the user can do there.
+// phase is what a review shows in p and what the user can do there. The trailing edge is kept for the button that changes the platform, so that one never appears under a pointer on its way to Cancel, and pressing it twice does not stop what it started.
 func (v *view) phase(r *review, p phase) (body, actions []core.Node) {
-	gap := core.View{Style: core.Style{FlexGrow: 1}}
 	leave := func(text string, variant ui.ButtonVariant) core.Node {
 		return ui.Button{Text: text, Variant: variant, OnPress: v.m.close, TestID: "leave"}
 	}
@@ -60,21 +59,21 @@ func (v *view) phase(r *review, p phase) (body, actions []core.Node) {
 		body = []core.Node{row(10, core.Symmetric(12, 0),
 			ui.Spinner{Size: 16, Tint: v.colors.Muted, Label: v.msgs.Planning()},
 			ui.Text(v.msgs.Planning(), 13, ui.Regular, v.colors.Muted))}
-		return body, []core.Node{gap, leave(v.msgs.Cancel(), ui.ButtonSecondary)}
+		return body, []core.Node{leave(v.msgs.Cancel(), ui.ButtonSecondary)}
 
 	case planFailed:
 		return []core.Node{v.banner(bad, v.msgs.PlanFailed(), r.err.Error())},
-			[]core.Node{gap, leave(v.msgs.Close(), ui.ButtonSecondary), again(v.msgs.TryAgain())}
+			[]core.Node{leave(v.msgs.Close(), ui.ButtonSecondary), again(v.msgs.TryAgain())}
 
 	case ready:
-		return v.plan(r), v.confirm(r, gap, leave)
+		return v.plan(r), v.confirm(r, leave)
 
 	case applying:
-		return v.progress(r), []core.Node{gap, ui.Button{Text: v.msgs.StopWaiting(), Variant: ui.ButtonSecondary, OnPress: r.cancel, TestID: "stop"}}
+		return v.progress(r), []core.Node{ui.Button{Text: v.msgs.StopWaiting(), Variant: ui.ButtonSecondary, OnPress: r.cancel, TestID: "stop"}}
 	}
 
 	var result core.Node
-	actions = []core.Node{gap, leave(v.msgs.Close(), ui.ButtonSecondary), again(v.msgs.PlanAgain())}
+	actions = []core.Node{leave(v.msgs.Close(), ui.ButtonSecondary), again(v.msgs.PlanAgain())}
 	switch {
 	case p == applied:
 		done := v.msgs.Deployed()
@@ -84,7 +83,7 @@ func (v *view) phase(r *review, p phase) (body, actions []core.Node) {
 		case destroy:
 			done = v.msgs.Destroyed()
 		}
-		result, actions = v.banner(good, done, ""), []core.Node{gap, leave(v.msgs.Close(), ui.ButtonPrimary)}
+		result, actions = v.banner(good, done, ""), []core.Node{leave(v.msgs.Close(), ui.ButtonPrimary)}
 	case p == stopped:
 		result = v.banner(caution, v.msgs.Stopped(), v.msgs.StoppedDetail())
 	case errors.Is(r.err, deployer.ErrStale):
@@ -98,23 +97,24 @@ func (v *view) phase(r *review, p phase) (body, actions []core.Node) {
 }
 
 // confirm is how the user agrees to the plan on screen: one press that says how much changes, and for a destroy the app's name typed first.
-func (v *view) confirm(r *review, gap core.Node, leave func(string, ui.ButtonVariant) core.Node) []core.Node {
+func (v *view) confirm(r *review, leave func(string, ui.ButtonVariant) core.Node) []core.Node {
+	gap := core.View{Style: core.Style{FlexGrow: 1}}
 	if r.made.Empty() {
-		actions := []core.Node{gap, leave(v.msgs.Close(), ui.ButtonSecondary)}
+		actions := []core.Node{leave(v.msgs.Close(), ui.ButtonSecondary)}
 		// Applying an empty plan changes nothing and waits, which is how to follow a rollout someone else started, or one this app stopped waiting for.
 		if s, _ := v.m.State(); s == deployer.Updating {
-			actions = append(actions, ui.Button{Text: v.msgs.WaitHealthy(), OnPress: r.apply, TestID: "apply"})
+			actions = append(actions, gap, ui.Button{Text: v.msgs.WaitHealthy(), OnPress: r.apply, TestID: "apply"})
 		}
 		return actions
 	}
 	if r.kind != destroy {
-		return []core.Node{gap, leave(v.msgs.Cancel(), ui.ButtonSecondary),
+		return []core.Node{leave(v.msgs.Cancel(), ui.ButtonSecondary), gap,
 			ui.Button{Text: v.msgs.Apply(len(r.made.Changes)), OnPress: r.apply, TestID: "apply"}}
 	}
 	ask := v.msgs.TypeName(v.m.app.Name)
 	return []core.Node{
+		leave(v.msgs.Cancel(), ui.ButtonSecondary), gap,
 		ui.Input{Value: r.typed.Get, OnChange: r.typed.Set, OnSubmit: func(string) { r.apply() }, Placeholder: ask, Label: ask, TestID: "confirm-name", Style: core.Style{Width: core.Pt(280)}},
-		gap, leave(v.msgs.Cancel(), ui.ButtonSecondary),
 		ui.Button{Text: v.msgs.Destroy(), Variant: ui.ButtonDanger, Disabled: func() bool { return !r.allowed() }, OnPress: r.apply, TestID: "apply"},
 	}
 }
@@ -198,11 +198,11 @@ func (v *view) field(f deployer.FieldChange) core.Node {
 	}
 	value := []core.Node{core.Text{Spans: spans, Style: ui.TypeCode, StyleFunc: ui.Colored(v.colors.Text), Selectable: core.SelectableOn}}
 	if f.Drift {
-		value = append(value, ui.Badge{Text: v.msgs.Drift(), Variant: ui.BadgeWarn, Style: core.Style{AlignSelf: core.AlignStart}})
+		value = append(value, ui.Badge{Text: v.msgs.Drift(), Variant: ui.BadgeWarn})
 	}
 	return core.View{Style: core.Style{Direction: core.Row, Gap: 12, Padding: core.Edges{Left: 22}}, Children: []core.Node{
 		core.Text{Content: f.Path, Style: ui.TypeCode.Merge(core.Style{Width: core.Pct(34), FlexShrink: core.NoShrink}), StyleFunc: ui.Colored(v.colors.Muted)},
-		core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Gap: 3}, Children: value},
+		core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Direction: core.Row, Wrap: core.Wrap, AlignItems: core.AlignCenter, Gap: 8}, Children: value},
 	}}
 }
 
@@ -277,7 +277,11 @@ func (v *view) progress(r *review) []core.Node {
 			When: func() bool { return len(r.events.Get()) > 0 },
 			Then: func(*core.Scope) core.Node {
 				return core.List{TestID: "events", Alignment: core.ListAlignEnd, EstimatedSize: 18,
-					Style: core.Style{Height: core.Pt(200), CornerRadius: 8, Padding: core.Symmetric(10, 14)}, StyleFunc: ui.Filled(v.colors.Inset),
+					Style: core.Style{CornerRadius: 8, Padding: core.Symmetric(10, 14)},
+					// It grows with the first lines, then keeps the newest in view.
+					StyleFunc: func() core.Style {
+						return core.Style{Background: v.colors.Inset(), Height: core.Pt(min(200, 20+18*core.Points(len(r.events.Get()))))}
+					},
 					Count: func() int { return len(r.events.Get()) },
 					Row: func(_ *core.Scope, row core.ListRow) core.Node {
 						return core.View{Style: core.Style{Direction: core.Row, Gap: 10}, Children: []core.Node{

@@ -12,7 +12,7 @@ func theme() *core.Theme {
 		page: 0xffffff, surface: 0xffffff, inset: 0xfafafa, field: 0xffffff,
 		text: 0x171717, muted: 0x5c5c5c, faint: 0x8f8f8f, border: 0xebebeb, line: 0xf2f2f2, edge: 0xdedede,
 		hover: 0x383838, pressed: 0x4d4d4d,
-		danger: 0xd3202a, warning: 0xa35200, success: 0x1a7f3c, info: 0x0068d6,
+		danger: 0xd3202a, warning: 0x936400, success: 0x1a7f3c, info: 0x0068d6,
 	})
 	t.Dark = palette(t.Dark, tones{
 		page: 0x0a0a0a, surface: 0x111111, inset: 0x161616, field: 0x0f0f0f,
@@ -40,7 +40,7 @@ func palette(p core.Palette, t tones) core.Palette {
 	p.Selection, p.Focus, p.Scrollbar = ui.Alpha(core.RGB(t.info), 0.24), ui.Alpha(core.RGB(t.info), 0.6), text.Faded(0.28)
 	for name, c := range map[string]core.Color{
 		"inset": core.RGB(t.inset), "raised": core.RGB(t.surface), "field": core.RGB(t.field), "fieldBorder": core.RGB(t.edge),
-		"line": core.RGB(t.line), "faint": core.RGB(t.faint), "accentFill": text, "light": text, "onLight": page, "code": text,
+		"line": core.RGB(t.line), "faint": core.RGB(t.faint), "accentFill": text, "light": text, "onLight": page, "code": text, "knob": page,
 		"info": core.RGB(t.info), "down": core.RGB(t.danger),
 	} {
 		p.SetColor(name, c)

@@ -142,7 +142,8 @@ func (v *view) header(cx *core.Scope, status func() statusShown) core.Node {
 				},
 			},
 		}},
-		core.View{Style: core.Style{FlexGrow: 1}},
+		// As tall as the buttons, so nothing moves when they go.
+		core.View{Style: core.Style{FlexGrow: 1, Height: core.Pt(ui.ButtonHeight)}},
 		core.Show{
 			When: func() bool { return m.review.Get() == nil },
 			Then: func(*core.Scope) core.Node {
@@ -184,7 +185,8 @@ func (v *view) overview(status func() statusShown, tab *core.Signal[string]) cor
 				Value:          tab.Get,
 				OnChange:       tab.Set,
 				IndicatorColor: v.colors.Text,
-				Style:          core.Style{AlignSelf: core.AlignStart}},
+				IndicatorFit:   ui.TabsIndicatorContent,
+				Style:          core.Style{AlignSelf: core.AlignStart, Margin: core.Edges{Left: -12}}},
 		}},
 		core.Show{
 			When: func() bool { return tab.Get() == tabLogs },
@@ -218,7 +220,7 @@ func (v *view) facts(s statusShown) core.Node {
 	if len(s.URLs) > 0 {
 		var links []core.Node
 		for _, u := range s.URLs {
-			links = append(links, ui.Link{Text: u, Href: u, Style: ui.TypeBody.Merge(core.Style{AlignSelf: core.AlignStart})})
+			links = append(links, ui.Link{Text: u, Href: u, Style: ui.TypeBody.Merge(core.Style{AlignSelf: core.AlignStart, TextDecoration: core.TextDecorationUnderline})})
 		}
 		fact(v.msgs.Address(), links...)
 	}

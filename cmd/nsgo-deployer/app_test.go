@@ -161,7 +161,7 @@ func waitText(t *testing.T, app *nsgotest.App, want ...string) {
 	}
 }
 
-// open picks files with the button for it.
+// open picks files from the button the empty window has for it.
 func open(t *testing.T, app *nsgotest.App, files ...string) {
 	t.Helper()
 	app.PickFiles = func(nsgotest.FilePick) (out []core.File) {
@@ -170,7 +170,7 @@ func open(t *testing.T, app *nsgotest.App, files ...string) {
 		}
 		return out
 	}
-	app.Press("id:open-project")
+	app.Press("id:empty-open")
 	app.WaitFor("id:project-"+filepath.Base(filepath.Dir(files[len(files)-1])), wait)
 }
 
@@ -230,6 +230,15 @@ func TestRemembersProjectsAndCredentials(t *testing.T) {
 	if v, _ := second.Storage().GetItem("projects"); strings.Contains(v, "shop") {
 		t.Errorf("the project is still remembered: %s", v)
 	}
+}
+
+// TestReadsProjectsBehindOtherWindows starts without the focus, as an app opened at login does.
+func TestReadsProjectsBehindOtherWindows(t *testing.T) {
+	t.Parallel()
+	file := projectFile(t, "shop")
+	app := start(t, newFake(), nsgotest.Storage(map[string]string{"projects": fmt.Sprintf(`{"version":0,"value":[%q]}`, file)}),
+		nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop, Locale: "en-US", Lifecycle: core.LifecycleInactive}))
+	app.WaitFor("id:target-staging", wait)
 }
 
 func TestSaysWhenThereIsNoSecretStore(t *testing.T) {
@@ -460,7 +469,7 @@ func TestNewProject(t *testing.T) {
 	app.PickDirectories = func(nsgotest.DirectoryPick) []core.Directory { return []core.Directory{{Path: dir, Name: "blog"}} }
 
 	fill := func() {
-		app.Press("id:new-project")
+		app.ChooseMenu("File", "New Project…")
 		app.WaitFor("id:field-app", wait)
 		app.Type("id:field-app", "blog")
 		app.Type("id:field-image", "registry.test/blog:v1")

@@ -123,17 +123,28 @@ func (v *view) shell() core.Node {
 		Sidebar: []core.Node{
 			ui.Sidebar{TestID: "projects", SectionsFunc: v.sections, Selected: a.selected.Get, OnSelect: a.choose},
 		},
-		SidebarFooter: []core.Node{core.View{Style: core.Style{Direction: core.Row, Gap: 4, Padding: core.All(8)}, Children: []core.Node{
-			ui.Button{Text: m.New(), Icon: lucide.Plus, Variant: ui.ButtonGhost, OnPress: a.describe, TestID: "new-project"},
-			ui.Button{Text: m.Open(), Icon: lucide.FolderOpen, Variant: ui.ButtonGhost, OnPress: a.pick, TestID: "open-project"},
+		// The empty main area offers the same two while there is no project.
+		SidebarFooter: []core.Node{core.Show{When: func() bool { return len(a.projects.Get()) > 0 }, Then: func(*core.Scope) core.Node {
+			return core.View{Style: core.Style{Direction: core.Row, Gap: 4}, Children: []core.Node{
+				ui.Button{Text: m.New(), Icon: lucide.Plus, Variant: ui.ButtonGhost, OnPress: a.describe, TestID: "new-project"},
+				ui.Button{Text: m.Open(), Icon: lucide.FolderOpen, Variant: ui.ButtonGhost, OnPress: a.pick, TestID: "open-project"},
+			}}
 		}}},
+		Header: []core.Node{core.Dynamic(func(*core.Scope) core.Node {
+			p, s := a.current()
+			if s == nil {
+				return core.View{}
+			}
+			return core.View{TestID: "place", Style: core.Style{Direction: core.Row, Gap: 6, Margin: core.Edges{Left: 12}}, Children: []core.Node{
+				ui.Text(p.name(), 13, ui.Regular, v.colors.Muted), ui.Text("/", 13, ui.Regular, v.colors.Faint), ui.Text(s.target.Name, 13, ui.Medium, v.colors.Text)}}
+		})},
 		Actions: []core.Node{core.Dynamic(func(*core.Scope) core.Node {
 			_, s := a.current()
-			if s == nil || len(s.target.Needs) == 0 {
+			if s == nil || len(s.target.Needs) == 0 || s.view.Get().phase != connected {
 				return core.View{}
 			}
 			return ui.IconButton{Icon: lucide.KeyRound, Label: m.Connection(), OnPress: s.ask, TestID: "connection",
-				Disabled: func() bool { p := s.view.Get().phase; return p == asking || p == connecting || s.applying() }}
+				Disabled: s.applying}
 		})},
 		Content: []core.Node{core.Dynamic(func(*core.Scope) core.Node {
 			p, s := a.current()

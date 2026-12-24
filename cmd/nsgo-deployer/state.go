@@ -135,6 +135,7 @@ func newApp(cx *core.Scope, b backend, secrets core.Secrets) *app {
 		list = append(list, a.newProject(file))
 	}
 	a.projects.Set(list)
+	a.reloadChanged()
 	// The user edits project files elsewhere, so coming back to the app is when they may have changed.
 	cx.Effect(func() {
 		if cx.Env().Lifecycle() == core.LifecycleActive {

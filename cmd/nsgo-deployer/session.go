@@ -159,7 +159,7 @@ func (v *view) askHostKey(s *session, q *hostKeyQuestion) core.Node {
 		head, accept = v.banner(lucide.TriangleAlert, v.colors.Danger, v.tints.Danger, m.HostKeyChangedTitle(q.Host), m.HostKeyChangedDetail()), ui.ButtonDanger
 	}
 	return v.page(head,
-		v.exact([2]string{m.Host(), q.Host}, [2]string{m.Fingerprint(), q.Fingerprint}),
+		v.exact([2]string{m.Fingerprint(), q.Fingerprint}),
 		row(8,
 			ui.Button{Text: m.HostKeyAccept(), Variant: accept, OnPress: func() { s.accept(q) }, TestID: "accept"},
 			ui.Button{Text: m.HostKeyRefuse(), Variant: ui.ButtonSecondary, OnPress: func() { s.show(sessionView{phase: refused, hostKey: q}) }, TestID: "refuse"}))
