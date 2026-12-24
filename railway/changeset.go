@@ -5,6 +5,7 @@ import (
 	"maps"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -164,6 +165,7 @@ func maskCredentials(deploy map[string]any) map[string]any {
 type record struct {
 	created      bool     // the change set creates the service
 	env, secrets []string // names this package gave a value
+	ports        []int    // where a domain set up for the app may still point: its port, and the one before until the domain has followed
 	deploys      bool
 	previous     string // the newest deployment before a change set that deploys
 }
@@ -182,6 +184,13 @@ func (r record) message(app, title string) string {
 	}
 	if len(r.secrets) > 0 {
 		parts = append(parts, "secrets="+strings.Join(r.secrets, ","))
+	}
+	if len(r.ports) > 0 {
+		ports := make([]string, len(r.ports))
+		for i, p := range r.ports {
+			ports[i] = strconv.Itoa(p)
+		}
+		parts = append(parts, "ports="+strings.Join(ports, ","))
 	}
 	if r.deploys {
 		parts = append(parts, "previous="+r.previous)
@@ -208,6 +217,12 @@ func parseRecord(message, app string) (record, bool) {
 			r.env = strings.Split(value, ",")
 		case "secrets":
 			r.secrets = strings.Split(value, ",")
+		case "ports":
+			for p := range strings.SplitSeq(value, ",") {
+				if n, err := strconv.Atoi(p); err == nil {
+					r.ports = append(r.ports, n)
+				}
+			}
 		case "previous":
 			r.deploys, r.previous = true, value
 		}
@@ -225,7 +240,7 @@ type history struct {
 		record
 		services map[string]json.RawMessage
 	} // the newest record, applied or not
-	unread bool // the token may not read the history
+	unread bool // the history could not be read back to the last record
 }
 
 func readHistory(patches []patch, app, serviceID string) history {

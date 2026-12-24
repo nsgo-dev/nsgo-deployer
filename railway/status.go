@@ -34,8 +34,10 @@ func (t *Target) Status(ctx context.Context, app string) (deployer.Status, error
 	if shown.ID == "" {
 		shown = latest
 	}
-	s := deployer.Status{Release: shown.ID, Image: cmp.Or(shown.image(), imageOf(l.svc)), Ready: serving.running()}
-	s.Wanted, _ = l.svc.Deploy.replicas()
+	s := deployer.Status{Release: shown.ID, Image: cmp.Or(shown.image(), imageOf(l.svc))}
+	var regions []string
+	s.Wanted, regions = l.svc.Deploy.replicas()
+	s.Ready = t.running(serving, regions)
 	for _, d := range l.state.Domains.Service {
 		s.URLs = append(s.URLs, "https://"+d.Domain)
 	}

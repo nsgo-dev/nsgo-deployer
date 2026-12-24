@@ -38,7 +38,7 @@ var opGuard = operation{name: "Guard", query: `query Guard($environment: String!
   environmentStagedChanges(environmentId: $environment) { status patch }
 }`}
 
-// Schema: Query.deployments and Query.domains. CLI: src/gql/queries/strings/Deployments.graphql and Domains.graphql.
+// Schema: Query.deployments and Query.domains. CLI: src/gql/queries/strings/Deployments.graphql and Domains.graphql. The newest deployments come first: "Get latest active deployment" at docs.railway.com/integrations/api/manage-deployments asks for the first one only.
 var opService = operation{name: "Service", query: `query Service($project: String!, $environment: String!, $service: String!, $first: Int!) {
   deployments(first: $first, input: { projectId: $project, environmentId: $environment, serviceId: $service }) {
     edges { node { ` + deploymentFields + ` } }
@@ -50,12 +50,13 @@ var opService = operation{name: "Service", query: `query Service($project: Strin
 }`}
 
 // Schema: Deployment. Where the image sits inside the untyped meta is not documented; see deployment.image.
-const deploymentFields = `id status createdAt serviceId environmentId deploymentStopped meta instances { id status }`
+const deploymentFields = `id status createdAt serviceId environmentId deploymentStopped statusUpdatedAt meta instances { id status region }`
 
-// Schema: Query.environmentPatches, "Get the patches for an environment". The patch is asked for without decryptVariables, because only names are needed.
-var opPatches = operation{name: "Patches", query: `query Patches($environment: String!) {
-  environmentPatches(environmentId: $environment, first: 100) {
+// Schema: Query.environmentPatches, "Get the patches for an environment", and PageInfo. The schema states no order. The patch is asked for without decryptVariables, because only names are needed.
+var opPatches = operation{name: "Patches", query: `query Patches($environment: String!, $first: Int!, $after: String) {
+  environmentPatches(environmentId: $environment, first: $first, after: $after) {
     edges { node { id status message createdAt appliedAt patch } }
+    pageInfo { hasNextPage endCursor }
   }
 }`}
 
@@ -151,6 +152,10 @@ type connection[T any] struct {
 	Edges []struct {
 		Node T `json:"node"`
 	} `json:"edges"`
+	PageInfo struct { // asked for by opPatches only
+		HasNextPage bool   `json:"hasNextPage"`
+		EndCursor   string `json:"endCursor"`
+	} `json:"pageInfo"`
 }
 
 func (c connection[T]) nodes() []T {
@@ -186,7 +191,8 @@ type serviceConfig struct {
 type deployConfig struct {
 	HealthcheckPath     string                   `json:"healthcheckPath"`
 	HealthcheckType     string                   `json:"healthcheckType"`
-	NumReplicas         *int                     `json:"numReplicas"` // the older, region-free form the CLI still reads
+	HealthcheckTimeout  int                      `json:"healthcheckTimeout"` // seconds
+	NumReplicas         *int                     `json:"numReplicas"`        // the older, region-free form the CLI still reads
 	MultiRegionConfig   map[string]*regionConfig `json:"multiRegionConfig"`
 	RegistryCredentials *struct {
 		Username string `json:"username"`
@@ -283,14 +289,19 @@ type deployment struct {
 	ID            string          `json:"id"`
 	Status        string          `json:"status"`
 	CreatedAt     time.Time       `json:"createdAt"`
+	StatusSince   *time.Time      `json:"statusUpdatedAt"`
 	ServiceID     string          `json:"serviceId"`
 	EnvironmentID string          `json:"environmentId"`
 	Stopped       bool            `json:"deploymentStopped"`
 	Meta          json.RawMessage `json:"meta"`
-	Instances     []struct {
-		ID     string `json:"id"`
-		Status string `json:"status"`
-	} `json:"instances"`
+	Instances     []instance      `json:"instances"`
+}
+
+// instance is one replica of a deployment. Schema: DeploymentDeploymentInstance, whose region may be null.
+type instance struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+	Region string `json:"region"`
 }
 
 // image is the image the deployment ran, or empty if Railway does not say. DeploymentMeta has no published shape: the CLI reads serviceManifest from it (region_data_from_deployment_meta in src/controllers/regions.rs) but never an image, so both likely places are tried and neither is relied on.
@@ -314,15 +325,6 @@ func (d deployment) removed() bool { return d.Status == "REMOVED" || d.Status ==
 
 // ended reports a deployment that will not start serving by itself any more.
 func (d deployment) ended() bool { return d.failed() || d.removed() || d.Status == "SKIPPED" }
-
-func (d deployment) running() (n int) {
-	for _, i := range d.Instances {
-		if i.Status == "RUNNING" {
-			n++
-		}
-	}
-	return n
-}
 
 type serviceDomain struct {
 	ID         string `json:"id"`

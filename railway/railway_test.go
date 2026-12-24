@@ -142,7 +142,7 @@ func TestFirstDeploy(t *testing.T) {
 	if sent["etag"] != "etag-1" {
 		t.Errorf("applied against %v", sent["etag"])
 	}
-	if m := sent["message"]; m != "Deploy web: "+webApp().Image+" (nsgo-deployer/1 app=web created env=MODE,PORT secrets=API_KEY previous=)" {
+	if m := sent["message"]; m != "Deploy web: "+webApp().Image+" (nsgo-deployer/1 app=web created env=MODE,PORT secrets=API_KEY ports=8080 previous=)" {
 		t.Errorf("message is %q", m)
 	}
 	if got := f.variable("web", "API_KEY"); got != "key-1-MARKER" {
@@ -298,7 +298,7 @@ func TestVariablesOfOthers(t *testing.T) {
 	delete(app.Env, "MODE")
 	p := plan(t, target, app)
 	wantFields(t, p, "update Service/web variables.MODE: [secret] -> ", "update Service/web variables.OLD: [secret] -> ")
-	if !warned(p, "left alone, because this library did not set them: THEIRS") {
+	if !warned(p, "no record of this library setting them: THEIRS") {
 		t.Errorf("no warning in %q", p.Warnings)
 	}
 	apply(t, p)
@@ -322,7 +322,7 @@ func TestUnreadableHistoryDeletesNothing(t *testing.T) {
 	f.refuse["Patches"] = "Not Authorized"
 	app := webApp()
 	delete(app.Env, "MODE")
-	if p := wantEmpty(t, target, app); !warned(p, "may not read the environment's history") {
+	if p := wantEmpty(t, target, app); !warned(p, "history could not be read back") {
 		t.Errorf("no warning in %q", p.Warnings)
 	}
 	app.Env = map[string]string{"MODE": "test"}
@@ -821,15 +821,16 @@ func TestStatus(t *testing.T) {
 	}
 	for _, test := range []struct {
 		status    string
-		instances []string
+		instances []fakeInstance
 		want      deployer.State
 	}{
 		{"SLEEPING", nil, deployer.Idle},
 		{"REMOVED", nil, deployer.Idle},
 		{"BUILDING", nil, deployer.Updating},
 		{"NEEDS_APPROVAL", nil, deployer.Updating},
-		{"SUCCESS", []string{"RUNNING", "INITIALIZING"}, deployer.Updating},
-		{"SUCCESS", []string{"RUNNING", "CRASHED"}, deployer.Failing},
+		{"SUCCESS", []fakeInstance{{"RUNNING", "us-west2"}, {"INITIALIZING", "us-west2"}}, deployer.Updating},
+		{"SUCCESS", []fakeInstance{{"RUNNING", "us-west2"}, {"RUNNING", "us-east4"}}, deployer.Updating},
+		{"SUCCESS", []fakeInstance{{"RUNNING", "us-west2"}, {"CRASHED", "us-west2"}}, deployer.Failing},
 		{"CRASHED", nil, deployer.Failing},
 	} {
 		unlock := f.lock()
@@ -1023,7 +1024,7 @@ func TestDomain(t *testing.T) {
 	deploy(t, public, app)
 	app.Port = 9090
 	p := plan(t, public, app)
-	wantFields(t, p, "update Service/web variables.PORT: 8080 -> 9090", "update Domain/web targetPort: 8080 -> 9090")
+	wantFields(t, p, "update Service/web variables.PORT: 8080 -> 9090", "update Domain/web-production.up.railway.app targetPort: 8080 -> 9090")
 	apply(t, p)
 	wantEmpty(t, public, app)
 	if p := wantEmpty(t, f.target(), app); !warned(p, "stays public at web-production.up.railway.app") {
@@ -1127,10 +1128,10 @@ func TestNoKubernetes(t *testing.T) {
 
 func TestRecord(t *testing.T) {
 	t.Parallel()
-	r := record{created: true, env: []string{"A", "B"}, secrets: []string{"C"}, deploys: true, previous: "dep-1"}
+	r := record{created: true, env: []string{"A", "B"}, secrets: []string{"C"}, ports: []int{80, 81}, deploys: true, previous: "dep-1"}
 	message := r.message("web", "Deploy web: nginx:1")
 	got, ok := parseRecord(message, "web")
-	if !ok || asJSON([]any{got.created, got.env, got.secrets, got.deploys, got.previous}) != asJSON([]any{true, r.env, r.secrets, true, "dep-1"}) {
+	if !ok || asJSON([]any{got.created, got.env, got.secrets, got.ports, got.deploys, got.previous}) != asJSON([]any{true, r.env, r.secrets, r.ports, true, "dep-1"}) {
 		t.Errorf("%q became %+v, %t", message, got, ok)
 	}
 	for _, m := range []string{message[:len(message)-1], message + "x", "", "Deploy web"} {
