@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -295,6 +296,26 @@ func (r *cutTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	return resp, nil
 }
+
+// before runs do once, right before the first real request that method and path suffix match is sent.
+func (c *cluster) before(method, suffix string, do func()) func(*Config) {
+	var once sync.Once
+	return func(cfg *Config) {
+		cfg.REST = rest.CopyConfig(c.cfg)
+		cfg.REST.Wrap(func(next http.RoundTripper) http.RoundTripper {
+			return tripper(func(req *http.Request) (*http.Response, error) {
+				if req.Method == method && !req.URL.Query().Has("dryRun") && strings.HasSuffix(req.URL.Path, suffix) {
+					once.Do(do)
+				}
+				return next.RoundTrip(req)
+			})
+		})
+	}
+}
+
+type tripper func(*http.Request) (*http.Response, error)
+
+func (f tripper) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 func web(edit ...func(*deployer.App)) deployer.App {
 	app := deployer.App{

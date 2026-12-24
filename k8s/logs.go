@@ -110,7 +110,7 @@ func (t *Target) Logs(ctx context.Context, app string, opts deployer.LogOptions)
 		}
 		if red, err = t.redactorFor(ctx, d, app); err != nil {
 			red = t.redactor(nil)
-			fail(fmt.Errorf("reading the Secrets whose values must be masked: %w", err))
+			fail(err)
 			return
 		}
 		if opts.Follow {

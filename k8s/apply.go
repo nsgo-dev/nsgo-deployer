@@ -34,14 +34,16 @@ type rollout struct {
 	release string
 	secret  *want
 	destroy bool
+	hide    []string // the secret values known when the plan was made
 	red     *redact.Redactor
 }
 
 func (r *rollout) apply(ctx context.Context, emit func(deployer.Event)) error {
-	return r.red.Error(r.run(ctx, func(e deployer.Event) {
+	err := r.run(ctx, func(e deployer.Event) {
 		e.Message = r.red.String(e.Message)
 		emit(e)
-	}))
+	})
+	return r.red.Error(err) // run may have found more to hide
 }
 
 func (r *rollout) run(ctx context.Context, emit func(deployer.Event)) error {
@@ -72,10 +74,8 @@ func (r *rollout) run(ctx context.Context, emit func(deployer.Event)) error {
 			}
 			return r.t.write(ctx, o, r.app)
 		})
-		if errors.Is(err, deployer.ErrStale) && o.want != nil && o.kind != secrets {
-			r.dropSecret(ctx)
-		}
 		if err != nil {
+			// A Secret written before this stays, even if another deploy won: that one may have found it and be using it. The next deploy removes it if not.
 			return err
 		}
 		if o.kind == deployments && !r.destroy {
@@ -100,16 +100,6 @@ func (r *rollout) run(ctx context.Context, emit func(deployer.Event)) error {
 	return nil
 }
 
-// dropSecret removes the Secret this run created when someone else's deploy won. Nothing refers to it.
-func (r *rollout) dropSecret(ctx context.Context) {
-	for _, o := range r.objects {
-		if o.kind == secrets && o.want != nil {
-			// Not reported: the caller has to plan again anyway, and the next deploy removes what is left.
-			_ = r.t.of(secrets).Delete(ctx, o.name, metav1.DeleteOptions{})
-		}
-	}
-}
-
 // restoreSecret puts the Secret back if another deploy cleaned it up in the moment before the Deployment referred to it.
 func (r *rollout) restoreSecret(ctx context.Context) error {
 	if r.secret.secret == "" {
@@ -119,7 +109,15 @@ func (r *rollout) restoreSecret(ctx context.Context) error {
 	if err != nil || s != nil {
 		return err
 	}
-	_, err = r.t.of(secrets).Create(ctx, &unstructured.Unstructured{Object: secretDocument(r.secret)}, metav1.CreateOptions{FieldManager: fieldManager})
+	return r.t.createSecret(ctx, &unstructured.Unstructured{Object: secretDocument(r.secret)})
+}
+
+// createSecret accepts one that is already there: the name is random, so it has the same content.
+func (t *Target) createSecret(ctx context.Context, u *unstructured.Unstructured) error {
+	_, err := t.of(secrets).Create(ctx, u, metav1.CreateOptions{FieldManager: fieldManager})
+	if apierrors.IsAlreadyExists(err) {
+		return nil
+	}
 	return err
 }
 
@@ -218,7 +216,7 @@ func onto(o *object, now *unstructured.Unstructured, pin bool) *unstructured.Uns
 	if pin {
 		doc.SetResourceVersion(now.GetResourceVersion())
 	}
-	if o.keepReplicas && onlyWeOwnReplicas(now) {
+	if ours, others := owners(now, "f:spec", "f:replicas"); o.keepReplicas && ours && !others {
 		// Kubernetes resets a field to its default when its only owner stops sending it, so send back what is there.
 		if n, ok, _ := unstructured.NestedInt64(now.Object, "spec", "replicas"); ok {
 			doc.Object["spec"].(map[string]any)["replicas"] = n
@@ -227,24 +225,28 @@ func onto(o *object, now *unstructured.Unstructured, pin bool) *unstructured.Uns
 	return doc
 }
 
-func onlyWeOwnReplicas(u *unstructured.Unstructured) bool {
-	ours := false
+// owners reports whether we and whether others are recorded as owners of a field. A field that others own stays when we stop sending it.
+func owners(u *unstructured.Unstructured, path ...string) (ours, others bool) {
 	for _, f := range u.GetManagedFields() {
 		if f.FieldsV1 == nil {
 			continue
 		}
-		var fields struct {
-			Spec map[string]json.RawMessage `json:"f:spec"`
-		}
-		if json.Unmarshal(f.FieldsV1.GetRawBytes(), &fields) != nil || fields.Spec["f:replicas"] == nil {
+		var tree map[string]any
+		if json.Unmarshal(f.FieldsV1.GetRawBytes(), &tree) != nil {
 			continue
 		}
-		if f.Manager != fieldManager {
-			return false
+		if _, ok, _ := unstructured.NestedFieldNoCopy(tree, path...); ok {
+			ours = ours || f.Manager == fieldManager
+			others = others || f.Manager != fieldManager
 		}
-		ours = true
 	}
-	return ours
+	return ours, others
+}
+
+// listKey names a list element in an ownership record.
+func listKey(key map[string]any) string {
+	b, _ := json.Marshal(key) // strings and numbers always marshal
+	return "k:" + string(b)
 }
 
 // unconverted reports whether the object still records our Create as an ordinary update. Until that is turned into apply ownership, fields we stop sending would stay for ever.
@@ -280,11 +282,7 @@ func (t *Target) convert(ctx context.Context, o *object, u *unstructured.Unstruc
 
 // ownEnv moves everything recorded about one variable from its present owners to us.
 func ownEnv(all []metav1.ManagedFieldsEntry, k kind, container, name string) ([]metav1.ManagedFieldsEntry, error) {
-	key := func(name string) string {
-		b, _ := json.Marshal(map[string]string{"name": name}) // a map of strings always marshals
-		return "k:" + string(b)
-	}
-	path := []string{"f:spec", "f:template", "f:spec", "f:containers", key(container), "f:env", key(name)}
+	path := []string{"f:spec", "f:template", "f:spec", "f:containers", listKey(map[string]any{"name": container}), "f:env", listKey(map[string]any{"name": name})}
 	ours := slices.IndexFunc(all, func(f metav1.ManagedFieldsEntry) bool {
 		return f.Manager == fieldManager && f.Operation == metav1.ManagedFieldsOperationApply && f.Subresource == ""
 	})
@@ -338,23 +336,16 @@ func (t *Target) convertNew(ctx context.Context, o *object, u *unstructured.Unst
 // remove deletes one object, but only the one the plan saw.
 func (t *Target) remove(ctx context.Context, o *object, app string) error {
 	if o.kind == secrets {
-		// Secrets of ours are immutable, so the uid says it all. One that a newer deploy uses must stay.
-		if err := t.unused(ctx, o.name, app); err != nil {
-			return err
-		}
+		return t.removeSecret(ctx, o, app)
 	}
 	now := o.live
 	for {
 		uid, version := now.GetUID(), now.GetResourceVersion()
-		p := &metav1.Preconditions{UID: &uid}
-		if version != "" {
-			p.ResourceVersion = &version
-		}
-		err := t.of(o.kind).Delete(ctx, o.name, metav1.DeleteOptions{Preconditions: p, PropagationPolicy: new(metav1.DeletePropagationBackground)})
+		err := t.of(o.kind).Delete(ctx, o.name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &version}, PropagationPolicy: new(metav1.DeletePropagationBackground)})
 		if apierrors.IsNotFound(err) {
 			return nil // gone is what we wanted
 		}
-		if !apierrors.IsConflict(err) || version == "" {
+		if !apierrors.IsConflict(err) {
 			return err
 		}
 		fresh, stale := t.unchanged(ctx, o, app)
@@ -366,6 +357,33 @@ func (t *Target) remove(ctx context.Context, o *object, app string) error {
 		}
 		now = fresh
 	}
+}
+
+// removeSecret deletes one of our Secrets unless a newer deploy uses it. They are immutable, so the uid says it all.
+func (t *Target) removeSecret(ctx context.Context, o *object, app string) error {
+	saved, err := t.get(ctx, secrets, o.name)
+	if err != nil || saved == nil {
+		return err
+	}
+	if err := t.unused(ctx, o.name, app); err != nil {
+		return err
+	}
+	err = t.of(secrets).Delete(ctx, o.name, metav1.DeleteOptions{Preconditions: metav1.NewUIDPreconditions(string(o.live.GetUID()))})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	// Another deploy may have started to use it between the check and the deletion. It looks for the Secret after writing its Deployment, as we look at the Deployment after deleting, so one of the two always notices and puts it back.
+	err = t.unused(ctx, o.name, app)
+	if errors.Is(err, deployer.ErrStale) {
+		saved.SetUID("")
+		saved.SetResourceVersion("")
+		saved.SetManagedFields(nil)
+		return errors.Join(err, t.createSecret(ctx, saved))
+	}
+	return err
 }
 
 func (t *Target) unused(ctx context.Context, secret, app string) error {
@@ -465,6 +483,14 @@ func (r *rollout) waitHealthy(ctx context.Context, emit func(deployer.Event)) er
 				failed = notReady(all, r.release)
 			}
 		}
+		if why != "" || note != said {
+			if err := r.learn(ctx, &d, all); err != nil {
+				if why != "" {
+					return fmt.Errorf("%w, but the reason cannot be shown: %w", deployer.ErrUnhealthy, err)
+				}
+				return err
+			}
+		}
 		if why != "" {
 			return fmt.Errorf("%w: %s%s", deployer.ErrUnhealthy, why, r.t.evidence(ctx, failed))
 		}
@@ -473,6 +499,9 @@ func (r *rollout) waitHealthy(ctx context.Context, emit func(deployer.Event)) er
 		}
 		// Kubernetes only times a new pod template, not scaling or a release that was complete once, and it says nothing if its controller is down.
 		if limit := r.t.patience(&d); time.Since(moved) > limit {
+			if err := r.learn(ctx, &d, all); err != nil {
+				return fmt.Errorf("%w: no progress for %s, but the reason cannot be shown: %w", deployer.ErrUnhealthy, limit, err)
+			}
 			return fmt.Errorf("%w: no progress for %s: %s%s", deployer.ErrUnhealthy, limit, note, r.t.evidence(ctx, notReady(all, r.release)))
 		}
 		if note != said {
@@ -483,6 +512,20 @@ func (r *rollout) waitHealthy(ctx context.Context, emit func(deployer.Event)) er
 			return err
 		}
 	}
+}
+
+// learn hides the values of all Secrets that the pods can see by now, before anything the cluster or the app says is passed on. Since the plan was made, one may have been rotated or added by an admission webhook.
+func (r *rollout) learn(ctx context.Context, d *appsv1.Deployment, all []corev1.Pod) error {
+	specs := []corev1.PodSpec{d.Spec.Template.Spec}
+	for i := range all {
+		specs = append(specs, all[i].Spec)
+	}
+	known, err := r.t.secretsOf(ctx, nil, specs...)
+	if err != nil {
+		return err
+	}
+	r.red = r.t.redactor(known, r.hide...)
+	return nil
 }
 
 // patience is a little more than the Deployment's own deadline, so that the cluster's verdict comes first where there is one.

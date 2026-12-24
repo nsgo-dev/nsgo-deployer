@@ -248,13 +248,17 @@ func secretPrefix(app string) string { return app + "-env-" }
 
 // redactor hides the configuration's credentials and every value in the given Secrets.
 func (t *Target) redactor(from []corev1.Secret, more ...string) *redact.Redactor {
-	values := slices.Concat(t.private, more)
+	return redact.New(slices.Concat(t.private, more, values(from))...)
+}
+
+func values(from []corev1.Secret) []string {
+	var out []string
 	for _, s := range from {
 		for _, v := range s.Data {
-			values = append(values, string(v))
+			out = append(out, string(v))
 		}
 	}
-	return redact.New(values...)
+	return out
 }
 
 func isOurs(u metav1.Object, app string) bool { return u.GetLabels()[appLabel] == app }

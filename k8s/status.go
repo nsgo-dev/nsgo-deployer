@@ -235,24 +235,41 @@ func shownContainer(t corev1.PodTemplateSpec, app string) corev1.Container {
 
 // redactorFor hides every secret value the pods of d can see.
 func (t *Target) redactorFor(ctx context.Context, d *appsv1.Deployment, app string) (*redact.Redactor, error) {
-	known, err := t.ownSecrets(ctx, app)
+	own, err := t.ownSecrets(ctx, app)
+	if err != nil {
+		return nil, unmaskable(err)
+	}
+	known, err := t.secretsOf(ctx, own, d.Spec.Template.Spec)
 	if err != nil {
 		return nil, err
 	}
-	have := map[string]bool{}
+	return t.redactor(known), nil
+}
+
+func unmaskable(err error) error {
+	return fmt.Errorf("reading the Secrets whose values must be masked: %w", err)
+}
+
+// secretsOf returns the Secrets in have and all others that pods with these specs can see.
+func (t *Target) secretsOf(ctx context.Context, have []corev1.Secret, specs ...corev1.PodSpec) ([]corev1.Secret, error) {
+	known := slices.Clone(have)
+	seen := map[string]bool{}
 	for _, s := range known {
-		have[s.Name] = true
+		seen[s.Name] = true
 	}
-	for _, name := range secretNames(d.Spec.Template.Spec) {
-		if have[name] {
-			continue
-		}
-		have[name] = true
-		u, err := t.get(ctx, secrets, name)
-		if err != nil {
-			return nil, err
-		}
-		if u != nil {
+	for _, p := range specs {
+		for _, name := range secretNames(p) {
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			u, err := t.get(ctx, secrets, name)
+			if err != nil {
+				return nil, unmaskable(err)
+			}
+			if u == nil {
+				continue
+			}
 			var s corev1.Secret
 			if err := decode(u, &s); err != nil {
 				return nil, err
@@ -260,7 +277,7 @@ func (t *Target) redactorFor(ctx context.Context, d *appsv1.Deployment, app stri
 			known = append(known, s)
 		}
 	}
-	return t.redactor(known), nil
+	return known, nil
 }
 
 func secretNames(p corev1.PodSpec) []string {
@@ -280,6 +297,13 @@ func secretNames(p corev1.PodSpec) []string {
 	for _, v := range p.Volumes {
 		if v.Secret != nil {
 			out = append(out, v.Secret.SecretName)
+		}
+		if v.Projected != nil {
+			for _, from := range v.Projected.Sources {
+				if from.Secret != nil {
+					out = append(out, from.Secret.Name)
+				}
+			}
 		}
 	}
 	return out
