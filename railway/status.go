@@ -94,6 +94,8 @@ func (t *Target) Releases(ctx context.Context, app string) ([]deployer.Release, 
 		r := deployer.Release{ID: d.ID, Image: d.image(), Time: d.CreatedAt, Current: d.ID == serving, Healthy: d.up()}
 		if r.Image == "" {
 			r.NoRollback = "Railway does not say which image it ran"
+		} else {
+			r.NoRollback = t.strandedLogin(l.svc, r.Image)
 		}
 		out = append(out, r)
 	}

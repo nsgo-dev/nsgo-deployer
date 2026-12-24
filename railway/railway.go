@@ -34,7 +34,7 @@ type Config struct {
 	Region       string            `json:"region,omitempty"`       // such as "us-west2"; empty keeps the current one, or Railway's default
 	Public       bool              `json:"public,omitempty"`       // give the app a generated Railway domain; needs App.Port
 	RegistryUser string            `json:"registryUser,omitempty"` // for a private image
-	RegistryPass deployer.Secret   `json:"-"`                      // left out, the one on Railway is kept
+	RegistryPass deployer.Secret   `json:"-"`                      // left out, the one on Railway is kept, but never for another registry
 	Adopt        bool              `json:"-"`                      // take over a service nobody owns
 	Transport    http.RoundTripper `json:"-"`                      // nil is http.DefaultTransport
 }

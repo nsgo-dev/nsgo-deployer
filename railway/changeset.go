@@ -151,7 +151,7 @@ func native(cs changeSet, show func(name string) bool) json.RawMessage {
 }
 
 func maskCredentials(deploy map[string]any) map[string]any {
-	if _, ok := deploy["registryCredentials"]; !ok {
+	if deploy["registryCredentials"] == nil { // not there, or being removed
 		return deploy
 	}
 	deploy = maps.Clone(deploy)
