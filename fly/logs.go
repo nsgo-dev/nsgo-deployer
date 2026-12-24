@@ -66,7 +66,7 @@ func (t *Target) Logs(ctx context.Context, app string, opts deployer.LogOptions)
 		for {
 			page, err := t.c.logs(ctx, app, "", token)
 			if err != nil {
-				yield(deployer.LogLine{}, t.redact.Error(err))
+				yield(deployer.LogLine{}, t.redactor().Error(err))
 				return
 			}
 			seen, added := map[string]bool{}, false
@@ -107,7 +107,7 @@ func (t *Target) Logs(ctx context.Context, app string, opts deployer.LogOptions)
 
 func (t *Target) line(e fly.LogEntry) deployer.LogLine {
 	at, _ := time.Parse(time.RFC3339Nano, e.Timestamp)
-	return deployer.LogLine{Time: at, Instance: e.Instance, Text: t.redact.String(strings.TrimRight(e.Message, "\r\n"))}
+	return deployer.LogLine{Time: at, Instance: e.Instance, Text: t.redactor().String(strings.TrimRight(e.Message, "\r\n"))}
 }
 
 // tail returns the last lines of one Machine for an error message, or none if they cannot be had quickly.

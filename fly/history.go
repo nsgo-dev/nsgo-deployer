@@ -41,9 +41,9 @@ func (t *Target) owned(ctx context.Context, app string) (*snapshot, error) {
 func (t *Target) Status(ctx context.Context, app string) (deployer.Status, error) {
 	st, err := t.status(ctx, app)
 	for i := range st.Problems {
-		st.Problems[i] = t.redact.String(st.Problems[i])
+		st.Problems[i] = t.redactor().String(st.Problems[i])
 	}
-	return st, t.redact.Error(err)
+	return st, t.redactor().Error(err)
 }
 
 func (t *Target) status(ctx context.Context, app string) (st deployer.Status, err error) {
@@ -62,7 +62,7 @@ func (t *Target) status(ctx context.Context, app string) (st deployer.Status, er
 		}
 	}
 	st.Release = newest.meta(metaRelease)
-	st.Image, _ = newest.Config["image"].(string)
+	st.Image, _ = newest.known()["image"].(string)
 	var busy, broken, paused int
 	served := false
 	for _, m := range s.ours {
@@ -73,12 +73,12 @@ func (t *Target) status(ctx context.Context, app string) (st deployer.Status, er
 		if stopped {
 			paused++
 		}
+		served = served || m.known()["services"] != nil
 		if m.Config == nil {
 			broken++
 			problem("is on a host Fly cannot reach (%s)", m.HostStatus)
 			continue
 		}
-		served = served || m.Config["services"] != nil
 		if r := m.meta(metaRelease); r != st.Release {
 			busy++
 			problem("still runs release %s", cmp.Or(r, "unknown"))
@@ -195,7 +195,7 @@ func (t *Target) history(ctx context.Context, s *snapshot) ([]*release, error) {
 // Releases lists the releases found in the version history of the Machines that still exist. How long Fly keeps that history is not documented.
 func (t *Target) Releases(ctx context.Context, app string) ([]deployer.Release, error) {
 	out, err := t.releases(ctx, app)
-	return out, t.redact.Error(err)
+	return out, t.redactor().Error(err)
 }
 
 func (t *Target) releases(ctx context.Context, app string) ([]deployer.Release, error) {
@@ -273,7 +273,7 @@ func (t *Target) gone(ctx context.Context, image string) (bool, error) {
 // PlanRollback brings back the Machine config of an earlier release, with today's secrets and the current number of replicas.
 func (t *Target) PlanRollback(ctx context.Context, app, id string) (*deployer.Plan, error) {
 	p, err := t.planRollback(ctx, app, id)
-	return p, t.redact.Error(err)
+	return p, t.redactor().Error(err)
 }
 
 func (t *Target) planRollback(ctx context.Context, app, id string) (*deployer.Plan, error) {
@@ -320,18 +320,26 @@ func (t *Target) planRollback(ctx context.Context, app, id string) (*deployer.Pl
 		}
 	}
 	declared := slices.DeleteFunc(sortedKeys(needed), func(k string) bool { return s.secrets[k] == "" })
-	patched := recorded[[]string](r.config, metaPatch)
 	env := recorded[[]string](r.config, metaEnv)
+	for _, k := range declared {
+		if contains(env, k) {
+			warnings = append(warnings, k+" was in Env in that release and is a secret now; the secret is used")
+		}
+	}
+	patched := recorded[[]string](r.config, metaPatch)
 	for _, m := range s.ours {
 		patched = append(patched, recorded[[]string](m.Config, metaPatch)...)
-		env = append(env, recorded[[]string](m.Config, metaEnv)...)
 	}
 	j := &job{
-		t: t, red: t.redact, app: app, snap: s, warnings: warnings, rollback: true, declared: declared, env: env, patched: patched,
+		t: t, app: app, snap: s, warnings: warnings, rollback: true, declared: declared, patched: patched,
+		env: slices.DeleteFunc(env, func(k string) bool { return contains(declared, k) }),
 		want: func(m *machine) (map[string]any, error) {
 			cfg, err := clone(r.config)
 			if err != nil {
 				return nil, err
+			}
+			for _, k := range declared {
+				remove(cfg, []string{"env", k})
 			}
 			cfg["image"] = image
 			if same, _ := m.Config["image"].(string); same == r.Image && (m.ImageRef.Digest == "" || strings.HasSuffix(image, m.ImageRef.Digest)) {

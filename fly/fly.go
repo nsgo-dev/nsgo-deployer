@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/nsgo-dev/nsgo-deployer"
@@ -38,10 +39,32 @@ type Config struct {
 
 // Target is one Fly organization and region.
 type Target struct {
-	cfg    Config
-	c      *client
+	cfg Config
+	c   *client
+
+	mu     sync.Mutex
+	hidden []string // the token, patch values and every secret a Plan was given, none of which may appear in any output
 	redact *redact.Redactor
-	hidden []string // the token and patch values, which must not appear in any output
+}
+
+// hide adds values that must not appear in output from now on. They are kept for as long as the Target is, because a container can print its secrets long after the deploy.
+func (t *Target) hide(values ...string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, v := range values {
+		if !contains(t.hidden, v) {
+			t.hidden, t.redact = append(t.hidden, v), nil
+		}
+	}
+}
+
+func (t *Target) redactor() *redact.Redactor {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.redact == nil {
+		t.redact = redact.New(t.hidden...)
+	}
+	return t.redact
 }
 
 var _ deployer.Target = (*Target)(nil)
@@ -82,27 +105,24 @@ func New(cfg Config) (*Target, error) {
 	if err != nil {
 		return nil, err
 	}
-	hidden := append(patchSecrets(cfg.MachinePatch), token, c.tokens.All())
-	for t := range strings.SplitSeq(c.tokens.All(), ",") {
-		hidden = append(hidden, t)
-	}
-	return &Target{cfg: cfg, c: c, hidden: hidden, redact: redact.New(hidden...)}, nil
+	t := &Target{cfg: cfg, c: c}
+	t.hide(append(patchSecrets(cfg.MachinePatch), token, c.tokens.All())...)
+	t.hide(strings.Split(c.tokens.All(), ",")...)
+	return t, nil
 }
 
 // Plan compares app with its Machines on Fly.
 func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, error) {
-	hidden := t.hidden
 	for _, s := range app.Secrets {
 		if v, ok := s.Reveal(); ok {
-			hidden = append(hidden[:len(hidden):len(hidden)], v)
+			t.hide(v)
 		}
 	}
-	red := redact.New(hidden...)
-	p, err := t.plan(ctx, app, red)
-	return p, red.Error(err)
+	p, err := t.plan(ctx, app)
+	return p, t.redactor().Error(err)
 }
 
-func (t *Target) plan(ctx context.Context, app deployer.App, red *redact.Redactor) (*deployer.Plan, error) {
+func (t *Target) plan(ctx context.Context, app deployer.App) (*deployer.Plan, error) {
 	if err := app.Validate(); err != nil {
 		return nil, err
 	}
@@ -126,7 +146,7 @@ func (t *Target) plan(ctx context.Context, app deployer.App, red *redact.Redacto
 		warnings = append(warnings, fmt.Sprintf("image %s is a tag, which can move: Machines created later may run something else, and a moved tag is not seen as a change", app.Image))
 	}
 	j := &job{
-		t: t, red: red, app: app.Name, snap: s, warnings: warnings,
+		t: t, app: app.Name, snap: s, warnings: warnings,
 		declared: declared, supplied: map[string]string{}, env: sortedKeys(app.RuntimeEnv()), patched: patchPaths(t.cfg.MachinePatch),
 		want: func(m *machine) (map[string]any, error) {
 			if m == nil {

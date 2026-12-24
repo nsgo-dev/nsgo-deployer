@@ -25,7 +25,6 @@ import (
 // job is one deploy or rollback: what the plan found, and what applying it does.
 type job struct {
 	t        *Target
-	red      *redact.Redactor
 	app      string
 	snap     *snapshot
 	rollback bool
@@ -441,18 +440,18 @@ func (j *job) plan() *deployer.Plan { return j.planWith(j.run) }
 func (j *job) planWith(run func(context.Context) error) *deployer.Plan {
 	for i := range j.changes {
 		if n := j.changes[i].Native; n != nil {
-			j.changes[i].Native = json.RawMessage(j.red.String(string(n)))
+			j.changes[i].Native = json.RawMessage(j.t.redactor().String(string(n)))
 		}
 	}
 	for i := range j.warnings {
-		j.warnings[i] = j.red.String(j.warnings[i])
+		j.warnings[i] = j.t.redactor().String(j.warnings[i])
 	}
 	return deployer.NewPlan(j.changes, j.warnings, func(ctx context.Context, emit func(deployer.Event)) error {
 		j.emit = func(e deployer.Event) {
-			e.Message = j.red.String(e.Message)
+			e.Message = j.t.redactor().String(e.Message)
 			emit(e)
 		}
-		return j.red.Error(run(ctx))
+		return j.t.redactor().Error(run(ctx))
 	})
 }
 
@@ -703,6 +702,9 @@ func (j *job) apply(ctx context.Context, st *step) error {
 			err = c.flaps.Stop(write(ctx), j.app, fly.StopMachineInput{ID: id}, j.leases.nonce(id))
 		} else {
 			_, err = c.flaps.Start(write(ctx), j.app, id, j.leases.nonce(id))
+			if status(err) == http.StatusPreconditionFailed {
+				err = nil // it is between two states, such as a crash and its restart; the wait for health starts it if it has to
+			}
 		}
 		if err != nil && !uncertain(err) {
 			return j.refused(err)

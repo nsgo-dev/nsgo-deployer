@@ -83,6 +83,10 @@ func (c *client) call(ctx context.Context, method, path string, in, out any, non
 func (c *client) do(req *http.Request, out any) error {
 	resp, err := c.http.Do(req)
 	if err != nil {
+		// The HTTP client words a deadline in its own way, which errors.Is does not recognize.
+		if ctxErr := req.Context().Err(); ctxErr != nil {
+			return fmt.Errorf("%w: %w", ctxErr, err)
+		}
 		return err
 	}
 	defer resp.Body.Close()
@@ -176,15 +180,17 @@ type machine struct {
 	IncompleteConfig map[string]any `json:"incomplete_config"`
 }
 
+// known returns the config, or the part of it Fly still has while it cannot reach the host.
+func (m *machine) known() map[string]any {
+	if m.Config == nil {
+		return m.IncompleteConfig
+	}
+	return m.Config
+}
+
 func (m *machine) version() string { return cmp.Or(m.Version, m.InstanceID) }
 
-func (m *machine) meta(key string) string {
-	cfg := m.Config
-	if cfg == nil {
-		cfg = m.IncompleteConfig
-	}
-	return metaOf(cfg, key)
-}
+func (m *machine) meta(key string) string { return metaOf(m.known(), key) }
 
 func (m *machine) created() time.Time {
 	t, _ := time.Parse(time.RFC3339Nano, m.CreatedAt)

@@ -14,7 +14,7 @@ import (
 // PlanDestroy deletes the Fly app and everything in it.
 func (t *Target) PlanDestroy(ctx context.Context, app string) (*deployer.Plan, error) {
 	p, err := t.planDestroy(ctx, app)
-	return p, t.redact.Error(err)
+	return p, t.redactor().Error(err)
 }
 
 func (t *Target) planDestroy(ctx context.Context, app string) (*deployer.Plan, error) {
@@ -38,7 +38,7 @@ func (t *Target) planDestroy(ctx context.Context, app string) (*deployer.Plan, e
 		return nil, err
 	}
 	s.ours = append(s.ours, s.foreign...)
-	j := &job{t: t, red: t.redact, app: app, snap: s, destroys: true}
+	j := &job{t: t, app: app, snap: s, destroys: true}
 	for _, m := range s.ours {
 		j.change(deployer.Change{Action: deployer.Delete, Resource: m.resource()})
 	}
