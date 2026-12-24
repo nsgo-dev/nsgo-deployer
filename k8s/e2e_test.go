@@ -217,9 +217,14 @@ func TestEndToEnd(t *testing.T) {
 
 	// A worker has no health check, so its pod is ready at once and then exits.
 	worker := deployer.App{Name: "worker", Image: "docker.io/library/busybox:1.37"}
-	exits := target(`{"spec":{"template":{"spec":{"containers":[{"name":"worker","command":["sh","-c","sleep 4; echo out of work; exit 3"]}]}}}}`)
+	// It also prints a value from a Secret that is not ours.
+	theirs := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "theirs"}, StringData: map[string]string{"TOKEN": "theirs-" + marker}}
+	if _, err := kube.CoreV1().Secrets("default").Create(ctx, theirs, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	exits := target(`{"spec":{"template":{"spec":{"containers":[{"name":"worker","envFrom":[{"secretRef":{"name":"theirs"}}],"command":["sh","-c","sleep 4; echo out of work with $TOKEN; exit 3"]}]}}}}`)
 	err = apply(exits.Plan(ctx, worker))
-	if !errors.Is(err, deployer.ErrUnhealthy) || !strings.Contains(err.Error(), "code 3") || !strings.Contains(err.Error(), "out of work") {
+	if !errors.Is(err, deployer.ErrUnhealthy) || !strings.Contains(err.Error(), "code 3") || !strings.Contains(err.Error(), "out of work with [secret]") {
 		t.Errorf("a worker that exits after 4 seconds: %v", err)
 	}
 	huge := target(`{"spec":{"progressDeadlineSeconds":12,"template":{"spec":{"containers":[{"name":"worker","resources":{"requests":{"cpu":"500"}}}]}}}}`)
@@ -229,6 +234,9 @@ func TestEndToEnd(t *testing.T) {
 	}
 	t.Logf("unschedulable: %v", err)
 	ok(good.PlanDestroy(ctx, "worker"))
+	if err := kube.CoreV1().Secrets("default").Delete(ctx, "theirs", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
 
 	releases, err := good.Releases(ctx, "web")
 	if err != nil {

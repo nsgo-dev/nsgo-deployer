@@ -16,7 +16,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/nsgo-dev/nsgo-deployer"
-	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
 
 func condition(d *appsv1.Deployment, t appsv1.DeploymentConditionType) appsv1.DeploymentCondition {
@@ -66,24 +65,27 @@ type trouble struct {
 
 // diagnose says what keeps a pod from becoming ready, or returns an empty text if it is merely starting.
 func diagnose(p *corev1.Pod) trouble {
+	say := func(reason, message string) string {
+		return strings.TrimSuffix(fmt.Sprintf("pod %s: %s: %s", p.Name, reason, message), ": ")
+	}
 	for _, c := range slices.Concat(p.Status.InitContainerStatuses, p.Status.ContainerStatuses) {
-		w, term := c.State.Waiting, c.State.Terminated
-		say := func(reason, message string) string {
-			return strings.TrimSuffix(fmt.Sprintf("pod %s: %s: %s", p.Name, reason, message), ": ")
-		}
+		w := c.State.Waiting
 		if w != nil && w.Reason == "CrashLoopBackOff" {
 			text := say(w.Reason, w.Message)
 			if last := c.LastTerminationState.Terminated; last != nil {
-				text = say(w.Reason, fmt.Sprintf("the container exited with code %d (%s) and was restarted %d times", last.ExitCode, last.Reason, c.RestartCount))
+				text = say(w.Reason, fmt.Sprintf("the container exited with code %d (%s), restarts: %d", last.ExitCode, last.Reason, c.RestartCount))
 			}
-			// The first crash is often an app that started before its database.
-			return trouble{text: text, failing: c.RestartCount >= 2}
+			return trouble{text: text, failing: c.RestartCount > 0}
 		}
 		if w != nil && w.Reason != "" && w.Reason != "ContainerCreating" && w.Reason != "PodInitializing" {
 			return trouble{text: say(w.Reason, w.Message), failing: true, final: w.Reason == "InvalidImageName" || w.Reason == "ErrImageNeverPull"}
 		}
-		if term != nil && term.ExitCode != 0 {
-			return trouble{text: say(term.Reason, fmt.Sprintf("the container exited with code %d", term.ExitCode))}
+	}
+	// An init container is meant to finish, the others are not, not even with code 0.
+	for i, c := range slices.Concat(p.Status.ContainerStatuses, p.Status.InitContainerStatuses) {
+		if term := c.State.Terminated; term != nil && (term.ExitCode != 0 || i < len(p.Status.ContainerStatuses)) {
+			// The first crash is often an app that started before its database, so one alone is no failure.
+			return trouble{text: say(term.Reason, fmt.Sprintf("the container exited with code %d, restarts: %d", term.ExitCode, c.RestartCount)), failing: c.RestartCount > 0}
 		}
 	}
 	for _, c := range p.Status.Conditions {
@@ -172,8 +174,12 @@ func (t *Target) status(ctx context.Context, app string) (deployer.Status, error
 	}
 
 	// The cluster's messages may repeat a secret, so without the right to read Secrets only the reasons can be shown.
-	red, err := t.redactorFor(ctx, &d, app)
-	clean := red.String
+	all, err := t.pods(ctx, &d)
+	if err != nil {
+		return none, err
+	}
+	known, err := t.visibleSecrets(ctx, app, &d, all)
+	clean := t.redactor(known).String
 	if isForbidden(err) {
 		clean = func(text string) string {
 			return strings.Join(strings.SplitN(text, ": ", 3)[:min(2, strings.Count(text, ": ")+1)], ": ")
@@ -182,10 +188,6 @@ func (t *Target) status(ctx context.Context, app string) (deployer.Status, error
 		return none, err
 	}
 
-	all, err := t.pods(ctx, &d)
-	if err != nil {
-		return none, err
-	}
 	failing := false
 	for i := range all {
 		p := &all[i]
@@ -230,26 +232,47 @@ func shownContainer(t corev1.PodTemplateSpec, app string) corev1.Container {
 	return t.Spec.Containers[i]
 }
 
-// redactorFor hides every secret value the pods of d can see.
-func (t *Target) redactorFor(ctx context.Context, d *appsv1.Deployment, app string) (*redact.Redactor, error) {
-	known, err := t.ownSecrets(ctx, app)
+// visibleSecrets returns our Secrets and all others that the pods of d can see. During a rollout, all holds pods of another release than d names.
+func (t *Target) visibleSecrets(ctx context.Context, app string, d *appsv1.Deployment, all []corev1.Pod) ([]corev1.Secret, error) {
+	own, err := t.ownSecrets(ctx, app)
 	if err != nil {
-		return nil, err
+		return nil, unmaskable(err)
 	}
-	have := map[string]bool{}
+	return t.secretsOf(ctx, own, podSpecs(d, all)...)
+}
+
+func podSpecs(d *appsv1.Deployment, all []corev1.Pod) []corev1.PodSpec {
+	specs := []corev1.PodSpec{d.Spec.Template.Spec}
+	for i := range all {
+		specs = append(specs, all[i].Spec)
+	}
+	return specs
+}
+
+func unmaskable(err error) error {
+	return fmt.Errorf("reading the Secrets whose values must be masked: %w", err)
+}
+
+// secretsOf returns the Secrets in have and all others that pods with these specs can see.
+func (t *Target) secretsOf(ctx context.Context, have []corev1.Secret, specs ...corev1.PodSpec) ([]corev1.Secret, error) {
+	known := slices.Clone(have)
+	seen := map[string]bool{}
 	for _, s := range known {
-		have[s.Name] = true
+		seen[s.Name] = true
 	}
-	for _, name := range secretNames(d.Spec.Template.Spec) {
-		if have[name] {
-			continue
-		}
-		have[name] = true
-		u, err := t.get(ctx, secrets, name)
-		if err != nil {
-			return nil, err
-		}
-		if u != nil {
+	for _, p := range specs {
+		for _, name := range secretNames(p) {
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			u, err := t.get(ctx, secrets, name)
+			if err != nil {
+				return nil, unmaskable(err)
+			}
+			if u == nil {
+				continue
+			}
 			var s corev1.Secret
 			if err := decode(u, &s); err != nil {
 				return nil, err
@@ -257,7 +280,7 @@ func (t *Target) redactorFor(ctx context.Context, d *appsv1.Deployment, app stri
 			known = append(known, s)
 		}
 	}
-	return t.redactor(known), nil
+	return known, nil
 }
 
 func secretNames(p corev1.PodSpec) []string {
@@ -277,6 +300,13 @@ func secretNames(p corev1.PodSpec) []string {
 	for _, v := range p.Volumes {
 		if v.Secret != nil {
 			out = append(out, v.Secret.SecretName)
+		}
+		if v.Projected != nil {
+			for _, from := range v.Projected.Sources {
+				if from.Secret != nil {
+					out = append(out, from.Secret.Name)
+				}
+			}
 		}
 	}
 	return out

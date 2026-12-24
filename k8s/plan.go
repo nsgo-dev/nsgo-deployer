@@ -409,7 +409,7 @@ func (t *Target) template(app deployer.App, l *live, env []any) map[string]any {
 		c["env"] = env
 	}
 	if app.Port != 0 {
-		c["ports"] = []any{map[string]any{"name": portName(l.ports, "containerPort", app.Port), "containerPort": int64(app.Port), "protocol": "TCP"}}
+		c["ports"] = []any{map[string]any{"name": portName(portEntry(l.ports, "containerPort", app.Port), app.Port, l.othersPorts()), "containerPort": int64(app.Port), "protocol": "TCP"}}
 	}
 	if app.HealthPath != "" {
 		c["readinessProbe"] = map[string]any{"httpGet": map[string]any{"path": app.HealthPath, "port": int64(app.Port)}}
@@ -442,12 +442,74 @@ func (t *Target) template(app deployer.App, l *live, env []any) map[string]any {
 	}
 }
 
-// portName keeps a name an adopted object already uses, because other objects may refer to it.
-func portName(ports []map[string]any, key string, port int) string {
-	if name, _ := portEntry(ports, key, port)["name"].(string); name != "" {
+// portName keeps the name of a live port, because other objects may refer to it. A port without one gets a name that is not in taken.
+func portName(live map[string]any, port int, taken map[string]bool) string {
+	if name, _ := live["name"].(string); name != "" {
 		return name
 	}
-	return "http"
+	name := "http"
+	for i := port; taken[name]; i++ {
+		name = fmt.Sprintf("http-%d", i)
+	}
+	return name
+}
+
+// othersPorts returns the names of the container ports that someone else set. They stay when the app moves to another port. Those of sidecars count too, because a Service looks for a name in the whole pod.
+func (l *live) othersPorts() map[string]bool {
+	names := map[string]bool{}
+	containers, _, _ := unstructured.NestedFieldNoCopy(podTemplate(objectOf(l.deployment)), "spec", "containers")
+	for _, c := range elements(containers) {
+		for _, p := range elements(c["ports"]) {
+			name, _ := p["name"].(string)
+			key := listKey(map[string]any{"containerPort": p["containerPort"], "protocol": p["protocol"]})
+			if _, others := owners(l.deployment, "f:spec", "f:template", "f:spec", "f:containers", listKey(map[string]any{"name": c["name"]}), "f:ports", key); others {
+				names[name] = true
+			}
+		}
+	}
+	return names
+}
+
+// servicePorts returns the app's port and what has to be said about those that someone else added to an adopted Service. They stay, and Kubernetes wants a name for each as soon as there are two.
+func (l *live) servicePorts(port int, target any) []any {
+	var all []map[string]any
+	if l.service != nil {
+		p, _, _ := unstructured.NestedFieldNoCopy(l.service.Object, "spec", "ports")
+		all = elements(p)
+	}
+	path := func(p map[string]any) []string {
+		return []string{"f:spec", "f:ports", listKey(map[string]any{"port": p["port"], "protocol": p["protocol"]})}
+	}
+	app := portEntry(all, "port", port)
+	staying := slices.DeleteFunc(slices.Clone(all), func(p map[string]any) bool {
+		if app != nil && p["port"] == app["port"] && p["protocol"] == app["protocol"] {
+			return true
+		}
+		_, others := owners(l.service, path(p)...)
+		return !others
+	})
+	taken := map[string]bool{}
+	for _, p := range staying {
+		name, _ := p["name"].(string)
+		taken[name] = true
+	}
+	// By name, so that each pod gets traffic on its own port while a new port number rolls out. An adopted Service that already sends to the number keeps doing so, because the pods it has now may not name their port.
+	if app["targetPort"] == int64(port) {
+		target = int64(port)
+	}
+	name := portName(app, port, taken)
+	taken[name] = true
+	out := []any{map[string]any{"name": name, "port": int64(port), "protocol": "TCP", "targetPort": target}}
+	for _, p := range staying {
+		if _, others := owners(l.service, append(path(p), "f:name")...); others {
+			continue
+		}
+		number, _ := p["port"].(int64)
+		name := portName(p, int(number), taken)
+		taken[name] = true
+		out = append(out, map[string]any{"name": name, "port": number, "protocol": p["protocol"]})
+	}
+	return out
 }
 
 // selector returns the labels that pick the app's pods. A Deployment's selector can never change, so an adopted one keeps its own.
@@ -499,19 +561,14 @@ func (t *Target) build(w *want, l *live, template map[string]any, port int, patc
 	if port == 0 {
 		return nil
 	}
-	var livePorts []map[string]any
-	if l.service != nil {
-		p, _, _ := unstructured.NestedFieldNoCopy(l.service.Object, "spec", "ports")
-		livePorts = elements(p)
-	}
-	// By name, so that each pod gets traffic on its own port while a new port number rolls out. An adopted Service that already sends to the number keeps doing so, because the pods it has now may not name their port.
-	var targetPort any = portName(l.ports, "containerPort", port)
-	if portEntry(livePorts, "port", port)["targetPort"] == int64(port) {
-		targetPort = int64(port)
+	// The name comes from the finished template, because a patch or an old release may call the port something else.
+	target := portEntry(elements(containerOf(podTemplate(w.deployment), l.container)["ports"]), "containerPort", port)["name"]
+	if target == nil {
+		target = int64(port)
 	}
 	w.service = document(services, w.app, map[string]any{
 		"selector": selector(l, w.app),
-		"ports":    []any{map[string]any{"name": portName(livePorts, "port", port), "port": int64(port), "protocol": "TCP", "targetPort": targetPort}},
+		"ports":    l.servicePorts(port, target),
 	})
 	return nil
 }
@@ -607,7 +664,28 @@ func (t *Target) finish(ctx context.Context, l *live, w *want, given []string) (
 		}
 	}
 	shown.before[shown.healthPath()], _ = l.record["healthPath"].(string)
-	shown.red = t.redactor(l.secrets, more...)
+	var before, next appsv1.Deployment
+	if l.deployment != nil {
+		if err := decode(l.deployment, &before); err != nil {
+			return nil, err
+		}
+	}
+	if err := decode(&unstructured.Unstructured{Object: w.deployment}, &next); err != nil {
+		return nil, t.redactor(l.secrets, more...).Error(fmt.Errorf("Deployment/%s: %w", w.app, err))
+	}
+	for _, c := range next.Spec.Template.Spec.Containers {
+		for _, e := range c.Env {
+			if _, ok := w.env[e.Name]; !ok || c.Name != l.container {
+				more = append(more, e.Value) // from a patch, maybe that of an earlier release
+			}
+		}
+	}
+	known, err := t.secretsOf(ctx, l.secrets, before.Spec.Template.Spec, next.Spec.Template.Spec)
+	if err != nil {
+		return nil, t.redactor(l.secrets, more...).Error(err)
+	}
+	hide := slices.Concat(more, values(known))
+	shown.red = t.redactor(nil, hide...)
 
 	// A rollback needs to know the app's port, because a patch may have added others to the container. The names say which variables are from the app and which from a patch.
 	sent := maps.Clone(podTemplate(w.deployment))
@@ -695,9 +773,11 @@ func (t *Target) finish(ctx context.Context, l *live, w *want, given []string) (
 	}
 
 	w.warnings = append(w.warnings, l.warnings(w, after)...)
-	run := &rollout{t: t, app: w.app, objects: changed, guard: []*object{deployment}, release: release, secret: w, red: shown.red}
+	run := &rollout{t: t, app: w.app, objects: changed, guard: []*object{deployment}, release: release, secret: w, hide: hide, red: shown.red}
 	if service != nil {
 		run.guard = append(run.guard, service)
+	} else if l.service != nil && isOurs(l.service, w.app) {
+		run.guard = append(run.guard, deletion(services, l.service))
 	}
 	return deployer.NewPlan(changes(changed), w.warnings, run.apply), nil
 }
@@ -742,7 +822,7 @@ func secretDocument(w *want) map[string]any {
 }
 
 func deletion(k kind, u *unstructured.Unstructured) *object {
-	return &object{kind: k, name: u.GetName(), live: u, change: deployer.Change{Action: deployer.Delete, Resource: k.name + "/" + u.GetName()}}
+	return &object{kind: k, name: u.GetName(), live: u, keepReplicas: true, change: deployer.Change{Action: deployer.Delete, Resource: k.name + "/" + u.GetName()}}
 }
 
 func changes(objects []*object) []deployer.Change {
@@ -922,15 +1002,18 @@ func (t *Target) PlanDestroy(ctx context.Context, app string) (*deployer.Plan, e
 	if err := deployer.ValidateName(app); err != nil {
 		return nil, err
 	}
-	var objects []*object
+	var objects, guard []*object
 	var foreign []*unstructured.Unstructured
-	for _, k := range []kind{services, deployments} {
+	var pod corev1.PodSpec
+	// The Deployment goes first: every deploy changes it, so if one gets in between, nothing has been deleted yet.
+	for _, k := range []kind{deployments, services} {
 		u, err := t.get(ctx, k, app)
 		if err != nil {
 			return nil, t.redactor(nil).Error(err)
 		}
 		switch {
 		case u == nil:
+			guard = append(guard, &object{kind: k, name: app})
 		case !isOurs(u, app):
 			foreign = append(foreign, u)
 		default:
@@ -938,6 +1021,14 @@ func (t *Target) PlanDestroy(ctx context.Context, app string) (*deployer.Plan, e
 				return nil, err
 			}
 			objects = append(objects, deletion(k, u))
+			guard = append(guard, objects[len(objects)-1])
+			if k == deployments {
+				var d appsv1.Deployment
+				if err := decode(u, &d); err != nil {
+					return nil, err
+				}
+				pod = d.Spec.Template.Spec
+			}
 		}
 	}
 	own, err := t.ownSecrets(ctx, app)
@@ -955,6 +1046,10 @@ func (t *Target) PlanDestroy(ctx context.Context, app string) (*deployer.Plan, e
 		}
 		warnings = append(warnings, fmt.Sprintf("%s/%s stays, because this library did not create it", u.GetKind(), app))
 	}
-	run := &rollout{t: t, app: app, objects: objects, destroy: true, red: t.redactor(own)}
+	known, err := t.secretsOf(ctx, own, pod)
+	if err != nil {
+		return nil, t.redactor(own).Error(err)
+	}
+	run := &rollout{t: t, app: app, objects: objects, guard: guard, destroy: true, red: t.redactor(known)}
 	return deployer.NewPlan(changes(objects), warnings, run.apply), nil
 }

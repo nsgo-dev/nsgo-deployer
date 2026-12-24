@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
 
 // stream is the log of one container run.
@@ -95,8 +96,8 @@ func (t *Target) tail(ctx context.Context, p *corev1.Pod) string {
 // Logs implements deployer.Target. It reads the app's container in every pod that still exists; the cluster keeps nothing of pods that are gone. Known secret values are masked, so the caller needs the right to read the Secrets the pods use.
 func (t *Target) Logs(ctx context.Context, app string, opts deployer.LogOptions) iter.Seq2[deployer.LogLine, error] {
 	return func(yield func(deployer.LogLine, error) bool) {
-		red := t.redactor(nil)
-		fail := func(err error) { yield(deployer.LogLine{}, red.Error(err)) }
+		m := &logMask{t: t, app: app, names: map[string]bool{}, red: t.redactor(nil)}
+		fail := func(err error) { yield(deployer.LogLine{}, m.red.Error(err)) }
 		if err := deployer.ValidateName(app); err != nil {
 			fail(err)
 			return
@@ -108,33 +109,50 @@ func (t *Target) Logs(ctx context.Context, app string, opts deployer.LogOptions)
 			fail(err)
 			return
 		}
-		if red, err = t.redactorFor(ctx, d, app); err != nil {
-			red = t.redactor(nil)
-			fail(fmt.Errorf("reading the Secrets whose values must be masked: %w", err))
-			return
+		show := func(l deployer.LogLine) bool {
+			l.Text = m.red.String(l.Text)
+			return yield(l, nil)
 		}
 		if opts.Follow {
-			err = t.follow(ctx, app, opts.Since, func(l deployer.LogLine) bool {
-				l.Text = red.String(l.Text)
-				return yield(l, nil)
-			}, func(d *appsv1.Deployment) error {
-				// A deploy during the follow may bring new secrets.
-				now, err := t.redactorFor(ctx, d, app)
-				if err == nil {
-					red = now
-				}
-				return err
-			})
+			err = t.follow(ctx, m, opts.Since, show)
 		} else {
-			err = t.recorded(ctx, d, app, opts.Since, func(l deployer.LogLine) bool {
-				l.Text = red.String(l.Text)
-				return yield(l, nil)
-			})
+			err = t.recorded(ctx, m, d, opts.Since, show)
 		}
 		if err != nil && !errors.Is(err, errStopped) {
 			fail(err)
 		}
 	}
+}
+
+// logMask hides secret values in an app's log. It keeps what it has learned, because pods of an earlier release go on writing after their Secret is gone.
+type logMask struct {
+	t     *Target
+	app   string
+	names map[string]bool // the Secrets whose values are known
+	hide  []string
+	red   *redact.Redactor
+}
+
+func (m *logMask) learn(ctx context.Context, d *appsv1.Deployment, all []corev1.Pod) error {
+	known, err := m.t.visibleSecrets(ctx, m.app, d, all)
+	if err != nil {
+		return err
+	}
+	for _, s := range known {
+		m.names[s.Name] = true
+	}
+	m.hide = append(m.hide, values(known)...)
+	slices.Sort(m.hide)
+	m.hide = slices.Compact(m.hide)
+	m.red = m.t.redactor(nil, m.hide...)
+	return nil
+}
+
+// covers is false for a pod that uses a Secret of ours which was cleaned up before it could be read. Such a pod is about to stop, and what to hide in its log is unknown.
+func (m *logMask) covers(p *corev1.Pod) bool {
+	return !slices.ContainsFunc(secretNames(p.Spec), func(name string) bool {
+		return strings.HasPrefix(name, secretPrefix(m.app)) && !m.names[name]
+	})
 }
 
 // errStopped means the caller asked for no more lines, so it must not be called again.
@@ -164,9 +182,12 @@ func run(p *corev1.Pod, app string) (name string, restarts int32, started bool) 
 }
 
 // recorded yields what the pods have written so far, merged by time.
-func (t *Target) recorded(ctx context.Context, d *appsv1.Deployment, app string, since time.Time, yield func(deployer.LogLine) bool) error {
+func (t *Target) recorded(ctx context.Context, m *logMask, d *appsv1.Deployment, since time.Time, yield func(deployer.LogLine) bool) error {
 	all, err := t.pods(ctx, d)
 	if err != nil {
+		return err
+	}
+	if err := m.learn(ctx, d, all); err != nil {
 		return err
 	}
 	type source struct {
@@ -188,7 +209,10 @@ func (t *Target) recorded(ctx context.Context, d *appsv1.Deployment, app string,
 		return err == nil, err
 	}
 	for i := range all {
-		name, restarts, started := run(&all[i], app)
+		if !m.covers(&all[i]) {
+			continue
+		}
+		name, restarts, started := run(&all[i], m.app)
 		var runs []map[string]string
 		if restarts > 0 {
 			// The run before the last restart is usually the one that explains it.
@@ -235,7 +259,7 @@ func (t *Target) recorded(ctx context.Context, d *appsv1.Deployment, app string,
 }
 
 // follow yields lines as they are written, from every pod that exists or appears, until ctx ends. Lines of different pods come in the order they arrive.
-func (t *Target) follow(ctx context.Context, app string, since time.Time, yield func(deployer.LogLine) bool, refresh func(*appsv1.Deployment) error) error {
+func (t *Target) follow(ctx context.Context, m *logMask, since time.Time, yield func(deployer.LogLine) bool) error {
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	defer wg.Wait()
@@ -245,29 +269,33 @@ func (t *Target) follow(ctx context.Context, app string, since time.Time, yield 
 	ended := make(chan types.UID)
 	open := map[types.UID]bool{}
 	last := map[types.UID]time.Time{} // of the lines passed on, to continue after a restart
-	release := ""
+	seen := map[string]bool{}
+	start := func(p *corev1.Pod) string { _, restarts, _ := run(p, m.app); return fmt.Sprint(p.UID, "/", restarts) }
 	poll := time.NewTicker(t.poll)
 	defer poll.Stop()
 	for {
-		d, err := t.deployment(ctx, app)
+		d, err := t.deployment(ctx, m.app)
 		if err != nil {
 			return err
-		}
-		if now := d.Spec.Template.Annotations[releaseAnnotation]; now != release {
-			if err := refresh(d); err != nil {
-				return err
-			}
-			release = now
 		}
 		all, err := t.pods(ctx, d)
 		if err != nil {
 			return err
 		}
+		// Before the log of a new pod or container is opened, because a deploy during the follow may bring new secrets, and a restarted container reads them again.
+		if slices.ContainsFunc(all, func(p corev1.Pod) bool { return !seen[start(&p)] }) {
+			if err := m.learn(ctx, d, all); err != nil {
+				return err
+			}
+			for i := range all {
+				seen[start(&all[i])] = true
+			}
+		}
 		for i := range all {
 			p := &all[i]
-			name, restarts, started := run(p, app)
+			name, restarts, started := run(p, m.app)
 			// While a crashed container waits for its next run, the cluster serves the log of the last one.
-			if !started && restarts == 0 || open[p.UID] {
+			if !started && restarts == 0 || open[p.UID] || !m.covers(p) {
 				continue
 			}
 			from := since

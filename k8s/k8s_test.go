@@ -211,12 +211,47 @@ func TestTwoWriters(t *testing.T) {
 		if winner < 0 || !errors.Is(errs[1-winner], deployer.ErrStale) || errors.Is(errs[1-winner], deployer.ErrNotOwned) {
 			t.Fatalf("round %d: %v", round, errs)
 		}
-		if p := c.plan(c.target(), apps[winner]); !p.Empty() {
-			t.Errorf("round %d: the winner's app is not what runs: %s", round, resources(p))
+		// The loser leaves its Secret, and the next deploy removes it.
+		p := c.plan(c.target(), apps[winner])
+		if got := resources(p); got != "" && got != "delete Secret" {
+			t.Errorf("round %d: the winner's app is not what runs: %s", round, got)
 		}
+		c.apply(p, nil)
 		if l := c.secrets(); len(l) != 1 {
 			t.Errorf("round %d leaves %d secrets", round, len(l))
 		}
+	}
+}
+
+// Two pipelines deploy the same commit. The second finds the Secret the first has just written, uses it and wins.
+func TestLoserKeepsTheSecret(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	slow := c.target(c.before(http.MethodPost, "/deployments", func() { c.deploy(web()) }))
+	if err := c.plan(slow, web()).Apply(t.Context(), nil); !errors.Is(err, deployer.ErrStale) {
+		t.Errorf("the slower deploy: %v", err)
+	}
+	if l := c.secrets(); len(l) != 1 || envOf(c.deployment())["KEY"] != "secret:"+l[0].Name {
+		t.Errorf("the winner refers to %s, and there are %d secrets", envOf(c.deployment())["KEY"], len(l))
+	}
+}
+
+// Someone goes back to the old release, and so to its Secret, in the instant before a deploy cleans it up.
+func TestCleanupPutsBackAUsedSecret(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	c.deploy(web())
+	old := c.deployment().Spec.Template
+	target := c.target(c.before(http.MethodDelete, "/"+c.secrets()[0].Name, func() {
+		c.edit(func(d *appsv1.Deployment) { d.Spec.Template = old })
+	}))
+	err := c.plan(target, web(func(a *deployer.App) { a.Secrets["KEY"] = deployer.NewSecret("rotated-value") })).Apply(t.Context(), nil)
+	if !errors.Is(err, deployer.ErrStale) {
+		t.Errorf("the deploy that was undone: %v", err)
+	}
+	used := strings.TrimPrefix(envOf(c.deployment())["KEY"], "secret:")
+	if !slices.ContainsFunc(c.secrets(), func(s corev1.Secret) bool { return s.Name == used && string(s.Data["KEY"]) == marker }) {
+		t.Errorf("Secret %s is gone although the Deployment uses it", used)
 	}
 }
 
@@ -496,6 +531,53 @@ func TestNotOwned(t *testing.T) {
 	}
 }
 
+// The ports of an adopted object that someone else set stay, so a new one must not take the name of any of them.
+func TestAdoptedPortCanChange(t *testing.T) {
+	for name, first := range map[string]int{"after adopting": 80, "while adopting": 8080} {
+		t.Run(name, func(t *testing.T) {
+			c := newCluster(t)
+			c.controllers()
+			c.foreign(nil)
+			c.edit(func(d *appsv1.Deployment) {
+				pod := &d.Spec.Template.Spec
+				pod.Containers[0].Ports = []corev1.ContainerPort{{Name: "http", ContainerPort: 80}}
+				pod.Containers = append(pod.Containers, corev1.Container{Name: "sidecar", Image: "side:1", Ports: []corev1.ContainerPort{{Name: "http-8080", ContainerPort: 9100}}})
+				metav1.SetMetaDataAnnotation(&d.Spec.Template.ObjectMeta, containerAnnotation, "nginx")
+			})
+			// As `kubectl expose` makes it: a single port needs no name.
+			_, err := c.kube.CoreV1().Services(c.ns).Create(t.Context(), &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "web"}, Spec: corev1.ServiceSpec{Selector: map[string]string{"run": "other"}, Ports: []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(80)}}}}, metav1.CreateOptions{FieldManager: "kubectl-expose"})
+			c.must(err)
+			ports := []int{first, 8080, 9090, 80}
+			for _, port := range ports {
+				app := web(func(a *deployer.App) { a.Port = port })
+				c.apply(c.target(adopt).Plan(t.Context(), app))
+				if p := c.plan(c.target(), app); !p.Empty() {
+					t.Errorf("port %d: then plans %+v", port, p.Changes)
+				}
+				names := map[string]int32{}
+				for _, box := range c.deployment().Spec.Template.Spec.Containers {
+					for _, p := range box.Ports {
+						if names[p.Name] != 0 {
+							t.Errorf("port %d: two ports are named %s", port, p.Name)
+						}
+						names[p.Name] = p.ContainerPort
+					}
+				}
+				i := slices.IndexFunc(c.service().Spec.Ports, func(p corev1.ServicePort) bool { return int(p.Port) == port })
+				if i < 0 {
+					t.Fatalf("port %d: the Service has %+v", port, c.service().Spec.Ports)
+				}
+				if to := c.service().Spec.Ports[i].TargetPort; to.IntValue() != port && int(names[to.StrVal]) != port {
+					t.Errorf("port %d: the Service sends to %s of %v", port, to.String(), names)
+				}
+			}
+			if p := c.service().Spec.Ports; len(p) != 1 {
+				t.Errorf("ports of ours stay behind: %+v", p)
+			}
+		})
+	}
+}
+
 func TestKeepSecrets(t *testing.T) {
 	c := newCluster(t)
 	c.controllers()
@@ -695,7 +777,7 @@ func TestDestroy(t *testing.T) {
 	c.deploy(web())
 	p, err := target.PlanDestroy(t.Context(), "web")
 	c.must(err)
-	if got := resources(p); got != "delete Service/web, delete Deployment/web, delete Secret" {
+	if got := resources(p); got != "delete Deployment/web, delete Service/web, delete Secret" {
 		t.Fatal(got)
 	}
 	c.apply(p, nil)
@@ -719,6 +801,73 @@ func TestDestroy(t *testing.T) {
 }
 
 // wipe deletes the Deployment without asking the target.
+// A plan that is refused as stale must not have deleted anything.
+func TestStaleDeletion(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	editService := func() {
+		s := c.service()
+		metav1.SetMetaDataAnnotation(&s.ObjectMeta, "note", time.Now().String())
+		_, err := c.kube.CoreV1().Services(c.ns).Update(t.Context(), s, metav1.UpdateOptions{})
+		c.must(err)
+	}
+	destroy := func(target *Target) *deployer.Plan {
+		t.Helper()
+		p, err := target.PlanDestroy(t.Context(), "web")
+		c.must(err)
+		return p
+	}
+	refused := func(what string, p *deployer.Plan) {
+		t.Helper()
+		done := 0
+		err := p.Apply(t.Context(), func(e deployer.Event) {
+			if e.Done {
+				done++
+			}
+		})
+		if !errors.Is(err, deployer.ErrStale) || done != 0 {
+			t.Errorf("%s: %d changes were made before %v", what, done, err)
+		}
+		c.service()
+		if l := c.secrets(); len(l) != 1 || envOf(c.deployment())["KEY"] != "secret:"+l[0].Name {
+			t.Errorf("%s: %d secrets are left", what, len(l))
+		}
+	}
+	c.deploy(web())
+	p := destroy(c.target())
+	c.deploy(web(image("b")))
+	refused("destroy after another deploy", p)
+
+	p = destroy(c.target())
+	editService()
+	refused("destroy after an edit of the Service", p)
+
+	// Between the check of all objects and the first deletion.
+	refused("destroy during another deploy", destroy(c.target(c.before(http.MethodDelete, "/web", func() { c.deploy(web(image("c"))) }))))
+
+	// Without a port the Service goes at the end, but whether it may is known before the Deployment is written.
+	p = c.plan(c.target(), web(func(a *deployer.App) { a.Port, a.HealthPath = 0, "" }))
+	editService()
+	refused("dropping the port after an edit of the Service", p)
+
+	// An autoscaler is no other deploy.
+	p = destroy(c.target())
+	c.scale(3)
+	c.apply(p, nil)
+
+	// A Service appears next to a worker.
+	c.deploy(web(func(a *deployer.App) { a.Port, a.HealthPath = 0, "" }))
+	p = destroy(c.target())
+	c.deploy(web())
+	refused("destroy after a deploy that added a Service", p)
+
+	// Only the Service was there, and the other deploy did not have to change it.
+	c.must(c.kube.AppsV1().Deployments(c.ns).Delete(t.Context(), "web", metav1.DeleteOptions{}))
+	p = destroy(c.target())
+	c.deploy(web())
+	refused("destroy after a deploy that added the Deployment", p)
+}
+
 func (c *cluster) wipe() {
 	c.Helper()
 	c.must(c.kube.AppsV1().Deployments(c.ns).Delete(c.Context(), "web", metav1.DeleteOptions{PropagationPolicy: new(metav1.DeletePropagationBackground)}))
@@ -856,6 +1005,72 @@ func TestNoSecretInOutput(t *testing.T) {
 			t.Errorf("the output has no %s, so this test checks too little", want)
 		}
 	}
+}
+
+// The pods can also see Secrets that this library did not create, and the cluster or the app may repeat their values.
+func TestOtherSecretsAreHidden(t *testing.T) {
+	bad := func(a *deployer.App) {
+		a.Image = "bad:1"
+		a.Secrets = map[string]deployer.Secret{"KEY": deployer.NewSecret("our-own-value")}
+	}
+	start := func(t *testing.T, value string) *cluster {
+		c := newCluster(t)
+		c.controllers()
+		_, err := c.kube.CoreV1().Secrets(c.ns).Create(t.Context(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "theirs"}, StringData: map[string]string{"TOKEN": value}}, metav1.CreateOptions{})
+		c.must(err)
+		return c
+	}
+	// The simulated kubelet repeats the marker in its message.
+	check := func(c *cluster, p *deployer.Plan, err error) {
+		c.Helper()
+		c.must(err)
+		var out strings.Builder
+		err = p.Apply(c.Context(), func(e deployer.Event) { out.WriteString(e.Message + "\n") })
+		if !errors.Is(err, deployer.ErrUnhealthy) {
+			c.Errorf("Apply: %v", err)
+		}
+		for what, text := range map[string]string{"the events": out.String(), "the error": err.Error()} {
+			if strings.Contains(text, marker) || !strings.Contains(text, "token=[secret]") {
+				c.Errorf("%s: %s", what, text)
+			}
+		}
+	}
+	t.Run("added by someone else", func(t *testing.T) {
+		c := start(t, marker)
+		c.deploy(web(bad, image("a")))
+		c.edit(func(d *appsv1.Deployment) {
+			d.Spec.Template.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "theirs"}}}}
+		})
+		p, err := c.target().Plan(t.Context(), web(bad))
+		check(c, p, err)
+	})
+	t.Run("new in the patch", func(t *testing.T) {
+		c := start(t, marker)
+		p, err := c.target(func(cfg *Config) {
+			cfg.DeploymentPatch = json.RawMessage(`{"spec":{"template":{"spec":{"containers":[{"name":"web","env":[{"name":"T","valueFrom":{"secretKeyRef":{"name":"theirs","key":"TOKEN"}}}]}]}}}}`)
+		}).Plan(t.Context(), web(bad))
+		check(c, p, err)
+	})
+	t.Run("rotated after the plan", func(t *testing.T) {
+		c := start(t, "the-value-before")
+		p, err := c.target(func(cfg *Config) {
+			cfg.DeploymentPatch = json.RawMessage(`{"spec":{"template":{"spec":{"volumes":[{"name":"v","projected":{"sources":[{"secret":{"name":"theirs"}}]}}]}}}}`)
+		}).Plan(t.Context(), web(bad))
+		c.must(err)
+		_, err = c.kube.CoreV1().Secrets(c.ns).Update(t.Context(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "theirs"}, StringData: map[string]string{"TOKEN": marker}}, metav1.UpdateOptions{})
+		check(c, p, err)
+	})
+	t.Run("back with a rollback", func(t *testing.T) {
+		c := start(t, "unused-value")
+		p, err := c.target(func(cfg *Config) {
+			cfg.DeploymentPatch = json.RawMessage(`{"spec":{"template":{"spec":{"containers":[{"name":"web","env":[{"name":"T","value":"` + marker + `"}]}]}}}}`)
+		}).Plan(t.Context(), web(bad))
+		check(c, p, err)
+		first := c.deployment().Spec.Template.Annotations[releaseAnnotation]
+		c.deploy(web(bad, image("a")))
+		p, err = c.target().PlanRollback(t.Context(), "web", first)
+		check(c, p, err)
+	})
 }
 
 func TestCancelStopsWaiting(t *testing.T) {
