@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/printable"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 	"github.com/nsgo-dev/nsgo/ui"
@@ -36,6 +37,7 @@ type tail struct {
 
 // add keeps line for the next take, and reports whether the caller has to ask for one.
 func (t *tail) add(line deployer.LogLine) bool {
+	line.Instance, line.Text = printable.Text(line.Instance, ""), printable.Text(line.Text, "\t")
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.pending = append(t.pending, line)

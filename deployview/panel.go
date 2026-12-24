@@ -6,6 +6,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/deployview/locales"
+	"github.com/nsgo-dev/nsgo-deployer/internal/printable"
 	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
@@ -75,7 +76,7 @@ func errorText(err error) string {
 	if err == nil {
 		return ""
 	}
-	return err.Error()
+	return printable.Text(err.Error(), "\n\t")
 }
 
 // Dot is the app's state as a small colored mark, for a host's list of apps.
@@ -202,7 +203,7 @@ func (v *view) facts(s statusShown) core.Node {
 		children = append(children, v.banner(bad, v.msgs.StatusFailed(), s.err))
 	}
 	if len(s.Problems) > 0 {
-		children = append(children, v.banner(bad, v.msgs.Problems(), strings.Join(s.Problems, "\n")))
+		children = append(children, v.banner(bad, v.msgs.Problems(), joined(s.Problems)))
 	}
 	var facts []core.Node
 	fact := func(label string, values ...core.Node) {
@@ -220,6 +221,11 @@ func (v *view) facts(s statusShown) core.Node {
 	if len(s.URLs) > 0 {
 		var links []core.Node
 		for _, u := range s.URLs {
+			// Only a web address opens: a platform's answer must not start another program.
+			if !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://") || printable.Text(u, "") != u {
+				links = append(links, v.code(u, ""))
+				continue
+			}
 			links = append(links, ui.Link{Text: u, Href: u, Style: ui.TypeBody.Merge(core.Style{AlignSelf: core.AlignStart, TextDecoration: core.TextDecorationUnderline})})
 		}
 		fact(v.msgs.Address(), links...)
@@ -244,9 +250,18 @@ func (v *view) card() core.Style {
 	return core.Style{Background: v.colors.Surface(), CornerRadius: 8, BorderWidth: 1, BorderColor: v.colors.Border()}
 }
 
+// joined is each text on a line of its own.
+func joined(texts []string) string {
+	out := make([]string, len(texts))
+	for i, s := range texts {
+		out[i] = printable.Text(s, "")
+	}
+	return strings.Join(out, "\n")
+}
+
 // code is text from a platform that people copy, such as an image or an ID.
 func (v *view) code(s, testID string) core.Node {
-	return core.Text{Content: s, TestID: testID, Style: ui.TypeCode, StyleFunc: ui.Colored(v.colors.Text), Selectable: core.SelectableOn}
+	return core.Text{Content: printable.Text(s, ""), TestID: testID, Style: ui.TypeCode, StyleFunc: ui.Colored(v.colors.Text), Selectable: core.SelectableOn}
 }
 
 type tone uint8

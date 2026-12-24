@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/printable"
 	"github.com/nsgo-dev/nsgo/core"
 )
 
@@ -18,6 +19,9 @@ const (
 
 // Model follows one app on one target. Its methods belong to the engine's goroutine; every call to the target runs on a goroutine of its own.
 type Model struct {
+	// Destination says where the target deploys to, in words for a person to check. It is shown beside the button that confirms a plan. Set it before the first Panel shows the model.
+	Destination string
+
 	cx       *core.Scope
 	target   deployer.Target
 	app      deployer.App
@@ -217,7 +221,7 @@ func (r *review) progress(e deployer.Event) {
 		done[e.Change] = true
 		r.done.Set(done)
 	}
-	if e.Message != "" {
+	if e.Message = printable.Text(e.Message, "\t"); e.Message != "" {
 		events := append(r.events.GetUntracked(), e)
 		r.events.Set(events[max(0, len(events)-maxEvents):])
 	}

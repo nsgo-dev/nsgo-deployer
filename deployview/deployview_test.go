@@ -543,6 +543,57 @@ func TestSpeaksChinese(t *testing.T) {
 }
 
 // TestImportsNoPlatform keeps the view embeddable: a host that deploys to one platform must not link the others.
+// TestShowsWhereAPlanGoes looks for the destination wherever a plan can be confirmed, and only there.
+func TestShowsWhereAPlanGoes(t *testing.T) {
+	t.Parallel()
+	const where = "Docker on deploy@192.0.2.10:22"
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		m := Bind(cx, newFake(), testApp())
+		m.Destination = where
+		return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{Panel{Model: m}}}
+	}, nsgotest.Size(900, 700), nsgotest.Idiom(core.IdiomDesktop))
+	app.WaitFor("id:release-r3", wait)
+	if shows(app, where) {
+		t.Error("the destination is on screen without a plan to confirm")
+	}
+	openPlan(t, app)
+	mustShow(t, app, where)
+	app.Press("id:leave")
+	app.Press("id:more")
+	app.Press("id:destroy")
+	app.WaitFor("id:confirm-name", wait)
+	mustShow(t, app, where)
+}
+
+// TestShowsHiddenCharacters uses text that a project file or a platform could send to reorder or hide part of a plan.
+func TestShowsHiddenCharacters(t *testing.T) {
+	t.Parallel()
+	const sent, shown = "a\u202eb\x1b[2Kc", `a\u202eb\x1b[2Kc`
+	f := newFake()
+	f.changes = []deployer.Change{{Action: deployer.Update, Resource: "R" + sent, Native: json.RawMessage("{\"n\":\"n\u202en\"}"), Fields: []deployer.FieldChange{{Path: "p" + sent, Old: "o" + sent, New: "n" + sent}}}}
+	f.warnings = []string{"w" + sent}
+	f.apply = func(_ context.Context, emit func(deployer.Event)) error {
+		emit(deployer.Event{Change: 0, Message: "e" + sent})
+		return errors.New("f" + sent)
+	}
+	f.logs = []deployer.LogLine{{Instance: "i" + sent, Text: "l" + sent}, {Instance: "other", Text: "x"}}
+	app := start(t, f)
+	openPlan(t, app)
+	mustShow(t, app, "R"+shown, "p"+shown, "o"+shown, "n"+shown, "w"+shown)
+	app.Press("id:native-R" + sent)
+	mustShow(t, app, `n\u202en`)
+	app.Press("id:apply")
+	app.WaitFor("id:plan-again", wait)
+	mustShow(t, app, "e"+shown, "f"+shown)
+	app.Press("id:leave")
+	app.Press("id:tab-logs")
+	app.WaitUntil(wait, func() bool { return shows(app, "l"+shown) })
+	mustShow(t, app, "i"+shown)
+	if text := strings.Join(app.Texts(), "\n"); strings.ContainsAny(text, "\u202e\x1b") {
+		t.Errorf("a hidden character is on screen: %q", text)
+	}
+}
+
 func TestImportsNoPlatform(t *testing.T) {
 	t.Parallel()
 	out, err := exec.Command("go", "list", "-deps", ".").Output()
@@ -552,7 +603,7 @@ func TestImportsNoPlatform(t *testing.T) {
 	const module = "github.com/nsgo-dev/nsgo-deployer"
 	for pkg := range strings.Lines(string(out)) {
 		pkg = strings.TrimSpace(pkg)
-		if strings.HasPrefix(pkg, module) && pkg != module && !strings.HasPrefix(pkg, module+"/deployview") {
+		if strings.HasPrefix(pkg, module) && pkg != module && !strings.HasPrefix(pkg, module+"/deployview") && pkg != module+"/internal/printable" {
 			t.Errorf("deployview imports %s", pkg)
 		}
 	}

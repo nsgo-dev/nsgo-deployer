@@ -1,0 +1,25 @@
+// Package printable makes text from project files and platforms safe to show. Such text is untrusted: a control or bidirectional character could reorder or hide part of a plan that a person is about to confirm.
+package printable
+
+import (
+	"strconv"
+	"strings"
+	"unicode"
+)
+
+// Text shows every character of s that would not appear as itself as an escape, except those in keep.
+func Text(s, keep string) string {
+	hidden := func(r rune) bool { return !unicode.IsPrint(r) && !strings.ContainsRune(keep, r) }
+	if !strings.ContainsFunc(s, hidden) {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if hidden(r) {
+			b.WriteString(strings.Trim(strconv.QuoteRune(r), "'"))
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}

@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/printable"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 	"github.com/nsgo-dev/nsgo/ui"
@@ -18,12 +18,18 @@ import (
 func (v *view) review(r *review) core.Node {
 	return core.View{Style: ui.FillRest, TestID: "review", Children: []core.Node{
 		core.Dynamic(func(*core.Scope) core.Node {
-			body, actions := v.phase(r, r.phase.Get())
+			p := r.phase.Get()
+			body, actions := v.phase(r, p)
+			footer := []core.Node{row(8, core.Edges{}, actions...)}
+			// The project file chose this place, so it stands beside the button that acts on it.
+			if to := printable.Text(v.m.Destination, ""); to != "" && p == ready && !r.made.Empty() {
+				footer = append([]core.Node{core.Text{Content: to, TestID: "destination", Style: ui.TypeBody.Merge(core.Style{TextAlign: core.TextAlignEnd}), StyleFunc: ui.Colored(v.colors.Text), Selectable: core.SelectableOn}}, footer...)
+			}
 			return core.View{Style: ui.FillRest, Children: []core.Node{
 				core.Scroll{Style: ui.FillRest, Children: []core.Node{
 					core.View{Style: core.Style{Padding: core.Edges{Top: 4, Bottom: 20, Left: gutter, Right: gutter}, Gap: 14}, Children: append([]core.Node{v.title(r)}, body...)},
 				}},
-				core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, Padding: core.Symmetric(12, gutter), Borders: core.Edges{Top: 1}}, StyleFunc: v.hairline, Children: actions},
+				core.View{Style: core.Style{Gap: 8, Padding: core.Symmetric(12, gutter), Borders: core.Edges{Top: 1}}, StyleFunc: v.hairline, Children: footer},
 			}}
 		}),
 	}}
@@ -36,7 +42,7 @@ func (v *view) title(r *review) core.Node {
 	case deploy:
 		title = v.msgs.PlanDeploy(name)
 	case rollback:
-		title = v.msgs.PlanRollback(name, r.release.ID)
+		title = v.msgs.PlanRollback(name, printable.Text(r.release.ID, ""))
 	case destroy:
 		title = v.msgs.PlanDestroy(name)
 	}
@@ -62,7 +68,7 @@ func (v *view) phase(r *review, p phase) (body, actions []core.Node) {
 		return body, []core.Node{leave(v.msgs.Cancel(), ui.ButtonSecondary)}
 
 	case planFailed:
-		return []core.Node{v.banner(bad, v.msgs.PlanFailed(), r.err.Error())},
+		return []core.Node{v.banner(bad, v.msgs.PlanFailed(), errorText(r.err))},
 			[]core.Node{leave(v.msgs.Close(), ui.ButtonSecondary), again(v.msgs.TryAgain())}
 
 	case ready:
@@ -87,11 +93,11 @@ func (v *view) phase(r *review, p phase) (body, actions []core.Node) {
 	case p == stopped:
 		result = v.banner(caution, v.msgs.Stopped(), v.msgs.StoppedDetail())
 	case errors.Is(r.err, deployer.ErrStale):
-		result = v.banner(caution, v.msgs.Stale(), v.msgs.StaleDetail()+"\n"+r.err.Error())
+		result = v.banner(caution, v.msgs.Stale(), v.msgs.StaleDetail()+"\n"+errorText(r.err))
 	case errors.Is(r.err, deployer.ErrUnhealthy):
-		result = v.banner(bad, v.msgs.Unhealthy(), r.err.Error())
+		result = v.banner(bad, v.msgs.Unhealthy(), errorText(r.err))
 	default:
-		result = v.banner(bad, v.msgs.ApplyFailed(), r.err.Error())
+		result = v.banner(bad, v.msgs.ApplyFailed(), errorText(r.err))
 	}
 	return append([]core.Node{result}, v.progress(r)...), actions
 }
@@ -127,7 +133,7 @@ func (v *view) plan(r *review) []core.Node {
 		warnings = append([]string{v.msgs.NeverHealthy()}, warnings...)
 	}
 	if len(warnings) > 0 {
-		out = append(out, v.banner(caution, v.msgs.Warnings(), strings.Join(warnings, "\n")))
+		out = append(out, v.banner(caution, v.msgs.Warnings(), joined(warnings)))
 	}
 	if r.made.Empty() {
 		return append(out, v.banner(good, v.msgs.UpToDate(), ""))
@@ -164,10 +170,10 @@ func (c change) Render(cx *core.Scope) core.Node {
 	head := []core.Node{
 		ui.Icon(icon, 14, tint),
 		ui.Text(word, 13, ui.Medium, tint),
-		core.Text{Content: c.c.Resource, Style: ui.TypeCode.Merge(core.Style{FontWeight: ui.Medium, FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}), StyleFunc: ui.Colored(c.colors.Text)},
+		core.Text{Content: printable.Text(c.c.Resource, ""), Style: ui.TypeCode.Merge(core.Style{FontWeight: ui.Medium, FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}), StyleFunc: ui.Colored(c.colors.Text)},
 	}
 	if len(c.c.Native) > 0 {
-		head = append(head, ui.IconButton{Icon: lucide.Braces, Label: c.msgs.ShowNative(c.c.Resource), Selected: open.Get, OnPress: func() { open.Update(func(o bool) bool { return !o }) }, TestID: "native-" + c.c.Resource})
+		head = append(head, ui.IconButton{Icon: lucide.Braces, Label: c.msgs.ShowNative(printable.Text(c.c.Resource, "")), Selected: open.Get, OnPress: func() { open.Update(func(o bool) bool { return !o }) }, TestID: "native-" + c.c.Resource})
 	}
 	children := []core.Node{core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, MinHeight: core.Pt(28)}, Children: head}}
 	for _, f := range c.c.Fields {
@@ -183,7 +189,8 @@ func (c change) Render(cx *core.Scope) core.Node {
 
 // field is one value that differs, the old one struck through before the new one.
 func (v *view) field(f deployer.FieldChange) core.Node {
-	old := core.Span{Content: f.Old, StyleFunc: func() core.Style {
+	before, after := printable.Text(f.Old, ""), printable.Text(f.New, "")
+	old := core.Span{Content: before, StyleFunc: func() core.Style {
 		return core.Style{Color: v.colors.Muted(), TextDecoration: core.TextDecorationLineThrough}
 	}}
 	arrow := core.Span{Content: "  \u2192  ", StyleFunc: ui.Colored(v.colors.Faint)}
@@ -192,16 +199,16 @@ func (v *view) field(f deployer.FieldChange) core.Node {
 	case f.New == "" && f.Old != "":
 		spans = []core.Span{old, arrow, {Content: v.msgs.Removed(), StyleFunc: ui.Colored(v.colors.Danger)}}
 	case f.Old == "":
-		spans = []core.Span{{Content: f.New}}
+		spans = []core.Span{{Content: after}}
 	default:
-		spans = []core.Span{old, arrow, {Content: f.New}}
+		spans = []core.Span{old, arrow, {Content: after}}
 	}
 	value := []core.Node{core.Text{Spans: spans, Style: ui.TypeCode, StyleFunc: ui.Colored(v.colors.Text), Selectable: core.SelectableOn}}
 	if f.Drift {
 		value = append(value, ui.Badge{Text: v.msgs.Drift(), Variant: ui.BadgeWarn})
 	}
 	return core.View{Style: core.Style{Direction: core.Row, Gap: 12, Padding: core.Edges{Left: 22}}, Children: []core.Node{
-		core.Text{Content: f.Path, Style: ui.TypeCode.Merge(core.Style{Width: core.Pct(34), FlexShrink: core.NoShrink}), StyleFunc: ui.Colored(v.colors.Muted)},
+		core.Text{Content: printable.Text(f.Path, ""), Style: ui.TypeCode.Merge(core.Style{Width: core.Pct(34), FlexShrink: core.NoShrink}), StyleFunc: ui.Colored(v.colors.Muted)},
 		core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Direction: core.Row, Wrap: core.Wrap, AlignItems: core.AlignCenter, Gap: 8}, Children: value},
 	}}
 }
@@ -219,6 +226,8 @@ func (n native) Render(cx *core.Scope) core.Node {
 	if json.Indent(&out, n.c.Native, "", "  ") == nil {
 		text = out.String()
 	}
+	// Inside a JSON string an escape still means the same character.
+	text = printable.Text(text, "\n\t")
 	return core.View{Style: core.Style{CornerRadius: 6, Margin: core.Edges{Top: 6, Left: 22, Right: 4}}, StyleFunc: ui.Filled(n.colors.Inset), Children: []core.Node{
 		core.Scroll{Style: core.Style{MaxHeight: core.Pt(280)}, Children: []core.Node{
 			core.View{Style: core.Style{Padding: core.All(12)}, Children: []core.Node{
@@ -326,7 +335,7 @@ func (v *view) step(r *review, i int, word, resource string) core.Node {
 		return v.colors.Muted()
 	})}
 	if resource != "" {
-		text = append(text, core.Text{Content: resource, Style: ui.TypeCode.Merge(core.Style{FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}), StyleFunc: ui.Colored(v.colors.Text)})
+		text = append(text, core.Text{Content: printable.Text(resource, ""), Style: ui.TypeCode.Merge(core.Style{FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}), StyleFunc: ui.Colored(v.colors.Text)})
 	}
 	return row(8, core.Symmetric(5, 14), text...)
 }

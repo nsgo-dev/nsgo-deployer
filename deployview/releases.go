@@ -4,6 +4,7 @@ import (
 	"reflect"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/printable"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 	"github.com/nsgo-dev/nsgo/ui"
@@ -54,13 +55,13 @@ func (r releases) release(rel deployer.Release, last string) core.Node {
 	if rel.Healthy {
 		icon, tint, health = lucide.CircleCheck, r.colors.Up, r.msgs.Healthy()
 	}
-	top := []core.Node{core.Text{Content: rel.Image, MaxLines: 1, EllipsizeMode: core.EllipsizeMiddle, Style: ui.TypeCode.Merge(core.Style{FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}), StyleFunc: ui.Colored(r.colors.Text)}}
+	top := []core.Node{core.Text{Content: printable.Text(rel.Image, ""), MaxLines: 1, EllipsizeMode: core.EllipsizeMiddle, Style: ui.TypeCode.Merge(core.Style{FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}), StyleFunc: ui.Colored(r.colors.Text)}}
 	if rel.Current {
 		top = append(top, ui.Badge{Text: r.msgs.Current(), Variant: ui.BadgeAccent})
 	} else if rel.ID == last {
 		top = append(top, ui.Badge{Text: r.msgs.LastHealthy(), Variant: ui.BadgeSuccess})
 	}
-	detail := rel.ID
+	detail := printable.Text(rel.ID, "")
 	if !rel.Time.IsZero() {
 		detail += "  \u00b7  " + r.msgs.ReleaseTime(rel.Time.Local())
 	}
@@ -74,7 +75,7 @@ func (r releases) release(rel deployer.Release, last string) core.Node {
 	switch {
 	case rel.Current:
 	case rel.NoRollback != "":
-		children = append(children, core.Text{Content: rel.NoRollback, MaxLines: 2, Style: ui.TypeCaption.Merge(core.Style{MaxWidth: core.Pt(220), TextAlign: core.TextAlignEnd}), StyleFunc: ui.Colored(r.colors.Muted)})
+		children = append(children, core.Text{Content: printable.Text(rel.NoRollback, ""), MaxLines: 2, Style: ui.TypeCaption.Merge(core.Style{MaxWidth: core.Pt(220), TextAlign: core.TextAlignEnd}), StyleFunc: ui.Colored(r.colors.Muted)})
 	default:
 		children = append(children, ui.Button{Text: r.msgs.RollBack(), Variant: ui.ButtonOutline, Size: ui.SizeSmall, OnPress: func() { r.m.reviewRollback(rel) }, TestID: "roll-back"})
 	}
