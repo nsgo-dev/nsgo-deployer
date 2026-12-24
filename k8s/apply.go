@@ -1,0 +1,459 @@
+package k8s
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"reflect"
+	"slices"
+	"strings"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/util/csaupgrade"
+
+	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
+)
+
+const (
+	pollEvery = time.Second
+	// grace is how long a container may be in trouble before the release counts as failed. One failed pull or crash often fixes itself.
+	grace = 15 * time.Second
+)
+
+// rollout carries out a plan.
+type rollout struct {
+	t       *Target
+	app     string
+	objects []*object
+	guard   []*object // everything the plan is based on, changed or not
+	release string
+	secret  *want
+	destroy bool
+	red     *redact.Redactor
+}
+
+func (r *rollout) apply(ctx context.Context, emit func(deployer.Event)) error {
+	return r.red.Error(r.run(ctx, func(e deployer.Event) {
+		e.Message = r.red.String(e.Message)
+		emit(e)
+	}))
+}
+
+func (r *rollout) run(ctx context.Context, emit func(deployer.Event)) error {
+	// Look at everything first, so that an outdated plan writes nothing at all.
+	if len(r.objects) > 0 {
+		for _, o := range r.guard {
+			if _, err := r.t.unchanged(ctx, o, r.app); err != nil {
+				return err
+			}
+		}
+	}
+	step := func(i int, do func() error) error {
+		c := r.objects[i].change
+		emit(deployer.Event{Change: i, Message: fmt.Sprintf("%s %s", c.Action, c.Resource)})
+		if err := do(); err != nil {
+			return fmt.Errorf("%s %s: %w", c.Action, c.Resource, err)
+		}
+		emit(deployer.Event{Change: i, Done: true, Message: fmt.Sprintf("%s %s: done", c.Action, c.Resource)})
+		return nil
+	}
+	for i, o := range r.objects {
+		if o.want == nil && !r.destroy {
+			continue // clean up last
+		}
+		err := step(i, func() error {
+			if o.want == nil {
+				return r.t.remove(ctx, o, r.app)
+			}
+			return r.t.write(ctx, o, r.app)
+		})
+		if errors.Is(err, deployer.ErrStale) && o.want != nil && o.kind != secrets {
+			r.dropSecret(ctx)
+		}
+		if err != nil {
+			return err
+		}
+		if o.kind == deployments && !r.destroy {
+			if err := r.restoreSecret(ctx); err != nil {
+				return err
+			}
+		}
+	}
+	if r.destroy {
+		return r.waitGone(ctx, emit)
+	}
+	if err := r.waitHealthy(ctx, emit); err != nil {
+		return err
+	}
+	for i, o := range r.objects {
+		if o.want == nil {
+			if err := step(i, func() error { return r.t.remove(ctx, o, r.app) }); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// dropSecret removes the Secret this run created when someone else's deploy won. Nothing refers to it.
+func (r *rollout) dropSecret(ctx context.Context) {
+	for _, o := range r.objects {
+		if o.kind == secrets && o.want != nil {
+			// Not reported: the caller has to plan again anyway, and the next deploy removes what is left.
+			_ = r.t.of(secrets).Delete(ctx, o.name, metav1.DeleteOptions{})
+		}
+	}
+}
+
+// restoreSecret puts the Secret back if another deploy cleaned it up in the moment before the Deployment referred to it.
+func (r *rollout) restoreSecret(ctx context.Context) error {
+	if r.secret.secret == "" {
+		return nil
+	}
+	s, err := r.t.get(ctx, secrets, r.secret.secret)
+	if err != nil || s != nil {
+		return err
+	}
+	_, err = r.t.of(secrets).Create(ctx, &unstructured.Unstructured{Object: secretDocument(r.secret)}, metav1.CreateOptions{FieldManager: fieldManager})
+	return err
+}
+
+// unchanged reads the object again and returns it if nothing that matters differs from what the plan saw.
+func (t *Target) unchanged(ctx context.Context, o *object, app string) (*unstructured.Unstructured, error) {
+	now, err := t.get(ctx, o.kind, o.name)
+	if err != nil {
+		return nil, err
+	}
+	what := o.kind.name + "/" + o.name
+	switch {
+	case o.live == nil && now == nil:
+		return nil, nil
+	case o.live == nil && !isOurs(now, app):
+		return nil, fmt.Errorf("%s was created by someone else after the plan was made: %w", what, errors.Join(deployer.ErrNotOwned, deployer.ErrStale))
+	case o.live == nil:
+		return nil, fmt.Errorf("%s was created by another deploy: %w", what, deployer.ErrStale)
+	case now == nil:
+		return nil, fmt.Errorf("%s was deleted: %w", what, deployer.ErrStale)
+	case !same(o.live, now, o.keepReplicas):
+		return nil, fmt.Errorf("%s was changed: %w", what, deployer.ErrStale)
+	}
+	return now, nil
+}
+
+// same ignores status, rollout progress and, if the plan leaves it alone, the replica count. Otherwise a crash loop or an autoscaler would block the deploy that fixes it.
+func same(a, b *unstructured.Unstructured, ignoreReplicas bool) bool {
+	if a.GetUID() != b.GetUID() || b.GetDeletionTimestamp() != nil || !reflect.DeepEqual(a.GetLabels(), b.GetLabels()) {
+		return false
+	}
+	part := func(u *unstructured.Unstructured) (map[string]string, map[string]any) {
+		annotations := u.GetAnnotations()
+		maps.DeleteFunc(annotations, func(k, _ string) bool { return strings.HasPrefix(k, "deployment.kubernetes.io/") })
+		spec, _, _ := unstructured.NestedMap(u.Object, "spec")
+		if ignoreReplicas {
+			delete(spec, "replicas")
+		}
+		return annotations, spec
+	}
+	aa, as := part(a)
+	ba, bs := part(b)
+	return maps.Equal(aa, ba) && reflect.DeepEqual(as, bs)
+}
+
+// write creates or applies one object.
+func (t *Target) write(ctx context.Context, o *object, app string) error {
+	if o.live == nil {
+		// Create, unlike apply, fails if someone else got there first.
+		made, err := t.of(o.kind).Create(ctx, &unstructured.Unstructured{Object: o.want}, metav1.CreateOptions{FieldManager: fieldManager})
+		if apierrors.IsAlreadyExists(err) {
+			if _, stale := t.unchanged(ctx, o, app); stale != nil {
+				return stale
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if o.kind != secrets {
+			t.convertNew(ctx, o, made)
+		}
+		return nil
+	}
+	now := o.live
+	for {
+		err := t.applyOnto(ctx, o, now)
+		if !apierrors.IsConflict(err) {
+			return err
+		}
+		fresh, stale := t.unchanged(ctx, o, app)
+		if stale != nil {
+			return stale
+		}
+		if fresh.GetResourceVersion() == now.GetResourceVersion() {
+			return err // not a race, so trying again would not help
+		}
+		now = fresh
+	}
+}
+
+func (t *Target) applyOnto(ctx context.Context, o *object, now *unstructured.Unstructured) error {
+	if unconverted(now) {
+		var err error
+		if now, err = t.convert(ctx, o.kind, now); err != nil {
+			return err
+		}
+	}
+	doc := onto(o, now, true)
+	_, err := t.of(o.kind).Apply(ctx, o.name, doc, metav1.ApplyOptions{FieldManager: fieldManager, Force: true})
+	return err
+}
+
+// onto returns the wanted object addressed to one existing object: uid makes the server refuse if that one was deleted, and the version if it was changed.
+func onto(o *object, now *unstructured.Unstructured, pin bool) *unstructured.Unstructured {
+	doc := (&unstructured.Unstructured{Object: o.want}).DeepCopy()
+	doc.SetUID(now.GetUID())
+	if pin {
+		doc.SetResourceVersion(now.GetResourceVersion())
+	}
+	if o.keepReplicas && onlyWeOwnReplicas(now) {
+		// Kubernetes resets a field to its default when its only owner stops sending it, so send back what is there.
+		if n, ok, _ := unstructured.NestedInt64(now.Object, "spec", "replicas"); ok {
+			doc.Object["spec"].(map[string]any)["replicas"] = n
+		}
+	}
+	return doc
+}
+
+func onlyWeOwnReplicas(u *unstructured.Unstructured) bool {
+	ours := false
+	for _, f := range u.GetManagedFields() {
+		if f.FieldsV1 == nil {
+			continue
+		}
+		var fields struct {
+			Spec map[string]json.RawMessage `json:"f:spec"`
+		}
+		if json.Unmarshal(f.FieldsV1.GetRawBytes(), &fields) != nil || fields.Spec["f:replicas"] == nil {
+			continue
+		}
+		if f.Manager != fieldManager {
+			return false
+		}
+		ours = true
+	}
+	return ours
+}
+
+// unconverted reports whether the object still records our Create as an ordinary update. Until that is turned into apply ownership, fields we stop sending would stay for ever.
+func unconverted(u *unstructured.Unstructured) bool {
+	return slices.ContainsFunc(u.GetManagedFields(), func(f metav1.ManagedFieldsEntry) bool {
+		return f.Manager == fieldManager && f.Operation == metav1.ManagedFieldsOperationUpdate && f.Subresource == ""
+	})
+}
+
+func (t *Target) convert(ctx context.Context, k kind, u *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	patch, err := csaupgrade.UpgradeManagedFieldsPatch(u, sets.New(fieldManager), fieldManager)
+	if err != nil {
+		return nil, err
+	}
+	return t.of(k).Patch(ctx, u.GetName(), types.JSONPatchType, patch, metav1.PatchOptions{FieldManager: fieldManager})
+}
+
+// convertNew converts an object right after its creation. The cluster's controllers write to it at the same time, so it may take a few tries. If it does not work out, the next deploy does it.
+func (t *Target) convertNew(ctx context.Context, o *object, u *unstructured.Unstructured) {
+	for range 5 {
+		if _, err := t.convert(ctx, o.kind, u); !apierrors.IsConflict(err) {
+			return
+		}
+		var err error
+		if u, err = t.get(ctx, o.kind, o.name); err != nil || u == nil || !unconverted(u) {
+			return
+		}
+	}
+}
+
+// remove deletes one object, but only the one the plan saw.
+func (t *Target) remove(ctx context.Context, o *object, app string) error {
+	if o.kind == secrets {
+		// Secrets of ours are immutable, so the uid says it all. One that a newer deploy uses must stay.
+		if err := t.unused(ctx, o.name, app); err != nil {
+			return err
+		}
+	}
+	now := o.live
+	for {
+		uid, version := now.GetUID(), now.GetResourceVersion()
+		p := &metav1.Preconditions{UID: &uid}
+		if version != "" {
+			p.ResourceVersion = &version
+		}
+		err := t.of(o.kind).Delete(ctx, o.name, metav1.DeleteOptions{Preconditions: p, PropagationPolicy: new(metav1.DeletePropagationBackground)})
+		if apierrors.IsNotFound(err) {
+			return nil // gone is what we wanted
+		}
+		if !apierrors.IsConflict(err) || version == "" {
+			return err
+		}
+		fresh, stale := t.unchanged(ctx, o, app)
+		if stale != nil {
+			return stale
+		}
+		if fresh.GetResourceVersion() == version {
+			return err
+		}
+		now = fresh
+	}
+}
+
+func (t *Target) unused(ctx context.Context, secret, app string) error {
+	u, err := t.get(ctx, deployments, app)
+	if err != nil || u == nil {
+		return err
+	}
+	containers, _, _ := unstructured.NestedFieldNoCopy(u.Object, "spec", "template", "spec", "containers")
+	for _, c := range elements(containers) {
+		for _, e := range elements(c["env"]) {
+			if name, _, _ := unstructured.NestedString(e, "valueFrom", "secretKeyRef", "name"); name == secret {
+				return fmt.Errorf("another deploy uses it: %w", deployer.ErrStale)
+			}
+		}
+	}
+	return nil
+}
+
+func pause(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(pollEvery):
+		return nil
+	}
+}
+
+// waitHealthy follows the rollout of our release until it is complete or has clearly failed.
+func (r *rollout) waitHealthy(ctx context.Context, emit func(deployer.Event)) error {
+	since := map[types.UID]time.Time{} // when each pod, or the Deployment itself, was first seen in trouble
+	said := ""
+	for {
+		u, err := r.t.get(ctx, deployments, r.app)
+		if err != nil {
+			return err
+		}
+		if u == nil {
+			return fmt.Errorf("Deployment/%s was deleted during the rollout: %w", r.app, deployer.ErrStale)
+		}
+		var d appsv1.Deployment
+		if err := decode(u, &d); err != nil {
+			return err
+		}
+		if now := d.Spec.Template.Annotations[releaseAnnotation]; now != r.release {
+			return fmt.Errorf("release %s was replaced by %s during the rollout: %w", r.release, now, deployer.ErrStale)
+		}
+		done, note := progress(&d)
+		if done {
+			r.markHealthy(ctx, &d)
+			emit(deployer.Event{Change: -1, Message: note})
+			return nil
+		}
+		all, err := r.t.pods(ctx, &d)
+		if err != nil {
+			return err
+		}
+		if d.Spec.Paused {
+			return fmt.Errorf("%w: the Deployment is paused, so Kubernetes does not roll it out", deployer.ErrUnhealthy)
+		}
+		observed := d.Status.ObservedGeneration >= d.Generation
+		late := observed && condition(&d, appsv1.DeploymentProgressing).Reason == "ProgressDeadlineExceeded"
+		var failed *corev1.Pod
+		var why string
+		overdue := func(id types.UID) bool {
+			if since[id].IsZero() {
+				since[id] = time.Now()
+			}
+			return time.Since(since[id]) >= grace
+		}
+		if c := condition(&d, appsv1.DeploymentReplicaFailure); observed && c.Status == corev1.ConditionTrue {
+			note = c.Message
+			if overdue(d.UID) {
+				why = c.Reason + ": " + c.Message
+			}
+		}
+		for i := range all {
+			p := &all[i]
+			if p.Annotations[releaseAnnotation] != r.release || p.DeletionTimestamp != nil {
+				continue
+			}
+			tr := diagnose(p)
+			if tr.text == "" {
+				continue
+			}
+			note = tr.text
+			if tr.failing && (overdue(p.UID) || tr.final) || late {
+				failed, why = p, tr.text
+				break
+			}
+		}
+		if late {
+			c := condition(&d, appsv1.DeploymentProgressing)
+			why = strings.TrimSuffix(c.Reason+": "+c.Message+"\n"+why, "\n")
+			if failed == nil {
+				failed = notReady(all, r.release)
+			}
+		}
+		if why != "" {
+			return fmt.Errorf("%w: %s%s", deployer.ErrUnhealthy, why, r.t.evidence(ctx, failed))
+		}
+		if note != said {
+			said = note
+			emit(deployer.Event{Change: -1, Message: note})
+		}
+		if err := pause(ctx); err != nil {
+			return err
+		}
+	}
+}
+
+// markHealthy records on the ReplicaSet that this release worked, so a later rollback can tell a good release from a bad one. Failing to do so only makes the history say "unknown".
+func (r *rollout) markHealthy(ctx context.Context, d *appsv1.Deployment) {
+	if wantedReplicas(d) == 0 {
+		return // it never ran
+	}
+	sets, err := r.t.replicaSets(ctx, d)
+	if err != nil {
+		return
+	}
+	for _, rs := range sets {
+		if sameTemplate(rs.Spec.Template, d.Spec.Template) && rs.Annotations[healthyAnnotation] == "" {
+			_, _ = r.t.of(replicaSets).Patch(ctx, rs.Name, types.MergePatchType, fmt.Appendf(nil, `{"metadata":{"annotations":{%q:"true"}}}`, healthyAnnotation), metav1.PatchOptions{FieldManager: fieldManager})
+		}
+	}
+}
+
+// waitGone waits for the app's pods to stop. The objects themselves are deleted by then, and the cluster collects the ReplicaSets.
+func (r *rollout) waitGone(ctx context.Context, emit func(deployer.Event)) error {
+	said := -1
+	for {
+		left, err := list[corev1.Pod](ctx, r.t, pods, metav1.ListOptions{LabelSelector: appLabel + "=" + r.app})
+		if err != nil {
+			return err
+		}
+		if len(left) == 0 {
+			return nil
+		}
+		if len(left) != said {
+			said = len(left)
+			emit(deployer.Event{Change: -1, Message: fmt.Sprintf("waiting for %d pods to stop", said)})
+		}
+		if err := pause(ctx); err != nil {
+			return err
+		}
+	}
+}
