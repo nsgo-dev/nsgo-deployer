@@ -222,7 +222,7 @@ func TestSecretThatComesLate(t *testing.T) {
 					return &http.Response{StatusCode: 200, Header: http.Header{}, Request: req, Body: io.NopCloser(strings.NewReader("2026-01-01T00:00:01Z from value-one to value-two\n"))}, nil
 				case "events":
 					at.Store(changed)
-					answer = corev1.EventList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "EventList"}, Items: []corev1.Event{{Reason: "Unhealthy", Message: "the probe saw value-two"}}}
+					answer = corev1.EventList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "EventList"}, Items: []corev1.Event{{Reason: "Unhealthy", Message: "the probe saw value-one and value-two"}}}
 				default:
 					return next.RoundTrip(req)
 				}
@@ -263,7 +263,7 @@ func TestSecretThatComesLate(t *testing.T) {
 	}
 	t.Run("status", func(t *testing.T) {
 		s, err := fake(t, "theirs", running).Status(t.Context(), "web")
-		if err != nil || !slices.Equal(s.Problems, []string{"pod late: Unhealthy: the probe saw [secret]"}) {
+		if err != nil || !slices.Equal(s.Problems, []string{"pod late: Unhealthy: the probe saw [secret] and [secret]"}) {
 			t.Errorf("%q %v", s.Problems, err)
 		}
 	})

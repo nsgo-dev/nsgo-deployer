@@ -484,29 +484,27 @@ func (r *rollout) waitHealthy(ctx context.Context, emit func(deployer.Event)) er
 			}
 		}
 		if why != "" {
-			why += r.t.evidence(ctx, failed)
+			more, err := r.evidence(ctx, &d, all, failed)
+			if err != nil {
+				return fmt.Errorf("%w, but the reason cannot be shown: %w", deployer.ErrUnhealthy, err)
+			}
+			return fmt.Errorf("%w: %s%s", deployer.ErrUnhealthy, why, more)
 		}
-		if why != "" || note != said {
+		if note != said {
 			if err := r.learn(ctx, &d, all); err != nil {
-				if why != "" {
-					return fmt.Errorf("%w, but the reason cannot be shown: %w", deployer.ErrUnhealthy, err)
-				}
 				return err
 			}
-		}
-		if why != "" {
-			return fmt.Errorf("%w: %s", deployer.ErrUnhealthy, why)
 		}
 		if s := d.Status; s.ObservedGeneration != last.ObservedGeneration || s.Replicas != last.Replicas || s.UpdatedReplicas != last.UpdatedReplicas || s.AvailableReplicas != last.AvailableReplicas {
 			last, moved = s, time.Now()
 		}
 		// Kubernetes only times a new pod template, not scaling or a release that was complete once, and it says nothing if its controller is down.
 		if limit := r.t.patience(&d); time.Since(moved) > limit {
-			note += r.t.evidence(ctx, notReady(all, r.release))
-			if err := r.learn(ctx, &d, all); err != nil {
+			more, err := r.evidence(ctx, &d, all, notReady(all, r.release))
+			if err != nil {
 				return fmt.Errorf("%w: no progress for %s, but the reason cannot be shown: %w", deployer.ErrUnhealthy, limit, err)
 			}
-			return fmt.Errorf("%w: no progress for %s: %s", deployer.ErrUnhealthy, limit, note)
+			return fmt.Errorf("%w: no progress for %s: %s%s", deployer.ErrUnhealthy, limit, note, more)
 		}
 		if note != said {
 			said = note
@@ -516,6 +514,15 @@ func (r *rollout) waitHealthy(ctx context.Context, emit func(deployer.Event)) er
 			return err
 		}
 	}
+}
+
+// evidence returns what is known about the trouble of p. The Secrets are read before and after it, because one may be changed or removed in between.
+func (r *rollout) evidence(ctx context.Context, d *appsv1.Deployment, all []corev1.Pod, p *corev1.Pod) (string, error) {
+	if err := r.learn(ctx, d, all); err != nil {
+		return "", err
+	}
+	text := r.t.evidence(ctx, p)
+	return text, r.learn(ctx, d, all)
 }
 
 // learn hides the values of all Secrets that the pods can see by now, as well as those learned earlier. It is called after something the cluster or the app says was read and before it is passed on, because a Secret may be created, rotated or added by an admission webhook at any time.

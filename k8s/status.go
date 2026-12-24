@@ -177,6 +177,11 @@ func (t *Target) status(ctx context.Context, app string) (deployer.Status, error
 	if err != nil {
 		return none, err
 	}
+	// The cluster's messages may repeat a secret. The Secrets are read before and after them, because one may be created, changed or removed in between. Without the right to read Secrets only the reasons can be shown.
+	before, err := t.visibleSecrets(ctx, app, &d, all)
+	if err != nil && !isForbidden(err) {
+		return none, err
+	}
 	failing := false
 	for i := range all {
 		p := &all[i]
@@ -201,12 +206,13 @@ func (t *Target) status(ctx context.Context, app string) (deployer.Status, error
 			failing = true
 		}
 	}
-	// The cluster's messages may repeat a secret. The Secrets are read after them, so that one created in between is known. Without the right to read Secrets only the reasons can be shown.
-	known, err := t.visibleSecrets(ctx, app, &d, all)
-	if err != nil && !isForbidden(err) {
-		return none, err
+	after := before
+	if err == nil {
+		if after, err = t.visibleSecrets(ctx, app, &d, all); err != nil && !isForbidden(err) {
+			return none, err
+		}
 	}
-	red := t.redactor(known)
+	red := t.redactor(after, values(before)...)
 	for i, text := range s.Problems {
 		if err != nil {
 			text = strings.Join(strings.SplitN(text, ": ", 3)[:min(2, strings.Count(text, ": ")+1)], ": ")

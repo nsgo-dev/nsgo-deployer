@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -128,9 +127,12 @@ func New(cfg Config) (*Target, error) {
 // Destination names the cluster and namespace this target is bound to. A Config may leave the context to the kubeconfig, whose current context can move at any time, so this is what to show a person, and not the Config. It makes no request.
 func (t *Target) Destination() string {
 	server := t.server
-	if u, err := url.Parse(server); err == nil && u.User != nil {
-		u.User = nil
-		server = u.String()
+	if i := strings.LastIndex(server, "@"); i >= 0 { // a password in the address
+		scheme, _, ok := strings.Cut(server, "://")
+		server = server[i+1:]
+		if ok {
+			server = scheme + "://" + server
+		}
 	}
 	if t.context == "" {
 		return fmt.Sprintf("Kubernetes at %s, namespace %s", server, t.namespace)
