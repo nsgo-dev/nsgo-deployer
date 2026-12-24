@@ -116,7 +116,7 @@ func (t *Target) settle(ctx context.Context, w *work, r applyResult) (applyResul
 		failed := slices.ContainsFunc(r.Changes, func(c appliedChange) bool { return strings.EqualFold(c.Status, "failed") })
 		switch {
 		case status == "failed", status == "partially_applied", status == "applied" && failed:
-			return r, fmt.Errorf("railway: Railway did not apply every change (%s): %s; plan again to see what is left", status, w.c.red.String(r.explain()))
+			return r, fmt.Errorf("railway: Railway did not apply every change (%s): %s; plan again to see what is left", status, t.quote(ctx, w, r.explain()))
 		case status == "applied":
 			return r, nil
 		case status == "staged":
@@ -141,7 +141,32 @@ func (t *Target) settle(ctx context.Context, w *work, r applyResult) (applyResul
 	}
 }
 
-// explain lists what went wrong, in Railway's words.
+// quote returns Railway's words without any value of the app in them, or says why they are missing.
+func (t *Target) quote(ctx context.Context, w *work, text string) string {
+	c, err := t.discreet(ctx, w)
+	if err != nil {
+		return "(Railway's reason is left out, because the values to hide in it could not be read)"
+	}
+	return c.red.String(text)
+}
+
+// discreet returns a client that also hides what references stand for now. A service that was only just created is looked up first.
+func (t *Target) discreet(ctx context.Context, w *work) (client, error) {
+	id := w.id
+	if id == "" && len(w.references) > 0 {
+		l, err := t.read(ctx, w.app)
+		if err != nil {
+			return client{}, err
+		}
+		id = l.id
+	}
+	if id == "" {
+		return w.c, nil
+	}
+	return t.resolved(ctx, w.c, w.env, id, w.references)
+}
+
+// explain lists what went wrong, in Railway's words, which may contain secrets.
 func (r applyResult) explain() string {
 	problems, notes := parseDiagnostics(r.Diagnostics)
 	parts := append(problems, notes...)
@@ -410,7 +435,7 @@ func (t *Target) awaitReplicas(ctx context.Context, w *work, d deployment, emit 
 
 // failure explains why a deployment failed, in Railway's words and the app's last lines.
 func (t *Target) failure(ctx context.Context, w *work, d deployment) error {
-	c, err := t.resolved(ctx, w.c, w.env, w.id, w.references)
+	c, err := t.discreet(ctx, w)
 	var reasons []string
 	if err == nil {
 		reasons, err = t.reasons(ctx, c, d)

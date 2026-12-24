@@ -423,10 +423,10 @@ func (t *Target) planSet(ctx context.Context, w *work, l *live, e *edits, claime
 	}
 	problems, notes := parseDiagnostics(out.Preview.Diagnostics)
 	if problems != nil {
-		return fmt.Errorf("railway: Railway refuses the change: %s", w.c.red.String(strings.Join(problems, "; ")))
+		return fmt.Errorf("railway: Railway refuses the change: %s", t.quote(ctx, w, strings.Join(problems, "; ")))
 	}
 	for _, n := range notes {
-		w.warnings = append(w.warnings, "Railway: "+w.c.red.String(n))
+		w.warnings = append(w.warnings, "Railway: "+t.quote(ctx, w, n))
 	}
 
 	// Railway compares with the real values and leaves out what would change nothing: preview_change_set in the CLI's src/iac/engine.rs. It is asked only about values it does not show; the rest was compared above.
