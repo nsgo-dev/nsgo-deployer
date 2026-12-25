@@ -6,6 +6,7 @@ import (
 	"iter"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -61,12 +62,27 @@ func (t *Target) Logs(ctx context.Context, app string, opts deployer.LogOptions)
 		if since.IsZero() {
 			since = time.Now().Add(-logRetention)
 		}
+		for e, err := range t.c.entries(ctx, app, "", since, opts.Follow) {
+			if err != nil {
+				yield(deployer.LogLine{}, t.redactor().Error(err))
+				return
+			}
+			if !yield(t.line(e), nil) {
+				return
+			}
+		}
+	}
+}
+
+// entries yields log entries, oldest first, of one Machine or of all. Fly sends them in pages of 100. An error is the last thing it yields.
+func (c *client) entries(ctx context.Context, app, instance string, since time.Time, follow bool) iter.Seq2[fly.LogEntry, error] {
+	return func(yield func(fly.LogEntry, error) bool) {
 		token := logToken(since)
 		var last map[string]bool
 		for {
-			page, err := t.c.logs(ctx, app, "", token)
+			page, err := c.logs(ctx, app, instance, token)
 			if err != nil {
-				yield(deployer.LogLine{}, t.redactor().Error(err))
+				yield(fly.LogEntry{}, err)
 				return
 			}
 			seen, added := map[string]bool{}, false
@@ -79,7 +95,7 @@ func (t *Target) Logs(ctx context.Context, app string, opts deployer.LogOptions)
 					}
 				}
 				added = true
-				if !yield(t.line(d.Attributes), nil) {
+				if !yield(d.Attributes, nil) {
 					return
 				}
 			}
@@ -94,11 +110,11 @@ func (t *Target) Logs(ctx context.Context, app string, opts deployer.LogOptions)
 			if more {
 				continue
 			}
-			if !opts.Follow {
+			if !follow {
 				return
 			}
 			if err := sleep(ctx, pollInterval); err != nil {
-				yield(deployer.LogLine{}, err)
+				yield(fly.LogEntry{}, err)
 				return
 			}
 		}
@@ -110,16 +126,24 @@ func (t *Target) line(e fly.LogEntry) deployer.LogLine {
 	return deployer.LogLine{Time: at, Instance: e.Instance, Text: t.redactor().String(strings.TrimRight(e.Message, "\r\n"))}
 }
 
-// tail returns the last lines of one Machine for an error message, or none if they cannot be had quickly.
-func (t *Target) tail(ctx context.Context, app, instance string) (lines []string) {
+// vmLine matches what the virtual machine around a container says when it starts and stops. Fly logs that as if the app had said it, and after a crash it would fill the last lines. Errors of Fly's init and other kernel messages are left, because they can be the reason.
+var vmLine = regexp.MustCompile(`^(\x1b\[\d+m *(INFO|WARN)\x1b\[0m |\S+ \[[0-9A-Z]{26}:main\] |\[ *[\d.]+\] reboot: |\S+ \S+ INFO SSH listening listen_address=)`)
+
+// tail returns the last lines of one Machine for an error message, or none if they cannot be had quickly. m is the Machine as this apply wrote it: lines from before that are about another release.
+func (t *Target) tail(ctx context.Context, app string, m *machine) (lines []string) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	page, err := t.c.logs(ctx, app, instance, logToken(time.Now().Add(-10*time.Minute)))
-	if err != nil {
-		return nil
+	since := time.Now().Add(-10 * time.Minute)
+	if written, err := time.Parse(time.RFC3339, m.UpdatedAt); err == nil && written.After(since) {
+		since = written
 	}
-	for _, d := range page.Data {
-		lines = append(lines, "  "+strings.TrimRight(d.Attributes.Message, "\r\n"))
+	for e, err := range t.c.entries(ctx, app, m.ID, since, false) {
+		if err != nil {
+			break
+		}
+		if !vmLine.MatchString(e.Message) {
+			lines = append(lines, "  "+strings.TrimRight(e.Message, "\r\n"))
+		}
 	}
 	return lines[max(0, len(lines)-10):]
 }

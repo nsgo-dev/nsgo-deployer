@@ -1005,6 +1005,21 @@ func TestDrift(t *testing.T) {
 	})
 }
 
+// TestPatchedVolume mounts a volume. Fly adds what it knows about the volume to the config, and that is no difference.
+func TestPatchedVolume(t *testing.T) {
+	inBoth(t, func(t *testing.T, f *fake) {
+		target, _ := f.target(func(c *Config) {
+			c.MachinePatch = json.RawMessage(`{"mounts": [{"volume": "vol_1", "path": "/data"}]}`)
+		})
+		deploy(t, target, web(nil))
+		wantChanges(t, mustPlan(t, target, web(nil)))
+		other, _ := f.target(func(c *Config) {
+			c.MachinePatch = json.RawMessage(`{"mounts": [{"volume": "vol_1", "path": "/files"}]}`)
+		})
+		wantChanges(t, mustPlan(t, other, web(nil)), "update Machine/web-1")
+	})
+}
+
 func TestMachinePatch(t *testing.T) {
 	inBoth(t, func(t *testing.T, f *fake) {
 		patch := func(s string) func(*Config) { return func(c *Config) { c.MachinePatch = json.RawMessage(s) } }
@@ -1105,6 +1120,50 @@ func TestUnhealthy(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestStatusOfACrashLoop looks at every moment between two crashes, when the Machine is starting, or started and not yet over.
+func TestStatusOfACrashLoop(t *testing.T) {
+	for _, path := range []string{"/healthz", ""} {
+		t.Run("path "+path, func(t *testing.T) {
+			inBoth(t, func(t *testing.T, f *fake) {
+				f.push("example/web:bad", "crash")
+				target, _ := f.target(nil)
+				app := web(func(a *deployer.App) { a.Image, a.HealthPath = "example/web:bad", path })
+				wantError(t, mustPlan(t, target, app).Apply(t.Context(), nil), deployer.ErrUnhealthy)
+				for range 60 {
+					if st := f.status(target); st.State != deployer.Failing || st.Ready != 0 || !strings.Contains(strings.Join(st.Problems, " "), "exited with code 1") {
+						t.Fatalf("Machine is %s, status %+v", f.machines("web")[0].state, st)
+					}
+					time.Sleep(700 * time.Millisecond)
+				}
+				deploy(t, target, web(func(a *deployer.App) { a.HealthPath = path }))
+				time.Sleep(time.Minute)
+				if st := f.status(target); st.State != deployer.Running || len(st.Problems) > 0 {
+					t.Errorf("after the repair the status is %+v", st)
+				}
+			})
+		})
+	}
+}
+
+// TestLastLinesAreOfThisDeploy fails twice in a row for different reasons. Fly keeps the lines of both, and sends the oldest first.
+func TestLastLinesAreOfThisDeploy(t *testing.T) {
+	inBoth(t, func(t *testing.T, f *fake) {
+		f.push("example/web:bad", "crash")
+		target, _ := f.target(nil)
+		for _, greeting := range []string{"one", "two"} {
+			app := web(func(a *deployer.App) { a.Image, a.Env["GREETING"] = "example/web:bad", greeting })
+			err := mustPlan(t, target, app).Apply(t.Context(), nil)
+			wantError(t, err, deployer.ErrUnhealthy, "started "+greeting)
+			if n := strings.Count(err.Error(), "panic: no config"); n < 2 {
+				t.Errorf("the lines have %d of the crashes: %v", n, err)
+			}
+			if greeting == "two" && strings.Contains(err.Error(), "started one") {
+				t.Errorf("the lines are of the deploy before: %v", err)
+			}
+		}
+	})
 }
 
 // TestFirstMachineFails checks that a broken first deploy stops after one Machine.

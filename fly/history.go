@@ -83,6 +83,11 @@ func (t *Target) status(ctx context.Context, app string) (st deployer.Status, er
 			busy++
 			problem("still runs release %s", cmp.Or(r, "unknown"))
 		}
+		if exit := looping(m); exit != nil && !stopped && !justMarked(m) {
+			broken++
+			problem("keeps crashing: %s", describeExit(exit))
+			continue
+		}
 		_, exit := crash(m)
 		switch m.State {
 		case "started":
@@ -92,8 +97,9 @@ func (t *Target) status(ctx context.Context, app string) (st deployer.Status, er
 			case stopped:
 				busy++
 				problem("is still running")
-			case ready(m):
+			case ready(m), justMarked(m):
 				st.Ready++
+				failing = nil
 			case len(failing) > 0 && time.Since(at) > maxStart:
 				broken++
 			default:

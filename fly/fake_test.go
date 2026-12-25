@@ -29,6 +29,7 @@ import (
 //	[docs]  a page of https://docs.fly.io, named by its path
 //	[go]    github.com/superfly/fly-go v0.12.24
 //	[ctl]   github.com/superfly/flyctl
+//	[live]  seen on Fly itself, in December 2026
 //	[open]  no source settles it; a field of quirks selects the answer, and the main tests run with each
 //	[made]  invented so that the fake can run at all, such as how many seconds a boot takes; no test should depend on it
 type quirks struct {
@@ -98,6 +99,7 @@ type fakeMachine struct {
 	versions                      []fakeVersion // oldest first
 	events                        []map[string]any
 	oldChecks                     []map[string]any
+	labelled                      time.Time // when the metadata was last patched
 	lease                         *fakeLease
 	sees                          map[string]string // the environment of the running container
 	boots                         int               // how often the container was started
@@ -468,6 +470,11 @@ func (f *fake) showMachine(m *fakeMachine, cfg map[string]any, digest string) ma
 // showConfig returns the config "as provided when it was created or last updated" [spec]. With normalised it is what fly-go's own types would print, in case Fly passes configs through them: [go] machine_types.go has init, force_instance_key and autostop without omitempty or with a marshaller of their own.
 func (f *fake) showConfig(cfg map[string]any) map[string]any {
 	out, _ := clone(cfg)
+	for _, m := range objects(out["mounts"]) {
+		if m["volume"] != nil {
+			m["name"], m["encrypted"], m["size_gb"] = "data", true, 1. // [live]
+		}
+	}
 	if !f.normalised {
 		return out
 	}
@@ -612,7 +619,7 @@ func (f *fake) setConfig(m *fakeMachine, cfg, in map[string]any) {
 	submitted, _ := clone(cfg)
 	m.config, _ = clone(cfg)
 	m.version, m.updated, m.restarts, m.events = f.ulid(), time.Now(), 0, nil // [spec] events are those of the current version
-	m.started = time.Time{}
+	m.started, m.labelled = time.Time{}, time.Time{}
 	m.minSecrets = num(in["min_secrets_version"])
 	m.versions = append(m.versions, fakeVersion{m.version, submitted, f.digest(cfg)})
 }
@@ -658,10 +665,29 @@ func (f *fake) boot(a *fakeApp, m *fakeMachine) {
 	})
 }
 
+// vmNoise is what Fly itself logs around a crash, under the same provider "app" as the container's own output. [live]
+var vmNoise = []string{
+	"2026/12/24 22:36:49 INFO SSH listening listen_address=[fdaa:51:20d9:a7b:269:69d5:721b:2]:22",
+	"\x1b[32m INFO\x1b[0m Main child exited normally with code: 1",
+	"\x1b[32m INFO\x1b[0m Starting clean up.",
+	"\x1b[32m INFO\x1b[0m All remaining guest processes reaped",
+	"\x1b[32m INFO\x1b[0m Starting filesystem shutdown",
+	"\x1b[32m INFO\x1b[0m Guest filesystem shutdown complete",
+	"\x1b[33m WARN\x1b[0m can't run hallpass: an unhandled IO error occurred: No child process (os error 10)",
+	"[    1.450046] reboot: Restarting system",
+	"2026-12-24T22:36:55.142940771 [01MAN35WJKVMCZ06N1XG36ER26:main] Running Firecracker v1.17.0",
+	"2026-12-24T22:36:55.143173209 [01MAN35WJKVMCZ06N1XG36ER26:main] Listening on API socket (\"/fc.sock\").",
+	"\x1b[32m INFO\x1b[0m Starting init (commit: e0785f4b)...",
+	"\x1b[32m INFO\x1b[0m Preparing to run: `/app` as root",
+}
+
 // exited models a container that exits by itself. [go] MachineRequest.exit_event and restart_count, as [ctl] internal/machine reads them to detect a crash loop.
 func (f *fake) exited(a *fakeApp, m *fakeMachine, code int) {
 	if code != 0 {
 		f.entries = append(f.entries, logEntry{a.name, m.id, "panic: no config, token is " + m.sees["API_KEY"], m.now()})
+	}
+	for i, text := range vmNoise {
+		f.entries = append(f.entries, logEntry{a.name, m.id, text, m.now().Add(time.Duration(i+1) * time.Microsecond)}) // [live] no two lines have the same time
 	}
 	policy := str(object(m.config["restart"])["policy"])
 	m.restarts++
@@ -700,6 +726,13 @@ func (f *fake) checks(m *fakeMachine) []map[string]any {
 	}
 	behaviour := f.behaviour[f.digest(m.config)]
 	var out []map[string]any
+	// [live] A metadata update forgets the results for about 25 seconds. The check has the very time of the event, and afterwards the old result is back.
+	if m.state == "started" && time.Since(m.labelled) < 25*time.Second {
+		for _, d := range defs {
+			out = append(out, map[string]any{"name": d.name, "status": "warning", "output": "waiting for status update", "updated_at": m.labelled.Format(time.RFC3339Nano)})
+		}
+		return out
+	}
 	for _, d := range defs {
 		grace, _ := time.ParseDuration(str(d.cfg["grace_period"]))
 		interval, _ := time.ParseDuration(str(d.cfg["interval"]))
@@ -843,6 +876,8 @@ func (f *fake) patchMetadata(r *http.Request, in map[string]any) (int, any, *api
 	} else {
 		last.config = stored
 	}
+	m.labelled = time.UnixMilli(m.now().UnixMilli())
+	m.event(f, "metadata_update", m.state, nil) // [live] with the state the Machine is in
 	return http.StatusNoContent, nil, nil
 }
 
@@ -964,7 +999,7 @@ func (f *fake) listCertificates(r *http.Request, _ map[string]any) (int, any, *a
 	return http.StatusOK, map[string]any{"certificates": out, "total_count": len(out)}, nil
 }
 
-// logs serves pages of 50 lines newer than next_token. [docs] monitoring/logs-api-options: next_token is a time in nanoseconds, lines are kept for about a week.
+// logs serves pages of 10 lines newer than next_token, oldest first; [live] Fly has 100 on a page. [docs] monitoring/logs-api-options: next_token is a time in nanoseconds, lines are kept for about a week.
 func (f *fake) logs(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -978,7 +1013,7 @@ func (f *fake) logs(w http.ResponseWriter, r *http.Request) {
 	for i, e := range f.entries {
 		at := e.at.UnixNano()
 		old := at < token || at == token && !f.repeatedLogs
-		if e.app != r.PathValue("app") || instance != "" && instance != e.instance || old || len(data) == 50 {
+		if e.app != r.PathValue("app") || instance != "" && instance != e.instance || old || len(data) == 10 {
 			continue
 		}
 		last = at
