@@ -167,9 +167,9 @@ func TestInterruptedSaysHowToGoOn(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"apply", "prod", "-yes", "-image", "b"}, "run the same command again to wait for it"},
-		{[]string{"rollback", "prod", "-yes"}, "run rollback again and name release r4 to wait for it"},
-		{[]string{"rollback", "prod", "r3", "-yes"}, "run rollback again and name release r3 to wait for it"},
+		{[]string{"apply", "prod", "-yes", "-image", "b"}, "the platform may go on with the rollout; run the same command again to complete it"},
+		{[]string{"rollback", "prod", "-yes"}, "run rollback again and name release r4 to complete it"},
+		{[]string{"rollback", "prod", "r3", "-yes"}, "run rollback again and name release r3 to complete it"},
 		{[]string{"destroy", "prod", "-yes"}, "run the same command again to remove the rest"},
 	} {
 		f := &fakeTarget{fail: context.Canceled, releases: []deployer.Release{{ID: "r5", Current: true}, {ID: "r4", Healthy: true}, {ID: "r3", Healthy: true}}}
