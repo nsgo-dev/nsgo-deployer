@@ -700,6 +700,10 @@ func TestTwoFirstDeploys(t *testing.T) {
 					t.Fatalf("nobody won: %v", errs)
 				}
 				wantError(t, errs[1-winner], deployer.ErrStale)
+				// The loser may have made a Machine, but not one that is still there.
+				if failed, ok := errors.AsType[*deployer.ApplyError](errs[1-winner]); !ok || slices.ContainsFunc(failed.Done, func(c deployer.Change) bool { return strings.HasPrefix(c.Resource, "Machine/") }) {
+					t.Errorf("the loser still lists a Machine: %v", errs[1-winner])
+				}
 				f.wantMachines("web", "web-1 started", "web-2 started")
 				for _, m := range f.machines("web") {
 					if m.sees["GREETING"] != app[winner].Env["GREETING"] {
