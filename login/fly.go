@@ -23,7 +23,7 @@ import (
 // fly-go has no address of its own for the calls of a login.
 func init() { fly.SetBaseURL("https://api.fly.io") }
 
-// Fly signs the user in through the browser. open is called with the page to show.
+// Fly signs the user in through the browser. open is called with the page to show. Fly calls the program NSGo Deployer there.
 //
 // Source: RunWebLogin and pkceLogin in flyctl's internal/command/auth/webauth.
 func Fly(ctx context.Context, open func(page string)) (deployer.Secret, error) {

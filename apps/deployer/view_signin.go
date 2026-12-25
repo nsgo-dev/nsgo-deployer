@@ -9,8 +9,8 @@ import (
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 	"github.com/nsgo-dev/nsgo/ui"
 
-	"github.com/nsgo-dev/nsgo-deployer/internal/login"
 	"github.com/nsgo-dev/nsgo-deployer/internal/printable"
+	"github.com/nsgo-dev/nsgo-deployer/login"
 )
 
 // signInRow offers the ways to sign in without a token, or shows the one that is used.

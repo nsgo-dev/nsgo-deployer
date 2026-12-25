@@ -153,7 +153,28 @@ if err != nil {
 plan, err := target.Plan(ctx, app)
 ```
 
-项目文件可能来自别人。因此，`Credentials` 里的密码要用 `SSHHost` 或 `RegistryServer` 写明它属于哪台服务器，`Open` 不会把它发到别处。
+项目文件可能来自别人。因此，`Credentials` 里的密码要用 `SSHHost` 或 `RegistryServer` 写明它属于哪台服务器，`Open` 不会把它发到别处。出于同样的原因，如果文件的 `secrets` 里写了你自己某个凭据的名字，请拒绝这个文件，否则 `os.LookupEnv` 会把凭据交给应用。
+
+### 使用命令行工具的登录
+
+`login` 包会找到 `fly` 或 `railway` 在这台机器上已有的登录，不用再粘贴令牌：
+
+```go
+if token, ok, err := login.FlyTool(); err != nil {
+	return err
+} else if ok {
+	creds.FlyToken = token
+}
+if tokens, ok, err := login.RailwayTool(); err != nil {
+	return err
+} else if ok {
+	creds.RailwayTokenSource = tokens
+}
+```
+
+`login.FlyUser` 和 `login.RailwayUser` 返回令牌属于谁；如果平台不再接受它，会返回 `login.ErrExpired`。`login.Fly` 和 `login.Railway` 则通过浏览器登录。
+
+不是从终端启动的程序，例如桌面应用或服务，可能找不到 `railway` 工具，也找不到 kubeconfig 用来登录的程序。请在启动时调用 `login.ExtendPath`。
 
 ## 只有 Go 才有的设置
 
