@@ -12,6 +12,7 @@ require (
 	github.com/moby/moby/client v0.6.4
 	github.com/nsgo-dev/nsgo v0.7.1-nightly.20261224.0.20261225015505-f62a63c89018
 	github.com/superfly/fly-go v0.12.24
+	github.com/superfly/macaroon v0.3.6
 	golang.org/x/crypto v0.62.0
 	golang.org/x/oauth2 v0.38.0
 	golang.org/x/term v0.49.0
@@ -85,7 +86,6 @@ require (
 	github.com/spf13/pflag v1.0.10 // indirect
 	github.com/superfly/client-signals/go v0.5.0 // indirect
 	github.com/superfly/graphql v0.2.6 // indirect
-	github.com/superfly/macaroon v0.3.6 // indirect
 	github.com/vektah/gqlparser/v2 v2.5.64 // indirect
 	github.com/vmihailenco/msgpack/v5 v5.4.1 // indirect
 	github.com/vmihailenco/tagparser/v2 v2.0.0 // indirect
