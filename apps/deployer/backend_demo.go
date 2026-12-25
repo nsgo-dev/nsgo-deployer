@@ -13,7 +13,37 @@ import (
 
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/internal/demo"
+	"github.com/nsgo-dev/nsgo/core"
 )
+
+// openStore keeps what is typed into the demo in memory. The system's store is the one the real app uses, under the same names.
+func openStore(*core.Scope) secretStore { return &memoryStore{held: map[string]string{}} }
+
+type memoryStore struct {
+	mu   sync.Mutex
+	held map[string]string
+}
+
+func (s *memoryStore) Get(account string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.held[account]
+	return v, ok, nil
+}
+
+func (s *memoryStore) Set(account, value string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.held[account] = value
+	return nil
+}
+
+func (s *memoryStore) Delete(account string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.held, account)
+	return nil
+}
 
 // platforms is a build of the app for trying it out: go run -tags demo ./apps/deployer. It reads any project file as one with the targets below, and deploys to memory.
 func platforms() backend {

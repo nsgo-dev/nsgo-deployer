@@ -25,7 +25,11 @@ import (
 	"github.com/nsgo-dev/nsgo-deployer/platform/k8s"
 	"github.com/nsgo-dev/nsgo-deployer/platform/railway"
 	projectfile "github.com/nsgo-dev/nsgo-deployer/project"
+	"github.com/nsgo-dev/nsgo/core"
 )
+
+// openStore is the system's secret store.
+func openStore(cx *core.Scope) secretStore { return cx.Secrets() }
 
 func platforms() backend {
 	return backend{Load: loadTargets, Resolve: resolveTarget, Open: openTarget, Create: createProject, Login: browserLogin, Tool: toolLogin}

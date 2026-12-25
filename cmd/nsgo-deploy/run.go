@@ -13,6 +13,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/internal/printable"
+	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
 
 const usage = `Usage: nsgo-deploy <command> [flags] <target>
@@ -156,11 +157,19 @@ func (c command) run(ctx context.Context, args []string) error {
 		if *since > 0 {
 			opts.Since = time.Now().Add(-*since)
 		}
+		// Fly gives no secret value back, so its target cannot mask what the app prints. The values set here are known.
+		var secrets []string
+		for _, s := range app.Secrets {
+			if v, ok := s.Reveal(); ok {
+				secrets = append(secrets, v)
+			}
+		}
+		masked := redact.New(secrets...)
 		for line, err := range target.Logs(ctx, app.Name, opts) {
 			if err != nil {
 				return err
 			}
-			c.println(line.Instance, printable.LogLine(line.Text))
+			c.println(line.Instance, printable.LogLine(masked.String(line.Text)))
 		}
 		return nil
 	}

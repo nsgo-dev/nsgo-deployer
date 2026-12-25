@@ -1,4 +1,4 @@
-// Command nsgo-deployer is the desktop app: it lists project files, connects to the targets they name and shows each with package deployview.
+// Command deployer is the desktop app: it lists project files, connects to the targets they name and shows each with package deployview.
 package main
 
 import (
@@ -8,7 +8,7 @@ import (
 )
 
 func main() {
-	nsgo.Run(func(cx *core.Scope) { run(cx, platforms(), cx.Secrets()) }, nsgo.WindowSize(1040, 700), nsgo.WindowConstraints(core.WindowConstraints{MinWidth: 720, MinHeight: 480}))
+	nsgo.Run(func(cx *core.Scope) { run(cx, platforms(), openStore(cx)) }, nsgo.WindowSize(1040, 700), nsgo.WindowConstraints(core.WindowConstraints{MinWidth: 720, MinHeight: 480}))
 }
 
 // run starts the app in the app's own scope, with the credentials in secrets.

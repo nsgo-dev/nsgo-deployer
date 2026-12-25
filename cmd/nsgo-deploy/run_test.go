@@ -53,7 +53,7 @@ func (f *fakeTarget) Releases(context.Context, string) ([]deployer.Release, erro
 }
 func (f *fakeTarget) Logs(_ context.Context, _ string, o deployer.LogOptions) iter.Seq2[deployer.LogLine, error] {
 	return func(yield func(deployer.LogLine, error) bool) {
-		if yield(deployer.LogLine{Instance: "web-1", Text: "hello"}, nil) {
+		if yield(deployer.LogLine{Instance: "web-1", Text: "hello with s3cr3t-value"}, nil) {
 			yield(deployer.LogLine{}, errors.New("stream broke"))
 		}
 	}
@@ -69,7 +69,7 @@ func (p fakeProject) Open(name string) (deployer.Target, deployer.App, error) {
 	if name != "prod" {
 		return nil, deployer.App{}, errors.New("no target " + name)
 	}
-	return p.t, deployer.App{Name: "web", Image: "a"}, nil
+	return p.t, deployer.App{Name: "web", Image: "a", Secrets: map[string]deployer.Secret{"TOKEN": deployer.NewSecret("s3cr3t-value"), "KEPT": {}}}, nil
 }
 
 func runWith(t *testing.T, f *fakeTarget, tty bool, in string, args ...string) (string, error) {
@@ -161,7 +161,7 @@ func TestOtherCommands(t *testing.T) {
 	if out, err := runWith(t, &fakeTarget{}, false, "", "targets"); err != nil || out != "prod\nstaging\n" {
 		t.Errorf("targets: %q, %v", out, err)
 	}
-	if out, err := runWith(t, &fakeTarget{}, false, "", "logs", "prod"); err == nil || !strings.Contains(out, "web-1 hello") {
+	if out, err := runWith(t, &fakeTarget{}, false, "", "logs", "prod"); err == nil || !strings.Contains(out, "web-1 hello") || strings.Contains(out, "s3cr3t") {
 		t.Errorf("logs: %q, %v", out, err)
 	}
 	for _, args := range [][]string{nil, {"deploy"}, {"plan"}, {"plan", "a", "b"}, {"rollback", "a", "b", "c"}, {"plan", "-nope", "prod"}} {
