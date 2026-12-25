@@ -221,13 +221,15 @@ func TestInterruptAtTheQuestion(t *testing.T) {
 }
 
 func TestKeepsYourCredentialsFromTheApp(t *testing.T) {
-	text := "app: {name: web, image: a, secrets: [FLY_API_TOKEN]}\ntargets: {prod: {fly: {org: acme, region: nrt}}}"
-	p, err := project.Parse([]byte(text))
-	if err != nil {
-		t.Fatal(err)
-	}
 	t.Setenv("FLY_API_TOKEN", "FlyV1 s3cr3t-value")
-	if _, _, err := (file{p}).Open("prod"); err == nil || !strings.Contains(err.Error(), "FLY_API_TOKEN") || strings.Contains(err.Error(), "s3cr3t") {
-		t.Errorf("error %v", err)
+	// Windows would return the token for the other spellings too.
+	for _, name := range []string{"FLY_API_TOKEN", "fly_api_token", "Fly_Api_Token"} {
+		p, err := project.Parse([]byte("app: {name: web, image: a, secrets: [" + name + "]}\ntargets: {prod: {fly: {org: acme, region: nrt}}}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := (file{p}).Open("prod"); err == nil || !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), "s3cr3t") {
+			t.Errorf("%s: error %v", name, err)
+		}
 	}
 }
