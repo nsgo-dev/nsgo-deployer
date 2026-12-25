@@ -119,7 +119,7 @@ func TestLive(t *testing.T) {
 			if err := os.WriteFile(file, project("traefik/whoami:v1.11.0"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			app.ChooseMenu("File", "Reload")
+			app.Key(reloadKey)
 			on("reload", "production")
 			app.WaitUntil(long, func() bool { // until the file is read again, the old view is there to press
 				app.Advance(time.Second)

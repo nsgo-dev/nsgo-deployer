@@ -25,7 +25,7 @@ func (v *view) session(s *session) core.Node {
 		}
 		switch sv.phase {
 		case connected:
-			return core.View{Style: ui.FillRest, Children: []core.Node{v.changed(s), deployview.Panel{Model: sv.model}}}
+			return core.View{Style: ui.FillRest, Children: []core.Node{v.changed(s), v.unsaved(), deployview.Panel{Model: sv.model}}}
 		case connecting:
 			text := m.Connecting(s.target.Platform)
 			return v.page(row(10, ui.Spinner{Size: 16, Tint: v.colors.Muted, Label: text}, core.Text{Content: text, Style: core.Style{FontSize: 13, FontWeight: ui.Regular, Color: core.ColorTextMuted}}))
@@ -55,11 +55,23 @@ func (v *view) session(s *session) core.Node {
 // changed offers to read the project file again where it was written while a plan was being applied, as what is on screen goes by the old one.
 func (v *view) changed(s *session) core.Node {
 	return core.Show{When: s.stale.Get, Then: func(*core.Scope) core.Node {
-		return core.View{TestID: "file-changed", Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 12, Padding: core.Symmetric(8, 24)}, StyleFunc: func() core.Style { return core.Style{Background: v.tints.Warn()} }, Children: []core.Node{
-			core.Text{Content: v.msgs.FileChanged(), Style: core.Style{FontSize: 13, FontWeight: ui.Medium, Color: core.ColorText}},
-			core.View{Style: core.Style{FlexGrow: 1}},
-			ui.Button{Text: v.msgs.Reload(), Variant: ui.ButtonSecondary, Size: ui.SizeSmall, Disabled: s.applying, OnPress: func() { v.a.read(s.p, true) }, TestID: "reload-changed"},
-		}}
+		return v.strip("file-changed", v.msgs.FileChanged(), ui.Button{Text: v.msgs.Reload(), Disabled: s.applying, OnPress: func() { v.a.read(s.p, true) }, TestID: "reload-changed"})
+	}}
+}
+
+// unsaved says that a credential was not saved, where the page it was typed on has closed already. It goes by itself once the store has taken every one.
+func (v *view) unsaved() core.Node {
+	return core.Show{When: func() bool { return v.a.unsaved.Get() && v.a.noStore.Get() }, Then: func(*core.Scope) core.Node {
+		return v.strip("unsaved", v.msgs.NoSecretStore(), ui.Button{Text: v.msgs.Ok(), OnPress: func() { v.a.unsaved.Set(false) }, TestID: "unsaved-ok"})
+	}}
+}
+
+// strip is a line across the top of a connected target.
+func (v *view) strip(testID, text string, button ui.Button) core.Node {
+	button.Variant, button.Size = ui.ButtonSecondary, ui.SizeSmall
+	return core.View{TestID: testID, Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 12, Padding: core.Symmetric(8, 24)}, StyleFunc: func() core.Style { return core.Style{Background: v.tints.Warn()} }, Children: []core.Node{
+		core.Text{Content: text, Style: grow.Merge(core.Style{FontSize: 13, FontWeight: ui.Medium, Color: core.ColorText})},
+		button,
 	}}
 }
 

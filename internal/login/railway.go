@@ -223,7 +223,9 @@ func RailwayTool() (tokens func(context.Context) (deployer.Secret, error), ok bo
 		}
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		_ = exec.CommandContext(ctx, path, "whoami").Run() // what it left in its file says whether it worked
+		cmd := exec.CommandContext(ctx, path, "whoami")
+		noConsole(cmd)
+		_ = cmd.Run() // what it left in its file says whether it worked
 		if t, err = readRailwayTool(); err != nil {
 			return deployer.Secret{}, err
 		}

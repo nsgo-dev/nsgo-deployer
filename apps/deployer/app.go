@@ -18,7 +18,8 @@ type app struct {
 	secrets  *vault
 	projects *core.Signal[[]*project]
 	selected *core.Signal[string]       // a session's id, or a project's
-	noStore  *core.Signal[bool]         // the system keeps no secrets
+	noStore  *core.Signal[bool]         // the system does not keep every credential, so some are only in memory
+	unsaved  *core.Signal[bool]         // that turned out when one was saved, and the user has not read it yet
 	notice   *core.Signal[string]       // what went wrong outside a target, until it is read
 	form     *core.Signal[*projectForm] // the new project being described
 	quit     *core.Signal[func(bool)]   // answers a quit that waits for the user
@@ -28,7 +29,7 @@ type app struct {
 	keptStored  *core.Persisted[kept]
 	filesStored *core.Persisted[[]string]
 	lastStored  *core.Persisted[string]
-	// memory holds what must not be written anywhere: the values of the apps' own secrets, by session and name, and every credential where the system keeps no secrets.
+	// memory holds what must not be written anywhere: the values of the apps' own secrets, by session and name, and every credential the system does not keep.
 	memory map[string]deployer.Secret
 }
 
@@ -48,11 +49,13 @@ func newApp(cx *core.Scope, b backend, secrets secretStore) *app {
 		lastStored:  core.NewPersisted(cx, "selected", "", core.PersistOptions{}),
 		projects:    core.NewSignalFunc[[]*project](cx, nil, nil),
 		noStore:     core.NewSignal(cx, false),
+		unsaved:     core.NewSignal(cx, false),
 		notice:      core.NewSignal(cx, ""),
 		form:        core.NewSignal[*projectForm](cx, nil),
 		quit:        core.NewSignalFunc[func(bool)](cx, nil, nil),
 		sidebar:     core.NewSignal(cx, true),
 	}
+	a.secrets.refused = func() { cx.Post(a.refused) }
 	a.kept = a.keptStored.GetUntracked()
 	if a.kept.Helpers = maps.Clone(a.kept.Helpers); a.kept.Helpers == nil {
 		a.kept.Helpers = map[string]bool{}
@@ -80,6 +83,24 @@ func newApp(cx *core.Scope, b backend, secrets secretStore) *app {
 
 // keep saves what the user answered. A save that fails costs the answer only at the next launch.
 func (a *app) keep() { _ = a.keptStored.Set(a.kept) }
+
+// refused notes that the store did not take a credential, which is held in memory instead. The user is told, unless it was known before.
+func (a *app) refused() {
+	if !a.noStore.GetUntracked() {
+		a.noStore.Set(true)
+		a.unsaved.Set(true)
+	}
+}
+
+// holding reports whether a credential is only in memory. An app's secret is not one: its key starts with a session's place, which has lines.
+func (a *app) holding() bool {
+	for key := range a.memory {
+		if !strings.Contains(key, "\n") {
+			return true
+		}
+	}
+	return a.secrets.holding()
+}
 
 // add puts files in the list, reads them and selects the last one.
 func (a *app) add(files ...string) {

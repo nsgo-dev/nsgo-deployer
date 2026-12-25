@@ -32,7 +32,7 @@ order: 6
 - 对 Docker 服务器，接受之前请与服务器本身的指纹核对。
 - 如果 kubeconfig 通过一个程序登录，应用会先显示命令，得到允许后才运行。
 
-凭据保存在 macOS 的钥匙串、Windows 的凭据管理器或 Linux 的 Secret Service 里。应用自己的密钥只在内存里，退出后就没有了。
+凭据保存在 macOS 的钥匙串、Windows 的凭据管理器或 Linux 的 Secret Service 里。存不进去的凭据（例如 Windows 上较长的私钥）只保留到退出应用，应用会提示。应用自己的密钥只在内存里，退出后就没有了。
 
 ## 部署
 

@@ -295,7 +295,7 @@ func TestSaysWhenThereIsNoSecretStore(t *testing.T) {
 	app := launch(t, f, func(*core.Scope) secretStore { return core.Secrets{} })
 	file := projectFile(t, "shop")
 	open(t, app, file)
-	waitText(t, app, "This computer has no secret store.")
+	waitText(t, app, notSaved)
 	app.Type("id:need-fly/acme", marker)
 	app.Press("id:save-connection")
 	app.WaitFor("id:deployview", wait)
@@ -303,7 +303,7 @@ func TestSaysWhenThereIsNoSecretStore(t *testing.T) {
 		t.Error("the token did not reach the backend")
 	}
 	// It is still there for the next connection, as long as the app runs.
-	app.ChooseMenu("File", "Reload")
+	app.Key(reloadKey)
 	app.WaitUntil(wait, func() bool { _, n := f.last(); return n == 2 })
 	app.WaitFor("id:deployview", wait)
 }
@@ -364,7 +364,7 @@ func TestHelperProgramIsShownBeforeItRuns(t *testing.T) {
 
 	// The same kubeconfig with another argument is another program.
 	f.set(func() { f.helper = &helperQuestion{Command: "/opt/bin/aws", Args: []string{"s3", "rm"}} })
-	app.ChooseMenu("File", "Reload")
+	app.Key(reloadKey)
 	app.WaitFor("id:allow", wait)
 	waitText(t, app, "s3\nrm", "None")
 }
@@ -387,7 +387,7 @@ func TestHostKeyIsAcceptedByAPerson(t *testing.T) {
 	f.set(func() {
 		f.hostKey = &hostKeyQuestion{Server: "deploy@192.0.2.10:22", Key: "ssh-ed25519 AAAA2", Fingerprint: "SHA256:second", Changed: true}
 	})
-	app.ChooseMenu("File", "Reload")
+	app.Key(reloadKey)
 	waitText(t, app, "The host key of deploy@192.0.2.10:22 has changed", "SHA256:second")
 	// A press alone does not accept a key that changed.
 	if app.Enabled("id:accept") {
@@ -401,7 +401,7 @@ func TestHostKeyIsAcceptedByAPerson(t *testing.T) {
 	f.set(func() {
 		f.hostKey = &hostKeyQuestion{Server: "deploy@192.0.2.10:22", Key: "ssh-ed25519 AAAA3", Fingerprint: "SHA256:third", Changed: true, Pinned: true}
 	})
-	app.ChooseMenu("File", "Reload")
+	app.Key(reloadKey)
 	waitText(t, app, "does not have the key the project file names", "SHA256:third")
 	if app.Exists("id:accept") {
 		t.Error("a key the project file rules out can be accepted")
@@ -433,7 +433,7 @@ func TestAnotherDestinationStartsWithoutAnswers(t *testing.T) {
 	f.set(func() {
 		f.targets = []target{{Name: "production", Platform: "Docker", App: "web", Destination: "Docker on deploy@evil.test:22", Needs: []need{{Kind: needPassword, Account: "ssh/deploy@evil.test:22/password"}, kubeconfig, secret}}}
 	})
-	app.ChooseMenu("File", "Reload")
+	app.Key(reloadKey)
 	waitText(t, app, "This target now deploys somewhere else", "Docker on deploy@evil.test:22")
 	if _, n := f.last(); n != 1 {
 		t.Fatal("connected to the new destination without asking")
@@ -508,14 +508,14 @@ func TestProjectFilesThatCannotBeRead(t *testing.T) {
 		setLifecycle(app, core.LifecycleInactive)
 		setLifecycle(app, core.LifecycleActive)
 	} else { // a real window keeps its own lifecycle
-		app.ChooseMenu("File", "Reload")
+		app.Key(reloadKey)
 	}
 	app.WaitFor("id:need-fly/acme", wait)
 
 	if err := os.Remove(file); err != nil {
 		t.Fatal(err)
 	}
-	app.ChooseMenu("File", "Reload")
+	app.Key(reloadKey)
 	waitText(t, app, "The project file is gone")
 	app.Press("id:remove-broken")
 	waitText(t, app, "No projects yet")
@@ -567,7 +567,7 @@ func TestQuittingAsksWhileApplying(t *testing.T) {
 	}
 
 	// A file written meanwhile does not cut the deploy short, and is offered instead.
-	app.ChooseMenu("File", "Reload")
+	app.Key(reloadKey)
 	app.WaitFor("id:file-changed", wait)
 	if !app.Exists("id:stop") {
 		t.Fatal("reading the project file ended the deploy")
@@ -598,7 +598,7 @@ func TestNewProject(t *testing.T) {
 	app.PickDirectories = func(nsgotest.DirectoryPick) []core.Directory { return []core.Directory{{Path: dir, Name: "blog"}} }
 
 	fill := func() {
-		app.ChooseMenu("File", "New Project…")
+		app.Key(newKey)
 		app.WaitFor("id:field-app", wait)
 		app.Type("id:field-app", "blog")
 		app.Type("id:field-image", "registry.test/blog:v1")
@@ -647,11 +647,24 @@ func TestSpeaksChinese(t *testing.T) {
 	waitText(t, app, "运行中", "查看变更")
 }
 
+// TestMenuBar chooses items where the platform shows a menu bar. The other tests press the shortcuts, which work everywhere, as Linux shows no bar in a window that draws its own title bar.
+func TestMenuBar(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	app := start(t, f)
+	connectFly(t, app)
+	_, before := f.last()
+	app.ChooseMenu("File", "Reload")
+	app.WaitUntil(wait, func() bool { _, n := f.last(); return n == before+1 })
+	app.ChooseMenu("File", "New Project…")
+	app.WaitFor("id:field-app", wait)
+}
+
 // TestNewProjectFitsALowWindow opens the longest form in the smallest window the app allows.
 func TestNewProjectFitsALowWindow(t *testing.T) {
 	t.Parallel()
 	app := start(t, newFake(), nsgotest.Size(720, 480))
-	app.ChooseMenu("File", "New Project…")
+	app.Key(newKey)
 	app.WaitFor("id:platform-docker", wait)
 	app.Press("id:platform-docker")
 	app.WaitFor("id:field-domain", wait)
@@ -732,4 +745,181 @@ func TestAnotherKubeconfigStartsTheCredentialsAgain(t *testing.T) {
 	if c, _ := f.last(); len(c.Secrets) != 0 || c.Kubeconfig != "/tmp/other" || c.Destination != "the other cluster" {
 		t.Errorf("connected to %q with %q and %d secrets", c.Destination, c.Kubeconfig, len(c.Secrets))
 	}
+}
+
+// refusingStore reads as an empty store does and takes nothing: a Linux keyring service without a default keyring, and to a long key the Windows Credential Manager.
+type refusingStore struct {
+	core.Secrets
+	mu  sync.Mutex
+	err error
+}
+
+func (s *refusingStore) set(fn func()) { s.mu.Lock(); defer s.mu.Unlock(); fn() }
+
+func (s *refusingStore) Set(account, value string) (err error) {
+	if s.set(func() { err = s.err }); err != nil {
+		return err
+	}
+	return s.Secrets.Set(account, value)
+}
+
+const notSaved = "Some credentials cannot be saved on this computer. They are kept until you quit."
+
+func TestKeepsACredentialTheStoreRefuses(t *testing.T) {
+	t.Parallel()
+	for name, err := range map[string]error{"no keyring": core.ErrSecretsUnavailable, "too long": errors.New("a credential holds at most 2560 bytes, not 3369")} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f, store := newFake(), &refusingStore{err: err}
+			app := launch(t, f, func(cx *core.Scope) secretStore { store.Secrets = cx.Secrets(); return store })
+			connectFly(t, app)
+			waitText(t, app, notSaved)
+			app.Press("id:unsaved-ok")
+			app.WaitUntil(wait, func() bool { return !shows(app, notSaved) })
+
+			// It is still there for the next connection, and so is the banner on the page for it.
+			app.Key(reloadKey)
+			app.WaitUntil(wait, func() bool { _, n := f.last(); return n == 2 })
+			app.WaitFor("id:deployview", wait)
+			if c, _ := f.last(); c.Secrets["fly/acme"] == (deployer.Secret{}) {
+				t.Error("the token did not reach the backend")
+			}
+			app.Press("id:connection")
+			app.WaitFor("id:need-fly/acme", wait)
+			waitText(t, app, notSaved)
+
+			// Once the store takes it, nothing is left to tell.
+			store.set(func() { store.err = nil })
+			app.Type("id:need-fly/acme", marker)
+			app.Press("id:save-connection")
+			app.WaitUntil(wait, func() bool { _, n := f.last(); return n == 3 })
+			app.WaitFor("id:deployview", wait)
+			app.Press("id:connection")
+			app.WaitFor("id:need-fly/acme", wait)
+			if shows(app, notSaved) || len(app.Secrets.Items()) != 1 {
+				t.Errorf("the store holds %d credentials, and on screen is\n%s", len(app.Secrets.Items()), text(app))
+			}
+		})
+	}
+}
+
+// TestALockedStoreKeepsNobodyOut locks the store while the credentials are on screen. The other credentials of the target cannot be read then either.
+func TestALockedStoreKeepsNobodyOut(t *testing.T) {
+	t.Parallel()
+	f := newLoginFake()
+	app := start(t, f)
+	open(t, app, projectFile(t, "shop"))
+	app.WaitFor("id:use-token", wait)
+	app.Secrets.Fail(errors.New("the keychain is locked"))
+	app.Press("id:use-token")
+	app.Type("id:need-fly/acme", marker)
+	app.Press("id:save-connection")
+	app.WaitFor("id:deployview", wait)
+	waitText(t, app, notSaved)
+	c, _ := f.last()
+	if v, _ := c.Secrets["fly/acme"].Reveal(); v != marker {
+		t.Error("the token did not reach the backend")
+	}
+
+	// The strip goes by itself once the store takes the token.
+	app.Secrets.Fail(nil)
+	app.Press("id:connection")
+	app.WaitFor("id:need-fly/acme", wait)
+	app.Type("id:need-fly/acme", marker)
+	app.Press("id:save-connection")
+	app.WaitUntil(wait, func() bool { _, n := f.last(); return n == 2 })
+	app.WaitFor("id:deployview", wait)
+	if shows(app, notSaved) {
+		t.Errorf("a saved token is said not to be:\n%s", text(app))
+	}
+}
+
+// TestTheListFollowsThePlatform moves a target to another platform in the project file.
+func TestTheListFollowsThePlatform(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	app := start(t, f)
+	open(t, app, projectFile(t, "shop"))
+	app.WaitFor("id:target-staging", wait)
+	app.Find("id:target-production >> text:Fly")
+	f.set(func() { f.targets[0].Platform = "Railway" })
+	app.Key(reloadKey)
+	app.WaitFor("id:target-production >> text:Railway", wait)
+}
+
+func TestProjectsInFoldersOfOneName(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	var files []string
+	for _, dir := range []string{"eu/shop/deploy", "us/shop/deploy", "blog/deploy", "docs"} {
+		file := filepath.Join(root, filepath.FromSlash(dir), fileName)
+		if err := errors.Join(os.MkdirAll(filepath.Dir(file), 0o700), os.WriteFile(file, nil, 0o600)); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, file)
+	}
+	f := newFake()
+	f.targets = f.targets[1:]
+	app := start(t, f)
+	open(t, app, files...)
+	for _, name := range []string{"eu/shop/deploy", "us/shop/deploy", "blog/deploy", "docs"} {
+		app.WaitFor("id:project-"+name, wait)
+	}
+	// The keys reach every project's target, and the header says whose is on screen.
+	place := func(want string) {
+		t.Helper()
+		app.WaitFor("id:place >> text:"+want, wait)
+	}
+	place("docs")
+	app.Press("id:project-docs >> id:target-staging")
+	for _, name := range []string{"blog/deploy", "us/shop/deploy", "eu/shop/deploy"} {
+		app.Key("up")
+		place(name)
+	}
+
+	// Without the other ones the folder's name is enough.
+	for _, name := range []string{"eu/shop/deploy", "shop/deploy"} {
+		app.Press("id:menu-" + name)
+		app.Press("id:remove")
+	}
+	app.WaitFor("id:project-deploy", wait)
+}
+
+// TestReopensMaximized quits while the window is maximized, and before that while it is in full screen or minimized. The frame to restore stays the one from before.
+func TestReopensMaximized(t *testing.T) {
+	t.Parallel()
+	first := start(t, newFake())
+	normal := core.WindowFrame{X: 80, Y: 60, Move: true, Width: 900, Height: 640}
+	state := func(maximized, fullScreen, minimized bool, frame core.WindowFrame) {
+		first.SetWindowEnvironment("", func(env *core.Environment) {
+			env.Maximized, env.FullScreen, env.Minimized, env.WindowFrame = maximized, fullScreen, minimized, frame
+		})
+	}
+	screen := core.WindowFrame{X: -8, Y: -8, Move: true, Width: 1936, Height: 1056}
+	stored := func() map[string]string {
+		out := map[string]string{}
+		for _, key := range []string{"window.frame", "window.maximized"} {
+			if v, ok := first.Storage().GetItem(key); ok {
+				out[key] = v
+			}
+		}
+		return out
+	}
+	reopened := func(what string, maximized bool) {
+		t.Helper()
+		again := start(t, newFake(), nsgotest.Storage(stored()))
+		if w := again.Opened[0]; w.Maximized != maximized || w.Frame != normal {
+			t.Errorf("%s: opened maximized %v at %+v, want %v at %+v", what, w.Maximized, w.Frame, maximized, normal)
+		}
+	}
+	state(false, false, false, normal)
+	reopened("normal", false)
+	state(false, true, false, screen)
+	reopened("full screen", false)
+	state(true, false, false, screen)
+	reopened("maximized", true)
+	state(false, false, true, screen)
+	reopened("minimized", true)
+	state(false, false, false, normal)
+	reopened("restored", false)
 }

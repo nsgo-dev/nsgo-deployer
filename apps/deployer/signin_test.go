@@ -201,7 +201,7 @@ func TestALoginWithoutASecretStore(t *testing.T) {
 	f := newLoginFake()
 	app := launch(t, f, func(*core.Scope) secretStore { return core.Secrets{} })
 	open(t, app, projectFile(t, "shop"))
-	waitText(t, app, "This computer has no secret store.")
+	waitText(t, app, notSaved)
 	app.Press("id:sign-in-login/fly")
 	app.WaitFor("id:deployview", wait)
 	c, _ := f.last()
@@ -209,11 +209,39 @@ func TestALoginWithoutASecretStore(t *testing.T) {
 	if err := c.Logins.keep("login/fly", marker+"2"); err != nil {
 		t.Fatal(err)
 	}
-	app.ChooseMenu("File", "Reload")
+	app.Key(reloadKey)
 	app.WaitUntil(wait, func() bool { _, n := f.last(); return n == 2 })
 	c, _ = f.last()
 	if v, _ := c.Secrets["login/fly"].Reveal(); v != marker+"2" {
 		t.Error("the renewed login is gone")
+	}
+}
+
+func TestALoginTheStoreRefuses(t *testing.T) {
+	t.Parallel()
+	f := newLoginFake()
+	app := start(t, f)
+	open(t, app, projectFile(t, "shop"))
+	app.WaitFor("id:sign-in-login/fly", wait)
+	app.Secrets.Fail(errors.New("the keychain is locked"))
+	app.Press("id:sign-in-login/fly")
+	app.WaitFor("id:deployview", wait)
+	waitText(t, app, notSaved)
+	c, _ := f.last()
+	if v, _ := c.Secrets["login/fly"].Reveal(); v != marker {
+		t.Error("the login did not reach the backend")
+	}
+
+	// Once the store takes a renewed one, the login held before is out of its way.
+	app.Secrets.Fail(nil)
+	for _, save := range []func(account, value string) error{c.Logins.keep, c.Logins.Set} {
+		value := marker + fmt.Sprint(len(app.Secrets.Items()))
+		if err := save("login/fly", value); err != nil {
+			t.Fatal(err)
+		}
+		if got, _, err := c.Logins.Get("login/fly"); err != nil || got != value {
+			t.Errorf("got %q, %v, want %q", got, err, value)
+		}
 	}
 }
 
@@ -241,7 +269,7 @@ func (s *lateStore) Set(account, value string) error {
 func TestASecretStoreThatComesLate(t *testing.T) {
 	t.Parallel()
 	store := &lateStore{values: map[string]string{}}
-	v := &vault{secretStore: store, held: map[string]string{}}
+	v := &vault{secretStore: store, refused: func() {}, held: map[string]string{}}
 	for _, value := range []string{"first", "second"} {
 		if err := v.keep("login", value); err != nil {
 			t.Fatal(err)
