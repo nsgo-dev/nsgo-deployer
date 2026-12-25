@@ -103,6 +103,21 @@ func TestNew(t *testing.T) {
 	}
 }
 
+// TestHealthPathWithoutQuery checks that a path the proxy cannot ask for is refused before anything is contacted.
+func TestHealthPathWithoutQuery(t *testing.T) {
+	t.Parallel()
+	target, err := New(Config{Host: "127.0.0.1", Port: 1, User: "root", Password: deployer.NewSecret("MARKER-password")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, refused := range map[string]bool{"/health?ready=1": true, "/health#top": true, "/health": false} {
+		_, err := target.Plan(t.Context(), deployer.App{Name: "web", Image: "web", Port: 80, HealthPath: path})
+		if err == nil || strings.Contains(err.Error(), "cannot send a query") != refused {
+			t.Errorf("%s: %v", path, err)
+		}
+	}
+}
+
 // TestReadAgain reads the same container many times, as following the logs does.
 func TestReadAgain(t *testing.T) {
 	info := container.InspectResponse{
