@@ -1,6 +1,6 @@
 name: Release
 
-# Builds the app and the command line tool for every system. A pushed tag publishes them; a run started by hand signs them too but publishes nothing; a pull request that touches the packaging only builds.
+# Builds the app and the command line tool for every system. A pushed tag publishes them; a run started by hand signs them too but publishes nothing; a pull request that touches the packaging, the command line tool or a dependency only builds.
 on:
   push:
     tags:
@@ -10,6 +10,10 @@ on:
       - .github/workflows/release.yml
       - apps/deployer/nsgo.yaml
       - apps/deployer/assets/**
+      - cmd/nsgo-deploy/**
+      - .github/scripts/**
+      - go.mod
+      - go.sum
   workflow_dispatch:
 
 concurrency:
@@ -98,7 +102,14 @@ jobs:
               codesign --force --options runtime --timestamp --identifier dev.nsgo.deployer.cli --sign "$SIGNING_IDENTITY" "$stage/nsgo-deploy"
               codesign --verify --strict --verbose=2 "$stage/nsgo-deploy"
               ditto -c -k "$stage/nsgo-deploy" "$RUNNER_TEMP/notarize.zip"
-              xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" --key "$RUNNER_TEMP/notary-key.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --wait
+              notary=(--key "$RUNNER_TEMP/notary-key.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER")
+              # notarytool documents no failing exit code for a file that Apple rejected, so the status decides.
+              if ! xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" "${notary[@]}" --wait --output-format json > "$RUNNER_TEMP/notarize.json" || ! jq -e '.status == "Accepted"' "$RUNNER_TEMP/notarize.json" >/dev/null; then
+                cat "$RUNNER_TEMP/notarize.json"
+                id="$(jq -r '.id // empty' "$RUNNER_TEMP/notarize.json")"
+                if [ -n "$id" ]; then xcrun notarytool log "$id" "${notary[@]}"; fi
+                exit 1
+              fi
               rm "$RUNNER_TEMP/notarize.zip"
             fi
             cp LICENSE README.md "$stage/"
