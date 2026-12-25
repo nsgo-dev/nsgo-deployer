@@ -6,6 +6,8 @@ func TestText(t *testing.T) {
 	for in, want := range map[string]string{
 		"ghcr.io/acme/web:2.8.1": "ghcr.io/acme/web:2.8.1",
 		"部署 déjà":                "部署 déjà",
+		"部署\u3000完成":             "部署\u3000完成",
+		"a\u00a0b":               `a\u00a0b`,
 		"a\u202eb":               `a\u202eb`,
 		"a\u200bb":               `a\u200bb`,
 		"a\x1b[2Kb":              `a\x1b[2Kb`,

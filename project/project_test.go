@@ -105,6 +105,9 @@ func TestPasswordsStayWithTheirServer(t *testing.T) {
 		if (err == nil) != tc.ok {
 			t.Errorf("%s: %v", name, err)
 		}
+		if err != nil && strings.Contains(err.Error(), `""`) {
+			t.Errorf("%s: names an empty server: %v", name, err)
+		}
 		if _, _, openErr := f.Open("t", tc.creds); !tc.ok && openErr == nil {
 			t.Errorf("%s: Open did not refuse", name)
 		}

@@ -239,6 +239,9 @@ func (t Target) mayReceive(creds Credentials, image string) error {
 	case t.DockerHost != nil:
 		registry = registry && t.DockerHost.Registry != nil
 		if (password || registry) && !strings.EqualFold(creds.SSHHost, t.DockerHost.Host) {
+			if creds.SSHHost == "" {
+				return fmt.Errorf("the project file sends passwords to the server %q, but Credentials.SSHHost does not name the server they were given for", t.DockerHost.Host)
+			}
 			return fmt.Errorf("the project file sends passwords to the server %q, but they were given for %q", t.DockerHost.Host, creds.SSHHost)
 		}
 		if registry {
