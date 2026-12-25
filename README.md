@@ -1,4 +1,9 @@
-<h1 align="center">NSGo Deployer</h1>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/banner/en-dark.webp">
+    <img src=".github/banner/en-light.webp" alt="NSGo Deployer: one container image, four platforms, see every change first" width="100%">
+  </picture>
+</p>
 
 <p align="center">
   <strong>English</strong> |
@@ -6,17 +11,31 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/nsgo-dev/nsgo-deployer/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/nsgo-dev/nsgo-deployer"></a>
+  <a href="https://pkg.go.dev/github.com/nsgo-dev/nsgo-deployer"><img alt="Go Reference" src="https://pkg.go.dev/badge/github.com/nsgo-dev/nsgo-deployer.svg"></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+</p>
+
+<p align="center">
+  <a href="https://nsgo.dev"><img alt="Website" src="https://img.shields.io/badge/Website-nsgo.dev-0969da"></a>
+  <a href="https://nsgo.dev/sponsors/"><img alt="Sponsors" src="https://img.shields.io/badge/Sponsors-nsgo.dev-ea4aaa?logo=githubsponsors&logoColor=white"></a>
+</p>
+
+<p align="center">
   Deploy a container image to Kubernetes, Fly.io, Railway or a plain Docker server, and see every change before it is made. A Go library, a command line tool, a desktop app, and a panel to embed in your own <a href="https://github.com/nsgo-dev/nsgo">NSGo</a> app.
 </p>
 
 <p align="center">
-  <img src="https://sugi.moe/8ff45a5636db0670.png" width="860" alt="The app showing the plan of a deploy: the image, a replica count changed outside, and two variables">
+  <img src="docs/images/screenshot-en.png" alt="The app showing the plan of a deploy: the image, a replica count changed outside, and two variables" width="860">
 </p>
 
-- **One plan for every platform.** A deploy, a rollback and a removal are each a plan first: the resources, the old and new values, and warnings. Nothing changes until you apply it.
-- **No state file.** What was deployed is recorded on the platform itself, so any machine can plan the next deploy, and planning again is how to recover from a failed one.
-- **Refuses to guess.** If someone deployed the app or changed its settings after the plan was made, applying stops. It does not take over an app it did not create.
-- **No server, no agent.** It talks to each platform's own API, and to a Docker server over SSH.
+## Features
+
+- **One plan for every platform:** a deploy, a rollback and a removal are each a plan first: the resources, the old and new values, and warnings. Nothing changes until you apply it.
+- **No state file:** what was deployed is recorded on the platform itself, so any machine can plan the next deploy, and planning again is how to recover from a failed one.
+- **Refuses to guess:** if someone deployed the app or changed its settings after the plan was made, applying stops. It does not take over an app it did not create.
+- **No server, no agent:** it talks to each platform's own API, and to a Docker server over SSH.
+- **Four ways to use it:** a command line tool for terminals and CI, a desktop app in English and Simplified Chinese, a Go library, and a view for your own app.
 
 ## Platforms
 
@@ -29,13 +48,25 @@
 
 A rollback never brings back an old secret value: it uses today's. Removing an app from Fly.io or Railway removes all of it, with the secrets, variables and domains others added.
 
-## Command line
+## Install
 
-Download it from the [latest release](https://github.com/nsgo-dev/nsgo-deployer/releases/latest), or with Go:
+Download the app or the command line tool from the [latest release](https://github.com/nsgo-dev/nsgo-deployer/releases/latest). In the names below `<arch>` is `arm64` or `amd64`, and `SHA256SUMS.txt` lists the checksums.
+
+| Platform | App | Command line |
+| --- | --- | --- |
+| macOS | Disk image (arm64, x64) | `nsgo-deploy_darwin_<arch>.tar.gz` |
+| Windows | Setup (x64, arm64) | `nsgo-deploy_windows_<arch>.zip` |
+| Linux | AppImage, Debian and Arch packages (x64, arm64) | `nsgo-deploy_linux_<arch>.tar.gz` |
+
+The Windows setup is not signed yet, so SmartScreen warns about it. On Linux the app needs GTK 4.14 or newer, Pango and Cairo.
+
+With Go, install the command line tool directly:
 
 ```sh
 go install github.com/nsgo-dev/nsgo-deployer/cmd/nsgo-deploy@latest
 ```
+
+## Getting started
 
 Describe the app and where it goes in `nsgo-deployer.yaml`, and commit the file. It holds the names of secrets, never their values.
 
@@ -82,23 +113,11 @@ Until the file has a Docker server's key, connecting stops and prints the finger
 
 A private image needs [a registry login](docs/project-file.md#private-images).
 
-## Desktop app
-
-For macOS, Windows and Linux, in English and Simplified Chinese. The [latest release](https://github.com/nsgo-dev/nsgo-deployer/releases/latest) has a disk image, a Windows setup, and an AppImage, Debian and Arch packages. The Windows setup is not signed yet, so SmartScreen warns about it.
-
-To run it from source:
-
-```sh
-git clone https://github.com/nsgo-dev/nsgo-deployer
-cd nsgo-deployer
-go run ./apps/deployer
-```
-
-On Linux it needs GTK 4.14 or newer, Pango and Cairo.
+### In the desktop app
 
 It opens the same project files, or makes a new one from a form. Sign in to Fly.io and Railway in the browser, with the login their command line tools already have, or with a token. Those credentials stay in the system's secret store. The app does not read the environment: type the values of the app's own `secrets` under Connection before the first deploy. They are forgotten when you quit.
 
-To look around without an account, run `go run -tags demo ./apps/deployer` and make a project in an empty folder. Whatever you enter, it shows made-up targets and deploys to memory.
+To look around without an account, clone the repository, run `go run -tags demo ./apps/deployer`, and make a project in an empty folder. Whatever you enter, it shows made-up targets and deploys to memory.
 
 ## Library
 
@@ -129,7 +148,7 @@ return plan.Apply(ctx, func(e deployer.Event) { fmt.Println(e.Message) })
 
 The targets of `platform/k8s`, `platform/railway` and `platform/dockerhost` implement the same `deployer.Target` interface, which also has `Status`, `Releases`, `Logs`, `PlanRollback` and `PlanDestroy`. Your program links only the platforms it imports, and no UI. Package `project` reads `nsgo-deployer.yaml` and opens its targets.
 
-## In your own NSGo app
+## Embedding in your own app
 
 `deployview` is the app's main area as a view: what runs, the plan, progress, releases and logs, in your theme.
 
@@ -151,10 +170,25 @@ deployview.Panel{Model: model}
 - It creates no volumes, so files written in a container are gone with the next release.
 - On Railway it uses an API that Railway marks as experimental.
 
-## Contributing
+## Development
 
-[CONTRIBUTING.md](CONTRIBUTING.md) says how to build and test it. Report a vulnerability as [SECURITY.md](SECURITY.md) describes.
+```sh
+git clone https://github.com/nsgo-dev/nsgo-deployer
+cd nsgo-deployer
+go vet ./...
+go test ./...
+go run ./apps/deployer                      # run the app
+(cd apps/deployer && go tool nsgo build)    # build its packages, in apps/deployer/dist/releases
+```
+
+[CONTRIBUTING.md](CONTRIBUTING.md) has the layout of the code and the tests against real platforms. Report a bug in [GitHub Issues](https://github.com/nsgo-dev/nsgo-deployer/issues), and a vulnerability as [SECURITY.md](SECURITY.md) describes.
+
+## Sponsors
+
+<a href="https://blacksmith.sh"><img src=".github/sponsors/blacksmith-powered-wob.png" alt="CI powered by Blacksmith" width="300"></a>
 
 ## License
 
-[Apache-2.0](LICENSE). Not made or endorsed by Fly.io, Railway, Docker or the Kubernetes project; their names and marks are their own.
+Licensed under the [Apache License, Version 2.0](LICENSE). The project is not made or endorsed by Fly.io, Railway, Docker or the Kubernetes project; their names and marks are their own.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the project by you, as defined in the Apache-2.0 license, shall be licensed under Apache-2.0, without any additional terms or conditions.
