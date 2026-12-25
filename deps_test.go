@@ -15,10 +15,10 @@ func TestDependencies(t *testing.T) {
 		t.Fatal(err)
 	}
 	mayUse := map[string][]string{
-		"k8s.io/":                   {"/k8s", "/project", "/cmd/"},
-		"github.com/superfly/":      {"/fly", "/internal/login", "/project", "/cmd/"},
-		"github.com/moby/":          {"/dockerhost", "/project", "/cmd/"},
-		"github.com/nsgo-dev/nsgo/": {"/deployview", "/cmd/nsgo-deployer", "/examples/"},
+		"k8s.io/":                   {"/platform/k8s", "/project", "/cmd/", "/apps/"},
+		"github.com/superfly/":      {"/platform/fly", "/internal/login", "/project", "/cmd/", "/apps/"},
+		"github.com/moby/":          {"/platform/dockerhost", "/project", "/cmd/", "/apps/"},
+		"github.com/nsgo-dev/nsgo/": {"/deployview", "/apps/", "/examples/"},
 	}
 	for line := range strings.Lines(string(out)) {
 		deps := strings.Fields(line)

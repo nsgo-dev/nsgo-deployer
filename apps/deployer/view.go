@@ -1,7 +1,7 @@
 package main
 
 import (
-	"github.com/nsgo-dev/nsgo-deployer/cmd/nsgo-deployer/locales"
+	"github.com/nsgo-dev/nsgo-deployer/apps/deployer/locales"
 	"github.com/nsgo-dev/nsgo-deployer/deployview"
 	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/core"

@@ -17,10 +17,10 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/nsgo-dev/nsgo-deployer"
-	"github.com/nsgo-dev/nsgo-deployer/dockerhost"
-	"github.com/nsgo-dev/nsgo-deployer/fly"
-	"github.com/nsgo-dev/nsgo-deployer/k8s"
-	"github.com/nsgo-dev/nsgo-deployer/railway"
+	"github.com/nsgo-dev/nsgo-deployer/platform/dockerhost"
+	"github.com/nsgo-dev/nsgo-deployer/platform/fly"
+	"github.com/nsgo-dev/nsgo-deployer/platform/k8s"
+	"github.com/nsgo-dev/nsgo-deployer/platform/railway"
 )
 
 // FileName is the name tools look for.

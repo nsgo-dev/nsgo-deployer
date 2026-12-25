@@ -20,9 +20,9 @@ import (
 	"golang.org/x/term"
 
 	"github.com/nsgo-dev/nsgo-deployer"
-	"github.com/nsgo-dev/nsgo-deployer/dockerhost"
 	"github.com/nsgo-dev/nsgo-deployer/internal/login"
 	"github.com/nsgo-dev/nsgo-deployer/internal/printable"
+	"github.com/nsgo-dev/nsgo-deployer/platform/dockerhost"
 	"github.com/nsgo-dev/nsgo-deployer/project"
 )
 
