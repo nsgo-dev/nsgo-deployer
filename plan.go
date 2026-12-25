@@ -19,7 +19,7 @@ type Plan struct {
 	used atomic.Bool
 }
 
-// NewPlan is for Target implementations. run makes the changes in order, emits an Event with Done set after each one, and then waits until the app is healthy. If it takes a change back because the release failed, it emits an Event with Undone set.
+// NewPlan is for Target implementations. run makes the changes in order, emits an Event with Done set after each one, and then waits until the app is healthy. If it takes a change back because the deploy failed, it emits an Event with Undone set.
 func NewPlan(changes []Change, warnings []string, run func(ctx context.Context, emit func(Event)) error) *Plan {
 	return &Plan{Changes: changes, Warnings: warnings, run: run}
 }
@@ -95,7 +95,7 @@ type Event struct {
 	Time    time.Time
 	Change  int // index into Plan.Changes, or -1 while waiting for health
 	Done    bool
-	Undone  bool // the change was done and has been taken back, because the release failed
+	Undone  bool // the change was done and has been taken back, because the deploy failed
 	Message string
 }
 

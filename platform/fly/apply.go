@@ -431,7 +431,11 @@ func (j *job) yield(ctx context.Context, mine *step) error {
 	for _, m := range others {
 		if cmp.Or(m.created().Compare(mine.machine.created()), cmp.Compare(m.ID, mine.machine.ID)) < 0 {
 			err := fmt.Errorf("%w: another deploy created %s first", deployer.ErrStale, m.resource())
-			return errors.Join(err, j.remove(ctx, mine.machine))
+			if removeErr := j.remove(ctx, mine.machine); removeErr != nil {
+				return errors.Join(err, removeErr)
+			}
+			j.emit(deployer.Event{Change: mine.change, Undone: true, Message: "undone: create " + mine.machine.resource()})
+			return err
 		}
 	}
 	return nil
