@@ -434,13 +434,15 @@ func TestCancelChangesNothing(t *testing.T) {
 func TestProgressAndStop(t *testing.T) {
 	t.Parallel()
 	f := newFake()
-	next := make(chan struct{})
+	next, stopped := make(chan struct{}), make(chan struct{}, 2)
+	outcome := fmt.Errorf("client rate limiter: %w", errors.New("the server did not confirm the stop"))
 	f.apply = func(ctx context.Context, emit func(deployer.Event)) error {
 		emit(deployer.Event{Change: 0, Message: "creating Secret/web"})
 		<-next
 		emit(deployer.Event{Change: 0, Done: true, Message: "created Secret/web"})
 		<-ctx.Done()
-		return fmt.Errorf("client rate limiter: %w", errors.New("call ended"))
+		<-stopped
+		return outcome
 	}
 	app := start(t, f)
 	openPlan(t, app)
@@ -455,8 +457,13 @@ func TestProgressAndStop(t *testing.T) {
 	close(next)
 	app.WaitUntil(wait, func() bool { return len(app.Query("id:steps >> label:Done")) == 1 })
 	app.Press("role:button Stop")
+	app.WaitFor("role:button Stopping…", wait)
+	if app.Enabled("id:stop") {
+		t.Error("an apply that is stopping can be stopped again")
+	}
+	stopped <- struct{}{}
 	app.WaitFor("role:button Plan again", wait)
-	mustShow(t, app, "Changes already made stay")
+	mustShow(t, app, "Changes already made stay", "the server did not confirm the stop")
 	if n := len(app.Query("id:steps >> label:Done")); n != 1 {
 		t.Errorf("%d steps are done after stopping, want 1", n)
 	}
@@ -464,6 +471,17 @@ func TestProgressAndStop(t *testing.T) {
 	app.WaitFor("id:changes", wait)
 	if f.called("plan") != 2 {
 		t.Errorf("planned %d times", f.called("plan"))
+	}
+
+	// A plain cancellation says nothing the user does not know.
+	outcome = fmt.Errorf("wait: %w", context.Canceled)
+	app.Press("id:apply")
+	app.WaitFor("role:button Stop", wait)
+	app.Press("role:button Stop")
+	stopped <- struct{}{}
+	app.WaitFor("role:button Plan again", wait)
+	if shows(app, "context canceled") {
+		t.Error("the user is told of the cancellation they asked for")
 	}
 }
 
@@ -848,6 +866,22 @@ func TestLongValuesStayInThePlan(t *testing.T) {
 	}
 	if value.Size.Height < 30 {
 		t.Errorf("the value is %v high, too low to show %d characters", value.Size.Height, len(digest))
+	}
+}
+
+// TestFitsAPhone shows a long name, a long address and every button in a panel as wide as a small phone.
+func TestFitsAPhone(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.status.URLs = []string{"https://" + strings.Repeat("a-long-name-", 6) + ".example.com"}
+	app := start(t, f, nsgotest.Size(320, 640))
+	for _, id := range []string{"app-name", "state", "refresh", "more", "review-changes"} {
+		if b := app.Find("id:" + id).Bounds(); b.Origin.X < gutter || b.Origin.X+b.Size.Width > 320-gutter {
+			t.Errorf("%s reaches from %v to %v", id, b.Origin.X, b.Origin.X+b.Size.Width)
+		}
+	}
+	if b := app.Find("role:link").Bounds(); b.Origin.X+b.Size.Width > 320-gutter {
+		t.Errorf("the address ends at %v", b.Origin.X+b.Size.Width)
 	}
 }
 

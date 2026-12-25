@@ -148,6 +148,7 @@ func (m *Model) open(r *review) {
 	m.cx.Run(func() { r.cx = m.cx.Child() })
 	r.cx.Run(func() {
 		r.phase = core.NewSignal(r.cx, planning)
+		r.stopping = core.NewSignal(r.cx, false)
 		r.done = core.NewSignalFunc[[]bool](r.cx, nil, nil)
 		r.events = core.NewSignalFunc[[]deployer.Event](r.cx, nil, nil)
 		r.typed = core.NewSignal(r.cx, "")
@@ -194,9 +195,10 @@ type review struct {
 	kind    kind
 	release deployer.Release // what a rollback goes back to
 	make    func(context.Context) (*deployer.Plan, error)
-	cancel  context.CancelFunc // stops the apply that is running
+	cancel  context.CancelFunc // ends the apply that is running; see stop
 
-	phase *core.Signal[phase]
+	phase    *core.Signal[phase]
+	stopping *core.Signal[bool] // the user stopped the apply and it has not returned yet
 	// made and err are set before the phase that shows them.
 	made   *deployer.Plan
 	err    error
@@ -250,6 +252,7 @@ func (r *review) apply() {
 	}
 	ctx, cancel := context.WithCancel(r.context())
 	r.cancel = cancel
+	r.stopping.Set(false)
 	r.phase.Set(applying)
 	plan := r.made
 	go func() {
@@ -258,6 +261,12 @@ func (r *review) apply() {
 		cancel()
 		r.cx.Post(func() { r.finish(err, wasStopped) })
 	}()
+}
+
+// stop ends the apply. A call to a platform out of reach can take a while to return, so the button says meanwhile that it was heard.
+func (r *review) stop() {
+	r.stopping.Set(true)
+	r.cancel()
 }
 
 func (r *review) progress(e deployer.Event) {

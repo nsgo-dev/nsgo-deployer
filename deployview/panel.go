@@ -136,7 +136,8 @@ func (v *view) stateColor(s deployer.State, known bool) core.Color {
 func (v *view) header(cx *core.Scope, status func() statusShown) core.Node {
 	menu := core.NewSignal(cx, false)
 	m := v.m
-	return row(12, core.Edges{Top: 20, Bottom: 16, Left: gutter, Right: gutter},
+	// On a phone the state and the buttons go below the name, which would otherwise push them out of the panel.
+	return core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, AlignItems: core.AlignCenter, Gap: 12, Padding: core.Edges{Top: 20, Bottom: 16, Left: gutter, Right: gutter}}, Children: []core.Node{
 		core.Text{Content: m.app.Name, Role: core.RoleHeader, TestID: "app-name", MaxLines: 1,
 			Style: ui.TypeHeading.Merge(core.Style{LetterSpacing: -0.4, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)})},
 		core.View{TestID: "state", Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6, FlexShrink: core.NoShrink}, Children: []core.Node{
@@ -174,7 +175,7 @@ func (v *view) header(cx *core.Scope, status func() statusShown) core.Node {
 				)
 			},
 		},
-	)
+	}}
 }
 
 const (
@@ -232,7 +233,7 @@ func (v *view) facts(s statusShown) core.Node {
 				links = append(links, v.code(u, ""))
 				continue
 			}
-			links = append(links, ui.Link{Text: u, Href: u, Style: ui.TypeBody.Merge(core.Style{AlignSelf: core.AlignStart, TextDecoration: core.TextDecorationUnderline})})
+			links = append(links, ui.Link{Text: u, Href: u, Style: ui.TypeBody.Merge(core.Style{AlignSelf: core.AlignStart, MaxWidth: core.Pct(100), TextDecoration: core.TextDecorationUnderline})})
 		}
 		fact(v.msgs.Address(), links...)
 	}

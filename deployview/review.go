@@ -2,6 +2,7 @@ package deployview
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -40,7 +41,12 @@ func (v *view) review(r *review) core.Node {
 func (v *view) leave(r *review) core.Node {
 	return core.Show{When: func() bool { return r.phase.Get() == applying },
 		Then: func(*core.Scope) core.Node {
-			return ui.Button{Text: v.msgs.StopWaiting(), Variant: ui.ButtonSecondary, OnPress: r.cancel, TestID: "stop"}
+			return ui.Button{TextFunc: func() string {
+				if r.stopping.Get() {
+					return v.msgs.Stopping()
+				}
+				return v.msgs.StopWaiting()
+			}, Disabled: r.stopping.Get, Variant: ui.ButtonSecondary, OnPress: r.stop, TestID: "stop"}
 		},
 		Else: func(*core.Scope) core.Node {
 			variant := ui.ButtonSecondary
@@ -101,7 +107,12 @@ func (v *view) phase(r *review, p phase) []core.Node {
 		}
 		result = v.banner(good, done, "")
 	case p == stopped:
-		result = v.banner(caution, v.msgs.Stopped(), v.msgs.StoppedDetail())
+		detail := v.msgs.StoppedDetail()
+		// Anything but the plain cancellation can matter, such as a server that did not confirm the stop.
+		if !errors.Is(r.err, context.Canceled) {
+			detail += "\n" + v.m.errorText(r.err)
+		}
+		result = v.banner(caution, v.msgs.Stopped(), detail)
 	case errors.Is(r.err, deployer.ErrStale):
 		result = v.banner(caution, v.msgs.Stale(), v.msgs.StaleDetail()+"\n"+v.m.errorText(r.err))
 	case errors.Is(r.err, deployer.ErrUnhealthy):
