@@ -271,7 +271,15 @@ func secretPrefix(app string) string { return app + "-env-" }
 
 // redactor hides the configuration's credentials and every value in the given Secrets.
 func (t *Target) redactor(from []corev1.Secret, more ...string) *redact.Redactor {
-	return redact.New(slices.Concat(t.private, more, values(from))...)
+	hide := slices.Concat(t.private, more, values(from))
+	for _, v := range hide {
+		// A plain variable may contain the value, and is written differently in a Deployment than in the app's own output.
+		if strings.Contains(v, "$") {
+			plain, _ := literal(v)
+			hide = append(hide, escape(v), plain)
+		}
+	}
+	return redact.New(hide...)
 }
 
 func values(from []corev1.Secret) []string {
