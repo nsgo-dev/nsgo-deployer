@@ -222,9 +222,9 @@ func newRecord(app deployer.App, env map[string]string, l *live, unset []string)
 	return r
 }
 
-// recorded reports whether this package gave name its value.
+// recorded reports whether this package gave name its value. If someone replaced it since, or set it again after it was deleted, it is theirs.
 func (l *live) recorded(name string) bool {
-	return slices.Contains(l.past.last.env, name) || slices.Contains(l.past.last.secrets, name)
+	return !slices.Contains(l.past.theirs, name) && (slices.Contains(l.past.last.env, name) || slices.Contains(l.past.last.secrets, name))
 }
 
 // compare finds what differs between app and the live service.
@@ -710,7 +710,8 @@ func (t *Target) PlanRollback(ctx context.Context, app, release string) (*deploy
 	}
 	w.warnings = append(w.warnings, e.notes...)
 	w.title = "Roll back " + app + " to " + image
-	w.rec = record{env: l.past.last.env, secrets: l.past.last.secrets, ports: l.past.last.ports}
+	theirs := func(name string) bool { return !l.recorded(name) }
+	w.rec = record{env: slices.DeleteFunc(slices.Clone(l.past.last.env), theirs), secrets: slices.DeleteFunc(slices.Clone(l.past.last.secrets), theirs), ports: l.past.last.ports}
 	w.replicas, _ = l.svc.Deploy.replicas()
 	w.unchecked = l.svc.Deploy.HealthcheckPath == ""
 	w.warn("only the image goes back: variables and settings, secrets included, stay as they are today")
