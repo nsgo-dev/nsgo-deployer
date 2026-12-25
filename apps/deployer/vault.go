@@ -41,12 +41,17 @@ func (v *vault) Delete(account string) error {
 // keep saves a login.
 func (v *vault) keep(account, value string) error {
 	err := v.Set(account, value)
-	if !errors.Is(err, core.ErrSecretsUnavailable) {
-		return err
-	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.held[account] = value
+	switch {
+	case err == nil:
+		// One held since the store was away would win over the one just saved.
+		delete(v.held, account)
+	case errors.Is(err, core.ErrSecretsUnavailable):
+		v.held[account] = value
+	default:
+		return err
+	}
 	return nil
 }
 

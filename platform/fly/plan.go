@@ -148,6 +148,7 @@ type step struct {
 	same    bool // it runs this release already; at most it starts or stops, which is not a new release
 	mustRun bool // start it if it is stopped after the change
 	touched bool // this apply changed it
+	ran     bool // this version was seen to work: it became healthy, or ended its job without an error
 	ifNew   bool // update only if a supplied secret turns out to have a new digest
 }
 

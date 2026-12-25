@@ -19,6 +19,7 @@ import (
 	"github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/fly-go/tokens"
+	"github.com/superfly/macaroon"
 )
 
 const userAgent = "nsgo-deployer"
@@ -72,14 +73,49 @@ func (r *renewal) do(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	next := r.tokens.Copy()
-	if err := r.update(ctx, next); err != nil {
-		return fmt.Errorf("renew the Fly login: %w", err)
+	err := r.update(ctx, next)
+	if err != nil {
+		err = fmt.Errorf("renew the Fly login: %w", err)
+		// The proofs are renewed one by one, so the one that failed may be of an organization this target has nothing to do with. What did arrive is used.
+		old, got := r.tokens.GetMacaroonTokens(), next.GetMacaroonTokens()
+		if !slices.ContainsFunc(got, func(t string) bool { return !contains(old, t) }) {
+			return err
+		}
+		next.AddTokens(unreplaced(old, got)...)
 	}
 	if !next.Equal(r.tokens) {
 		r.hide(append(next.GetMacaroonTokens(), next.All())...)
 		r.tokens.Replace(next)
 	}
-	return nil
+	return err
+}
+
+// unreplaced returns the tokens of old that are still good and have no successor in next. Update removes a proof shortly before it runs out, whether or not it then gets a new one.
+func unreplaced(old, next []string) (out []string) {
+	decode := func(token string) *macaroon.Macaroon {
+		raw, err := macaroon.Parse(token)
+		if err != nil {
+			return nil
+		}
+		m, err := macaroon.Decode(raw[0])
+		if err != nil {
+			return nil
+		}
+		return m
+	}
+	// A proof has the ticket it answers as its key ID.
+	there := map[string]bool{}
+	for _, t := range next {
+		if m := decode(t); m != nil {
+			there[string(m.Nonce.KID)] = true
+		}
+	}
+	for _, t := range old {
+		if m := decode(t); m != nil && !there[string(m.Nonce.KID)] && time.Now().Before(m.Expiration()) {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // signer renews the login before a request and puts it in the place of the one the request was made with.

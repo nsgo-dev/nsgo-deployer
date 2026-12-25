@@ -245,6 +245,7 @@ type history struct {
 	known  bool      // last is real
 	at     time.Time // when last was applied
 	others int       // applied changes to the service after last, made by someone else
+	theirs []string  // variables those changes set
 	newest struct {
 		record
 		services map[string]json.RawMessage
@@ -284,8 +285,15 @@ func readHistory(patches []patch, app, serviceID string) history {
 		if len(parts) > 0 {
 			h.others++
 		}
+		var vars map[string]any
+		_ = json.Unmarshal(parts["variables"], &vars)
+		for name, v := range vars {
+			if v != nil { // null deletes it
+				h.theirs = append(h.theirs, name)
+			}
+		}
 	}
-	h.others = 0 // nothing of ours to compare with
+	h.others, h.theirs = 0, nil // nothing of ours to compare with
 	return h
 }
 

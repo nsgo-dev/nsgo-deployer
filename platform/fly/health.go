@@ -203,7 +203,8 @@ func (w *watch) judge(ctx context.Context, m *machine) (done bool, err error) {
 	switch {
 	case m.State == "started":
 		w.resting = time.Time{}
-		return w.running(m), nil
+		st.ran = w.running(m)
+		return st.ran, nil
 	case resting || m.State == "created":
 		if w.resting.IsZero() {
 			w.resting = time.Now()
@@ -211,6 +212,10 @@ func (w *watch) judge(ctx context.Context, m *machine) (done bool, err error) {
 		if resting && mayStop(m.Config) && (!st.mustRun || w.starts > 0 || event != nil) {
 			if exit != nil && exit.ExitCode != 0 {
 				return false, w.unhealthy(ctx, fmt.Sprintf("%s stopped: %s", name, describeExit(exit)))
+			}
+			// Fly lists the events of the current version only, so an exit means that this one ran.
+			if st.ran = exit != nil; !st.ran && st.touched {
+				j.say(st.change, "%s has the new release but is stopped, so whether it works is not known yet", name)
 			}
 			return true, nil
 		}

@@ -309,6 +309,14 @@ func (j *job) apply(ctx context.Context, st *step) error {
 	} else {
 		path = appPath(j.app, "machines", id)
 		in["current_version"] = st.machine.version()
+		if !st.mustRun && !j.paused {
+			// Fly starts a Machine that ran again by itself, so seeing it stopped is a moment of the update and not the end of it. One that was stopped stays so. The plan may be minutes old, and a job that ended since must not run again because of a deploy.
+			state := st.machine.State
+			if m, err := c.machine(ctx, j.app, id); err == nil {
+				state = m.State
+			}
+			st.mustRun = slices.Contains([]string{"starting", "started"}, state)
+		}
 	}
 	if j.version > 0 {
 		in["min_secrets_version"] = j.version
@@ -497,13 +505,13 @@ func (j *job) healthy() []string {
 	return out[max(0, len(out)-maxHealthy):]
 }
 
-// markHealthy records that the release worked. It uses the metadata endpoint, which edits the current version without restarting the Machine. Losing the mark only makes the release's health unknown later, so a failure does not fail the deploy.
+// markHealthy records that the release worked, on the Machines where it was seen to. It uses the metadata endpoint, which edits the current version without restarting the Machine. Losing the mark only makes the release's health unknown later, so a failure does not fail the deploy.
 func (j *job) markHealthy(ctx context.Context, ready []*step) {
 	for _, st := range ready {
 		m := st.machine
 		release := m.meta(metaRelease)
 		known := recorded[[]string](m.Config, metaHealthy)
-		if release == "" || contains(known, release) {
+		if !st.ran || release == "" || contains(known, release) {
 			continue
 		}
 		in := map[string]any{"machine_version": m.version(), "metadata": map[string]any{metaHealthy: record(append(known, release))}}

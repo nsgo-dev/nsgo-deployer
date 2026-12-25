@@ -9,8 +9,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/superfly/fly-go/tokens"
+	"github.com/superfly/macaroon"
 
 	"github.com/nsgo-dev/nsgo-deployer"
 )
@@ -75,6 +77,61 @@ func TestALoginIsRenewed(t *testing.T) {
 	mu.Lock()
 	accept = "newer"
 	mu.Unlock()
+	if err := get(); !errors.Is(err, fail) {
+		t.Errorf("got %v, want why the login was not renewed", err)
+	}
+}
+
+// TestOneOrganizationCannotBeRenewed has a login for three organizations, and Fly gives a new proof for only one of them.
+func TestOneOrganizationCannotBeRenewed(t *testing.T) {
+	t.Parallel()
+	token := func(id, location string, left time.Duration) string {
+		m, err := macaroon.New([]byte(id), location, macaroon.NewSigningKey())
+		if err == nil {
+			err = m.Add(&macaroon.ValidityWindow{NotAfter: time.Now().Add(left).Unix()})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := m.String()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	proof := func(ticket string, left time.Duration) string { return token(ticket, "https://auth.fly.io", left) }
+	acme, other, third := token("acme", "https://api.fly.io/v1", time.Hour), token("other", "https://api.fly.io/v1", time.Hour), token("third", "https://api.fly.io/v1", time.Hour)
+	renewed, ending := proof("ticket-acme", 10*time.Minute), proof("ticket-other", time.Minute)
+	code := http.StatusOK
+	sent := ""
+	target, err := New(Config{Token: deployer.NewSecret(strings.Join([]string{acme, other, third, proof("ticket-acme", time.Minute), ending, proof("ticket-third", -time.Minute), "user-token"}, ",")), Org: "acme", Region: "nrt", Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+		sent = r.Header.Get("Authorization")
+		return &http.Response{StatusCode: code, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fail := errors.New("missing user-url callback")
+	target.c.renew.update = func(_ context.Context, tk *tokens.Tokens) error {
+		tk.ReplaceMacaroonTokens([]string{acme, other, third, renewed})
+		return fail
+	}
+	get := func() error {
+		return target.c.call(t.Context(), http.MethodGet, "/apps/web", nil, nil, "")
+	}
+	for range 2 {
+		if err := get(); err != nil {
+			t.Fatal(err)
+		}
+		// The proof that is still good stays, and the one that ran out goes.
+		if want := "FlyV1 " + strings.Join([]string{acme, other, third, renewed, ending}, ","); sent != want {
+			t.Fatalf("sent %q\nwant %q", sent, want)
+		}
+	}
+	if out := target.redactor().String("saw " + renewed); strings.Contains(out, renewed) {
+		t.Errorf("a renewed token is shown: %s", out)
+	}
+	code = http.StatusForbidden
 	if err := get(); !errors.Is(err, fail) {
 		t.Errorf("got %v, want why the login was not renewed", err)
 	}

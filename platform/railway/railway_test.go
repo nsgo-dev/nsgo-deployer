@@ -321,6 +321,58 @@ func TestVariablesOfOthers(t *testing.T) {
 		"update Service/web variables.THEIRS: [secret] -> mine")
 }
 
+// TestVariableSetAgainByOthers has someone set a variable that we set once, after we deleted it or in place of our value. From then on it is theirs.
+func TestVariableSetAgainByOthers(t *testing.T) {
+	t.Parallel()
+	f := newFake(t)
+	target := f.target()
+	set := func(name string) {
+		defer f.lock()()
+		env := f.envs[prod]
+		id, svc := f.find("web")
+		theirs := map[string]any{name: map[string]any{"value": "theirs-MARKER"}}
+		merge(svc["variables"].(map[string]any), theirs)
+		env.etag++
+		env.patches = append(env.patches, map[string]any{"id": f.next("patch"), "status": "COMMITTED", "message": "", "createdAt": f.tick(), "appliedAt": f.tick(), "patch": map[string]any{"services": map[string]any{id: map[string]any{"variables": theirs}}}})
+	}
+	app := single()
+	app.Secrets["DEBUG_KEY"], app.Secrets["REPLACED"] = secret("debug-MARKER"), secret("replaced-MARKER")
+	deploy(t, target, app)
+	first := f.newest().id
+	delete(app.Secrets, "DEBUG_KEY")
+	app.Image = "ghcr.io/acme/web:v2"
+	deploy(t, target, app)
+	if f.variable("web", "DEBUG_KEY") != nil {
+		t.Fatal("DEBUG_KEY was not deleted")
+	}
+
+	set("DEBUG_KEY")
+	set("REPLACED")
+	delete(app.Secrets, "REPLACED")
+	left := func() {
+		t.Helper()
+		if p := wantEmpty(t, target, app); !warned(p, "no record of this library setting them: DEBUG_KEY, REPLACED") {
+			t.Errorf("no warning in %q", p.Warnings)
+		}
+	}
+	left()
+
+	// The records of a rollback and of the next deploy do not claim them either.
+	p, err := target.PlanRollback(testContext(t), "web", first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply(t, p)
+	app.Image = webApp().Image
+	left()
+	app.Env["MODE"] = "test"
+	deploy(t, target, app)
+	left()
+	if f.variable("web", "DEBUG_KEY") != "theirs-MARKER" || f.variable("web", "REPLACED") != "theirs-MARKER" {
+		t.Error("someone else's variable was deleted")
+	}
+}
+
 func TestUnreadableHistoryDeletesNothing(t *testing.T) {
 	t.Parallel()
 	f := newFake(t)

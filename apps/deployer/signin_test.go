@@ -217,6 +217,45 @@ func TestALoginWithoutASecretStore(t *testing.T) {
 	}
 }
 
+// lateStore is a secret store that is not there at first.
+type lateStore struct {
+	secretStore
+	there  bool
+	values map[string]string
+}
+
+func (s *lateStore) Get(account string) (string, bool, error) {
+	v, ok := s.values[account]
+	return v, ok, nil
+}
+
+func (s *lateStore) Set(account, value string) error {
+	if !s.there {
+		return core.ErrSecretsUnavailable
+	}
+	s.values[account] = value
+	return nil
+}
+
+// TestASecretStoreThatComesLate renews a login that had to be held in memory. The old one can no longer be used, so it must not come back.
+func TestASecretStoreThatComesLate(t *testing.T) {
+	t.Parallel()
+	store := &lateStore{values: map[string]string{}}
+	v := &vault{secretStore: store, held: map[string]string{}}
+	for _, value := range []string{"first", "second"} {
+		if err := v.keep("login", value); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok, err := v.Get("login"); got != value || !ok || err != nil {
+			t.Errorf("got %q, %t, %v, want the %s login", got, ok, err, value)
+		}
+		store.there = true
+	}
+	if store.values["login"] != "second" {
+		t.Error("the login is not in the store")
+	}
+}
+
 func TestSignIn(t *testing.T) {
 	t.Parallel()
 	needs := []need{{Kind: needLogin, Account: "login"}, {Kind: needTool, Account: "tool"}, {Kind: needProjectToken, Account: "project"}, {Kind: needAccountToken, Account: "account"}, {Kind: needAppSecret, Account: "API_KEY"}}
