@@ -309,8 +309,14 @@ func (j *job) apply(ctx context.Context, st *step) error {
 	} else {
 		path = appPath(j.app, "machines", id)
 		in["current_version"] = st.machine.version()
-		// Fly starts a Machine that ran again by itself, so seeing it stopped is a moment of the update and not the end of it. One that was stopped stays so.
-		st.mustRun = st.mustRun || slices.Contains([]string{"starting", "started"}, st.machine.State)
+		if !st.mustRun && !j.paused {
+			// Fly starts a Machine that ran again by itself, so seeing it stopped is a moment of the update and not the end of it. One that was stopped stays so. The plan may be minutes old, and a job that ended since must not run again because of a deploy.
+			state := st.machine.State
+			if m, err := c.machine(ctx, j.app, id); err == nil {
+				state = m.State
+			}
+			st.mustRun = slices.Contains([]string{"starting", "started"}, state)
+		}
 	}
 	if j.version > 0 {
 		in["min_secrets_version"] = j.version
