@@ -244,7 +244,18 @@ func (c command) apply(ctx context.Context, plan *deployer.Plan, err error, dest
 			return errors.New("nothing was changed: pass -yes to apply without a terminal")
 		}
 		fmt.Fprint(c.out, "\nApply these changes? [y/N] ")
-		answer, _ := bufio.NewReader(c.in).ReadString('\n')
+		// The answer is read aside, because an interrupt does not end a read.
+		answered := make(chan string, 1)
+		go func() {
+			answer, _ := bufio.NewReader(c.in).ReadString('\n')
+			answered <- answer
+		}()
+		var answer string
+		select {
+		case <-ctx.Done():
+			return errors.New("interrupted: nothing was changed")
+		case answer = <-answered:
+		}
 		if a := strings.ToLower(strings.TrimSpace(answer)); a != "y" && a != "yes" {
 			return errors.New("nothing was changed")
 		}

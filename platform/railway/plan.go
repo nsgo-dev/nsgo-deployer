@@ -113,7 +113,7 @@ func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, er
 	}
 	if app.Replicas != nil && *app.Replicas == 0 {
 		// Source: "A service runs at least one" in the CLI's src/iac/compiler.rs, and minimum 1 in environment.schema.json.
-		return nil, errors.New("railway: unsupported: a Railway service runs at least one replica; use PlanDestroy to remove the app")
+		return nil, errors.New("railway: unsupported: a Railway service runs at least one replica; destroy the app to remove it")
 	}
 	if t.cfg.Public && app.Port == 0 {
 		return nil, errors.New("railway: a public app needs a port")
@@ -346,7 +346,7 @@ func (t *Target) compareReplicas(e *edits, app deployer.App, d deployConfig, cre
 	case region != "":
 		e.deploy["multiRegionConfig"] = map[string]any{region: size}
 	case len(regions) > 1:
-		return fmt.Errorf("railway: unsupported: %s runs in %d regions, and Replicas does not say where the replicas go; set Region, or leave Replicas out", app.Name, len(regions))
+		return fmt.Errorf("railway: unsupported: %s runs in %d regions, and replicas does not say where they go; set region, or leave replicas out", app.Name, len(regions))
 	default:
 		e.deploy["numReplicas"] = want
 	}
@@ -604,7 +604,7 @@ func (t *Target) planDomain(w *work, l *live) error {
 	i := slices.IndexFunc(domains, func(d serviceDomain) bool { return slices.Contains(l.past.last.ports, *d.TargetPort) })
 	if i < 0 {
 		if !t.cfg.Adopt {
-			return fmt.Errorf("railway: %w: domain %s points to port %d, which this library did not set up; remove it on Railway, or adopt it to point it to %d", deployer.ErrNotOwned, domains[0].Domain, *domains[0].TargetPort, w.port)
+			return fmt.Errorf("railway: %w: domain %s points to port %d, which this library did not set up; remove it on Railway, or set Config.Adopt in Go to point it to %d", deployer.ErrNotOwned, domains[0].Domain, *domains[0].TargetPort, w.port)
 		}
 		i = 0
 	}
