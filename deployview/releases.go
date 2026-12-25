@@ -26,7 +26,7 @@ func (r releases) Render(cx *core.Scope) core.Node {
 			Then: func(*core.Scope) core.Node {
 				return core.View{Style: core.Style{Padding: core.Edges{Top: 16, Bottom: 8, Left: gutter, Right: gutter}}, Children: []core.Node{
 					core.Dynamic(func(*core.Scope) core.Node {
-						return r.banner(bad, r.msgs.ReleasesFailed(), errorText(r.m.releases.Err()))
+						return r.banner(bad, r.msgs.ReleasesFailed(), r.m.errorText(r.m.releases.Err()))
 					}),
 				}}
 			},

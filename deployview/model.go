@@ -8,10 +8,11 @@ import (
 
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/internal/printable"
+	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 	"github.com/nsgo-dev/nsgo/core"
 )
 
-// How often a shown panel reads the status again: often while something is moving, rarely otherwise, as platforms limit how often they answer.
+// How often the status is read again: often while a panel shows something moving, rarely otherwise, as platforms limit how often they answer.
 const (
 	pollMoving = 3 * time.Second
 	pollStill  = 30 * time.Second
@@ -28,11 +29,18 @@ type Model struct {
 	status   *core.Resource[deployer.Status]
 	releases *core.Resource[[]deployer.Release]
 	review   *core.Signal[*review]
+	hidden   *redact.Redactor // the values of app's secrets: not every platform gives them back, so its target may not know them
 }
 
-// Bind follows app on target for as long as cx lives, and cancels every call to the target when cx goes. That includes an apply: it makes no further change and undoes nothing, which can leave a deploy half made, so a host that lets the user move between apps binds in a scope that outlives the Panel.
+// Bind follows app on target for as long as cx lives, with or without a Panel, and cancels every call to the target when cx goes. That includes an apply: it makes no further change and undoes nothing, which can leave a deploy half made, so a host that lets the user move between apps binds in a scope that outlives the Panel.
 func Bind(cx *core.Scope, target deployer.Target, app deployer.App) *Model {
-	m := &Model{cx: cx, target: target, app: app}
+	var secrets []string
+	for _, s := range app.Secrets {
+		if v, ok := s.Reveal(); ok {
+			secrets = append(secrets, v)
+		}
+	}
+	m := &Model{cx: cx, target: target, app: app, hidden: redact.New(secrets...)}
 	// Run, as a host may bind from a handler, whose own scope ends long before cx.
 	cx.Run(func() {
 		m.status = core.NewResource(cx, nil, func(ctx context.Context, _ struct{}, _ core.ResourceInfo) (deployer.Status, error) {
@@ -42,6 +50,27 @@ func Bind(cx *core.Scope, target deployer.Target, app deployer.App) *Model {
 			return target.Releases(ctx, app.Name)
 		})
 		m.review = core.NewSignal[*review](cx, nil)
+		cx.Effect(func() {
+			if !m.status.Loading() {
+				cx.AfterFunc(pollStill, m.status.Refetch)
+			}
+		})
+		// Another release or state means that something was deployed, here or elsewhere, or that a release turned out healthy. A list that could not be read, or that came back without the release the status names, is asked for again with every status.
+		var last deployer.Status
+		cx.Effect(func() {
+			s, ok := m.status.Get()
+			if !ok {
+				return
+			}
+			cx.Untrack(func() {
+				releases, _ := m.releases.Get()
+				old := m.releases.Err() != nil || outdated(releases, s)
+				if last.State != "" && (s.Release != last.Release || s.State != last.State) || old && !m.releases.Loading() {
+					m.releases.Refetch()
+				}
+			})
+			last = s
+		})
 	})
 	return m
 }
@@ -64,12 +93,24 @@ func (m *Model) Refresh() {
 	m.releases.Refetch()
 }
 
+// outdated reports whether releases marks another release as current than s names.
+func outdated(releases []deployer.Release, s deployer.Status) bool {
+	i := slices.IndexFunc(releases, func(r deployer.Release) bool { return r.Current })
+	return i >= 0 && releases[i].ID != s.Release
+}
+
 // lastHealthy is the release a person means by "go back": the newest one that worked before the current one. If a newer one failed and the current one still serves, it is the current one. The caller follows it.
 func (m *Model) lastHealthy() (deployer.Release, bool) {
 	releases, _ := m.releases.Get()
+	s, known := m.status.Get()
 	current := slices.IndexFunc(releases, func(r deployer.Release) bool { return r.Current })
 	from := current + 1
-	if s, _ := m.status.Get(); current > 0 && s.State == deployer.Failing {
+	switch {
+	case current < 0:
+	case known && outdated(releases, s):
+		// The list is from before the last deploy, and about to be read again.
+		return deployer.Release{}, false
+	case s.NewerFailed:
 		from = current
 	}
 	for _, r := range releases[from:] {
@@ -225,7 +266,7 @@ func (r *review) progress(e deployer.Event) {
 		done[e.Change] = !e.Undone
 		r.done.Set(done)
 	}
-	if e.Message = printable.Text(e.Message, "\t"); e.Message != "" {
+	if e.Message = printable.Text(r.m.hidden.String(e.Message), "\t"); e.Message != "" {
 		events := append(r.events.GetUntracked(), e)
 		r.events.Set(events[max(0, len(events)-maxEvents):])
 	}

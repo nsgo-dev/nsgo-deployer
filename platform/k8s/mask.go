@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nsgo-dev/nsgo-deployer/internal/diff"
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
 
@@ -24,10 +25,10 @@ func newMask(container string) *mask {
 func (m *mask) envPath(name string) string { return m.container + ".env[" + name + "].value" }
 func (m *mask) healthPath() string         { return m.container + ".readinessProbe.httpGet.path" }
 
-// value returns v as it may be printed. known is before or after.
+// value returns v as it may be printed. known is before or after. That a value is empty is no secret.
 func (m *mask) value(path, v string, known map[string]string) string {
-	if v == "" {
-		return ""
+	if v == "" || v == diff.Shown("") {
+		return v
 	}
 	if k, ok := known[path]; ok && k == v || m.shows(path) {
 		return m.red.String(v)

@@ -23,12 +23,18 @@ func TestFields(t *testing.T) {
 		{Path: "empty", New: "{}"},
 		{Path: "env[K].value", Old: redact.Mask, New: redact.Mask},
 		{Path: "env[NEW].name", New: "NEW"},
-		{Path: "env[NEW].value"},
+		{Path: "env[NEW].value", New: `""`},
 		{Path: "gone.deep", Old: "true"},
 		{Path: "image", Old: "a", New: "b"},
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("got  %+v\nwant %+v", got, want)
+	}
+	// An empty value is not a missing one.
+	got, err = Fields(m{"set": "a", "unset": "a", "was": ""}, m{"set": "", "was": "b"}, func(string) bool { return true })
+	want = []deployer.FieldChange{{Path: "set", Old: "a", New: `""`}, {Path: "unset", Old: "a"}, {Path: "was", Old: `""`, New: "b"}}
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("got  %+v, %v\nwant %+v", got, err, want)
 	}
 	if same, _ := Fields(before, before, func(string) bool { return true }); len(same) != 0 {
 		t.Errorf("identical documents differ: %+v", same)

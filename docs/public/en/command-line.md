@@ -21,7 +21,7 @@ nsgo-deploy apply production
 | `releases <target>` | Lists the releases, newest first, with `*` at the current one |
 | `rollback <target> [release]` | Goes back to an earlier release, after a plan and a question |
 | `logs <target>` | Prints the app's logs |
-| `destroy <target>` | Removes what it created for the app, after a plan and a question |
+| `destroy <target>` | Removes the app, after a plan and a question. On Fly.io and Railway that includes what others added to it |
 | `targets` | Lists the targets in the project file |
 | `version` | Prints the version of the tool |
 

@@ -37,20 +37,26 @@ type statusShown struct {
 // Render implements core.Node.
 func (p Panel) Render(cx *core.Scope) core.Node {
 	m := p.Model
+	// What a model bound earlier knows may be old by now.
+	cx.Effect(func() {
+		cx.Untrack(func() {
+			if s := m.status.State(); s == core.ResourceReady || s == core.ResourceErrored {
+				m.Refresh()
+			}
+		})
+	})
 	cx.Effect(func() {
 		if m.status.Loading() {
 			return
 		}
-		wait := pollStill
 		if s, _ := m.status.Get(); s.State == deployer.Updating || m.Applying() {
-			wait = pollMoving
+			cx.AfterFunc(pollMoving, m.status.Refetch)
 		}
-		cx.AfterFunc(wait, m.status.Refetch)
 	})
 	tab := core.NewSignal(cx, tabReleases)
 	status := core.NewMemoFunc(cx, func() statusShown {
 		s, ok := m.status.Get()
-		return statusShown{s, ok, errorText(m.status.Err())}
+		return statusShown{s, ok, m.errorText(m.status.Err())}
 	}, func(a, b statusShown) bool { return reflect.DeepEqual(a, b) })
 	return core.Dynamic(func(cx *core.Scope) core.Node {
 		// Everything is built again when the language changes, and only then.
@@ -72,11 +78,11 @@ func (p Panel) Render(cx *core.Scope) core.Node {
 	})
 }
 
-func errorText(err error) string {
+func (m *Model) errorText(err error) string {
 	if err == nil {
 		return ""
 	}
-	return printable.Text(err.Error(), "\n\t")
+	return printable.Text(m.hidden.String(err.Error()), "\n\t")
 }
 
 // Dot is the app's state as a small colored mark, for a host's list of apps.
@@ -203,7 +209,7 @@ func (v *view) facts(s statusShown) core.Node {
 		children = append(children, v.banner(bad, v.msgs.StatusFailed(), s.err))
 	}
 	if len(s.Problems) > 0 {
-		children = append(children, v.banner(bad, v.msgs.Problems(), joined(s.Problems)))
+		children = append(children, v.banner(bad, v.msgs.Problems(), v.joined(s.Problems)))
 	}
 	var facts []core.Node
 	fact := func(label string, values ...core.Node) {
@@ -251,10 +257,10 @@ func (v *view) card() core.Style {
 }
 
 // joined is each text on a line of its own.
-func joined(texts []string) string {
+func (v *view) joined(texts []string) string {
 	out := make([]string, len(texts))
 	for i, s := range texts {
-		out[i] = printable.Text(s, "")
+		out[i] = printable.Text(v.m.hidden.String(s), "")
 	}
 	return strings.Join(out, "\n")
 }

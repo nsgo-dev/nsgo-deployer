@@ -11,7 +11,7 @@ import (
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
 
-// Fields returns the fields that differ between before and after, sorted by path. Either may be nil. Values are shown only where show returns true for the path; everything else is masked.
+// Fields returns the fields that differ between before and after, sorted by path. Either may be nil. Values are shown only where show returns true for the path; everything else is masked. An empty string that is there is written as "", with the quotes, because an empty Old or New means that there is no such field.
 //
 // Array elements that all carry a unique "name" are matched by it and written as path[name], so inserting one variable does not show every later one as changed.
 func Fields(before, after any, show func(path string) bool) ([]deployer.FieldChange, error) {
@@ -25,7 +25,7 @@ func Fields(before, after any, show func(path string) bool) ([]deployer.FieldCha
 	}
 	var out []deployer.FieldChange
 	walk("", b, a, func(path string, old, new any) {
-		f := deployer.FieldChange{Path: path, Old: text(old), New: text(new)}
+		f := deployer.FieldChange{Path: path, Old: value(old), New: value(new)}
 		if !show(path) {
 			if old != nil {
 				f.Old = redact.Mask
@@ -114,6 +114,21 @@ func byIndex(v []any) map[string]any {
 		out[fmt.Sprintf("[%d]", i)] = c
 	}
 	return out
+}
+
+// Shown is a string that is there, as a change shows it.
+func Shown(s string) string {
+	if s == "" {
+		return `""`
+	}
+	return s
+}
+
+func value(v any) string {
+	if s, ok := v.(string); ok {
+		return Shown(s)
+	}
+	return text(v)
 }
 
 func text(v any) string {

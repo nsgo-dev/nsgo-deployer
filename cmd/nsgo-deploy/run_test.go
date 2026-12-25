@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"iter"
 	"net/http"
@@ -25,11 +26,12 @@ type fakeTarget struct {
 	empty    bool
 	events   []deployer.Event
 	releases []deployer.Release
-	state    deployer.State
+	status   deployer.Status
+	says     string // progress of an apply
 }
 
 func (f *fakeTarget) Status(context.Context, string) (deployer.Status, error) {
-	return deployer.Status{State: f.state}, nil
+	return f.status, nil
 }
 
 func (f *fakeTarget) plan() *deployer.Plan {
@@ -39,7 +41,7 @@ func (f *fakeTarget) plan() *deployer.Plan {
 	}
 	return deployer.NewPlan(changes, []string{"careful"}, func(_ context.Context, emit func(deployer.Event)) error {
 		f.applied = true
-		emit(deployer.Event{Change: -1, Message: "waiting"})
+		emit(deployer.Event{Change: -1, Message: "waiting" + f.says})
 		for _, e := range f.events {
 			emit(e)
 		}
@@ -192,10 +194,11 @@ func TestRollbackPicksLastHealthy(t *testing.T) {
 	}
 	// The newest release failed and the one before still serves: that is the one to go back to.
 	f.releases = []deployer.Release{{ID: "r6"}, {ID: "r5", Current: true, Healthy: true}, {ID: "r4", Healthy: true}}
-	for state, want := range map[deployer.State]string{deployer.Failing: "r5", deployer.Running: "r4"} {
-		f.state = state
+	for newerFailed, want := range map[bool]string{true: "r5", false: "r4"} {
+		// Failing alone can be about r5 itself, for example after kubectl rollout undo brought it back.
+		f.status = deployer.Status{State: deployer.Failing, NewerFailed: newerFailed}
 		if _, err := runWith(t, f, false, "", "rollback", "prod", "-yes"); err != nil || f.rollback != want {
-			t.Errorf("%s: rolled back to %q, error %v", state, f.rollback, err)
+			t.Errorf("newer failed %v: rolled back to %q, error %v", newerFailed, f.rollback, err)
 		}
 	}
 	f.releases = f.releases[:1]
@@ -217,6 +220,20 @@ func TestOtherCommands(t *testing.T) {
 	for _, args := range [][]string{nil, {"deploy"}, {"plan"}, {"plan", "a", "b"}, {"rollback", "a", "b", "c"}, {"plan", "-nope", "prod"}} {
 		if _, err := runWith(t, &fakeTarget{}, false, "", args...); !errors.Is(err, errUsage) {
 			t.Errorf("%v: %v", args, err)
+		}
+	}
+}
+
+// The platform does not always know the values it should hide, but whoever runs the command set them here.
+func TestMasksTheSecretsSetHere(t *testing.T) {
+	for _, args := range [][]string{{"apply", "prod", "-yes"}, {"rollback", "prod", "r1", "-yes"}, {"status", "prod"}} {
+		f := &fakeTarget{fail: fmt.Errorf("%w\nlast log lines:\n  using s3cr3t-value", deployer.ErrUnhealthy), says: " with s3cr3t-value", status: deployer.Status{State: deployer.Failing, Problems: []string{"cannot use s3cr3t-value"}}}
+		out, err := runWith(t, f, false, "", args...)
+		if args[0] != "status" && (!errors.Is(err, deployer.ErrUnhealthy) || !strings.Contains(err.Error(), "using [secret]")) {
+			t.Errorf("%q: error %v", args, err)
+		}
+		if all := out + fmt.Sprint(err); strings.Contains(all, "s3cr3t") || !strings.Contains(out, "[secret]") {
+			t.Errorf("%q shows %s", args, all)
 		}
 	}
 }

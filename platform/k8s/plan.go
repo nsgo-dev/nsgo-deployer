@@ -687,7 +687,8 @@ func (t *Target) finish(ctx context.Context, l *live, w *want, given []string) (
 	sentBefore := plainEnv(l.record, l.container)
 	more := slices.Clone(given)
 	for _, e := range l.env {
-		if v, ok := sentBefore[e.Name]; ok && v == e.Value && w.env[e.Name] != "" {
+		_, declared := w.env[e.Name]
+		if v, ok := sentBefore[e.Name]; ok && v == e.Value && declared {
 			shown.before[shown.envPath(e.Name)] = v
 		} else {
 			more = append(more, e.Value)
@@ -901,6 +902,10 @@ func (t *Target) fields(o *object, l *live, preview *unstructured.Unstructured, 
 		element, isName := strings.CutSuffix(f.Path, "].name")
 		if isName && slices.ContainsFunc(all, func(g deployer.FieldChange) bool { return g.Path != f.Path && strings.HasPrefix(g.Path, element+"].") }) {
 			continue
+		}
+		if name, isValue := strings.CutSuffix(f.Path, "].value"); isValue && !slices.ContainsFunc(all, func(g deployer.FieldChange) bool { return g.Path != f.Path && strings.HasPrefix(g.Path, name+"].") }) {
+			// The API server leaves out an empty value. Nothing else about the variable changes, so it is there before and after.
+			f.Old, f.New = diff.Shown(f.Old), diff.Shown(f.New)
 		}
 		f.Old, f.New = shown.value(f.Path, f.Old, shown.before), shown.value(f.Path, f.New, shown.after)
 		if strings.HasSuffix(f.Path, "].value") {

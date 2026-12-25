@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/diff"
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
 
@@ -273,7 +274,7 @@ func (t *Target) compare(app deployer.App, env map[string]string, l *live) (*edi
 			}
 		}
 		e.set[name] = env[name]
-		e.field("variables."+name, old, env[name])
+		e.field("variables."+name, old, diff.Shown(env[name]))
 	}
 	for _, name := range sortedKeys(app.Secrets) {
 		value, ok := app.Secrets[name].Reveal()

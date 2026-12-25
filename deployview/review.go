@@ -82,7 +82,7 @@ func (v *view) phase(r *review, p phase) []core.Node {
 			ui.Spinner{Size: 16, Tint: v.colors.Muted, Label: v.msgs.Planning()},
 			core.Text{Content: v.msgs.Planning(), Style: core.Style{FontSize: 13, FontWeight: ui.Regular, Color: core.ColorTextMuted}})}
 	case planFailed:
-		return []core.Node{v.banner(bad, v.msgs.PlanFailed(), errorText(r.err))}
+		return []core.Node{v.banner(bad, v.msgs.PlanFailed(), v.m.errorText(r.err))}
 	case ready:
 		return v.plan(r)
 	case applying:
@@ -103,11 +103,11 @@ func (v *view) phase(r *review, p phase) []core.Node {
 	case p == stopped:
 		result = v.banner(caution, v.msgs.Stopped(), v.msgs.StoppedDetail())
 	case errors.Is(r.err, deployer.ErrStale):
-		result = v.banner(caution, v.msgs.Stale(), v.msgs.StaleDetail()+"\n"+errorText(r.err))
+		result = v.banner(caution, v.msgs.Stale(), v.msgs.StaleDetail()+"\n"+v.m.errorText(r.err))
 	case errors.Is(r.err, deployer.ErrUnhealthy):
-		result = v.banner(bad, v.msgs.Unhealthy(), errorText(r.err))
+		result = v.banner(bad, v.msgs.Unhealthy(), v.m.errorText(r.err))
 	default:
-		result = v.banner(bad, v.msgs.ApplyFailed(), errorText(r.err))
+		result = v.banner(bad, v.msgs.ApplyFailed(), v.m.errorText(r.err))
 	}
 	return append([]core.Node{result}, v.progress(r)...)
 }
@@ -142,7 +142,7 @@ func (v *view) confirm(r *review) []core.Node {
 	ask := v.msgs.TypeName(v.m.app.Name)
 	return []core.Node{
 		gap,
-		ui.Input{Value: r.typed.Get, OnChange: r.typed.Set, OnSubmit: func(string) { r.apply() }, Placeholder: ask, Label: ask, TestID: "confirm-name", Style: core.Style{Width: core.Pt(280)}},
+		ui.Input{Value: r.typed.Get, OnChange: r.typed.Set, OnSubmit: func(string) { r.apply() }, Placeholder: ask, Label: ask, TestID: "confirm-name", Style: core.Style{Width: core.Pt(280), FlexShrink: core.Shrink(1), MinWidth: core.Pt(120)}},
 		ui.Button{Text: v.msgs.Destroy(), Variant: ui.ButtonDanger, Disabled: func() bool { return !r.allowed() }, OnPress: r.apply, TestID: "apply"},
 	}
 }
@@ -155,7 +155,7 @@ func (v *view) plan(r *review) []core.Node {
 		warnings = append([]string{v.msgs.NeverHealthy()}, warnings...)
 	}
 	if len(warnings) > 0 {
-		out = append(out, v.banner(caution, v.msgs.Warnings(), joined(warnings)))
+		out = append(out, v.banner(caution, v.msgs.Warnings(), v.joined(warnings)))
 	}
 	if r.made.Empty() {
 		return append(out, v.banner(good, v.msgs.UpToDate(), ""))

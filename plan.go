@@ -84,7 +84,7 @@ type Change struct {
 	Native   json.RawMessage // the object sent to the platform, with secrets masked
 }
 
-// FieldChange is one field that differs. Values that may be secret are masked.
+// FieldChange is one field that differs. Values that may be secret are masked. An empty Old or New means that the field is not there; one that holds an empty string reads "", with the quotes.
 type FieldChange struct {
 	Path, Old, New string
 	Drift          bool // the live value was changed outside this library

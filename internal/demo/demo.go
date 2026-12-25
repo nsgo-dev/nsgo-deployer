@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/diff"
 )
 
 // Target holds one app. An image whose name contains "broken" never becomes healthy.
@@ -164,7 +165,7 @@ func (t *Target) plan(app deployer.App, warnings []string) *deployer.Plan {
 	}
 	maps.Copy(env, app.Env)
 	for _, name := range slices.Sorted(maps.Keys(env)) {
-		field("env."+name, live.Env[name], app.Env[name])
+		field("env."+name, shown(live.Env, name), shown(app.Env, name))
 	}
 	add("Deployment/"+app.Name, map[string]any{"kind": "Deployment", "metadata": map[string]any{"name": app.Name}, "spec": map[string]any{
 		"image": app.Image, "replicas": replicas(app), "healthPath": app.HealthPath, "env": app.Env}}, fields...)
@@ -173,6 +174,15 @@ func (t *Target) plan(app deployer.App, warnings []string) *deployer.Plan {
 	return deployer.NewPlan(changes, warnings, func(ctx context.Context, emit func(deployer.Event)) error {
 		return t.apply(ctx, version, changes, app, emit)
 	})
+}
+
+// shown is a variable as a change shows it, and "" if it is not set.
+func shown(env map[string]string, name string) string {
+	v, ok := env[name]
+	if !ok {
+		return ""
+	}
+	return diff.Shown(v)
 }
 
 func number(n int) string {
