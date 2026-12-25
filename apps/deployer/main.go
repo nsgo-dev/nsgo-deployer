@@ -2,6 +2,8 @@
 package main
 
 import (
+	"runtime"
+
 	"github.com/nsgo-dev/nsgo"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/desktop"
@@ -26,12 +28,21 @@ func run(cx *core.Scope, b backend, secrets secretStore) {
 		}
 		a.quit.Set(q.Defer())
 	})
-	cx.Effect(func() { desktop.SetApplicationMenu(cx, a.menu()) })
+	// A Mac's menu bar belongs to the app. Elsewhere a menu belongs to a window, and so do its shortcuts.
+	setMenu := func(cx *core.Scope) {
+		cx.Effect(func() { desktop.SetApplicationMenu(cx, a.menu()) })
+	}
+	if runtime.GOOS == "darwin" {
+		setMenu(cx)
+	}
 	frame := core.NewPersisted(cx, "window.frame", core.WindowFrame{}, core.PersistOptions{})
 	maximized := core.NewPersisted(cx, "window.maximized", false, core.PersistOptions{})
 	desktop.SetMainWindowFrame(cx, frame.GetUntracked())
 	desktop.SetMainWindowMaximized(cx, maximized.GetUntracked())
 	nsgo.SetMainView(cx, func(cx *core.Scope) core.Node {
+		if runtime.GOOS != "darwin" {
+			setMenu(cx)
+		}
 		cx.Effect(func() {
 			// Neither state says how the window is otherwise.
 			if desktop.FullScreen(cx) || desktop.Minimized(cx) {
