@@ -250,6 +250,32 @@ func TestEnvValuesAreText(t *testing.T) {
 	}
 }
 
+// YAML reads these names as true or false, and the app would get a variable called that.
+func TestEnvNamesAreText(t *testing.T) {
+	const file = "app: {name: web, image: nginx, env: {%s}}\ntargets: {prod: {fly: {org: acme, region: nrt}, env: {%s}}}"
+	for _, name := range []string{"Y", "N", "NO", "on"} {
+		unquoted := name + ": text"
+		for where, text := range map[string]string{"app": fmt.Sprintf(file, unquoted, ""), "target prod": fmt.Sprintf(file, "", unquoted)} {
+			if _, err := Parse([]byte(text)); err == nil || !strings.Contains(err.Error(), where+": env has a name that YAML reads as") {
+				t.Errorf("%s of %s: %v", unquoted, where, err)
+			}
+		}
+		quoted := `"` + name + `": text`
+		f, err := Parse([]byte(fmt.Sprintf(file, quoted, quoted)))
+		if err != nil {
+			t.Errorf("%s: %v", quoted, err)
+			continue
+		}
+		b, err := f.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f, err = Parse(b); err != nil || f.App.Env[name] != "text" || f.Targets["prod"].Env[name] != "text" {
+			t.Errorf("%s does not survive being written: %v\n%s", quoted, err, b)
+		}
+	}
+}
+
 // One shell serves all targets of a file, so a registry password that a Railway target has no use for must not stop it.
 func TestUnusedRegistryPassword(t *testing.T) {
 	f, err := Parse([]byte("app: {name: web, image: nginx}\ntargets: {t: {railway: {project: p, environment: e}}}"))
