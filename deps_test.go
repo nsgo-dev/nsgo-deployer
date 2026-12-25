@@ -16,7 +16,7 @@ func TestDependencies(t *testing.T) {
 	}
 	mayUse := map[string][]string{
 		"k8s.io/":                   {"/platform/k8s", "/project", "/cmd/", "/apps/"},
-		"github.com/superfly/":      {"/platform/fly", "/internal/login", "/project", "/cmd/", "/apps/"},
+		"github.com/superfly/":      {"/platform/fly", "/login", "/project", "/cmd/", "/apps/"},
 		"github.com/moby/":          {"/platform/dockerhost", "/project", "/cmd/", "/apps/"},
 		"github.com/nsgo-dev/nsgo/": {"/deployview", "/apps/", "/examples/"},
 	}

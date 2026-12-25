@@ -62,7 +62,7 @@ func (l railwayLogin) String() string {
 	return string(b)
 }
 
-// Railway signs the user in through the browser and returns the login to keep, for [RailwayTokens]. open is called with the page to show. before is the login kept until now, or "".
+// Railway signs the user in through the browser and returns the login to keep, for [RailwayTokens]. open is called with the page to show. Railway calls the program NSGo Deployer there. before is the login kept until now, or "".
 func Railway(ctx context.Context, before string, open func(page string)) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, Timeout)
 	defer cancel()

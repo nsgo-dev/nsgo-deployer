@@ -153,7 +153,28 @@ if err != nil {
 plan, err := target.Plan(ctx, app)
 ```
 
-A project file may come from somebody else. A password in `Credentials` therefore names the server it is for, in `SSHHost` or `RegistryServer`, and `Open` refuses to send it elsewhere.
+A project file may come from somebody else. A password in `Credentials` therefore names the server it is for, in `SSHHost` or `RegistryServer`, and `Open` refuses to send it elsewhere. For the same reason, refuse a file whose `secrets` name one of your own credentials, because `os.LookupEnv` would give it to the app.
+
+### Use the login of a command line tool
+
+Package `login` finds the login that `fly` or `railway` has on this machine, so nobody has to paste a token:
+
+```go
+if token, ok, err := login.FlyTool(); err != nil {
+	return err
+} else if ok {
+	creds.FlyToken = token
+}
+if tokens, ok, err := login.RailwayTool(); err != nil {
+	return err
+} else if ok {
+	creds.RailwayTokenSource = tokens
+}
+```
+
+`login.FlyUser` and `login.RailwayUser` say whose login a token is, and fail with `login.ErrExpired` if the platform no longer takes it. `login.Fly` and `login.Railway` sign in through the browser instead.
+
+A program that no shell started, such as a desktop app or a service, may not find the `railway` tool or the program a kubeconfig signs in with. Call `login.ExtendPath` when it starts.
 
 ## Settings only Go has
 
