@@ -20,7 +20,7 @@ func platforms() backend {
 	live := deployer.App{Name: "web", Image: "ghcr.io/acme/web:2.8.1", Env: map[string]string{"LOG_LEVEL": "debug"}, Port: 8080, HealthPath: "/healthz", Replicas: new(3)}
 	next := deployer.App{Name: "web", Image: "ghcr.io/acme/web:2.9.0", Env: map[string]string{"LOG_LEVEL": "info", "FEATURE_CART": "on"}, Port: 8080, HealthPath: "/healthz", Replicas: new(3)}
 	targets := []target{
-		{Name: "production", Platform: "Fly", App: "web", Destination: "Fly.io organization acme, region nrt", Needs: []need{{Kind: needToken, Account: "fly/acme"}, {Kind: needAppSecret, Account: "DATABASE_URL", Optional: true}}},
+		{Name: "production", Platform: "Fly", App: "web", Destination: "Fly.io organization acme, region nrt", Needs: []need{{Kind: needLogin, Account: "login/fly", Or: true}, {Kind: needTool, Account: "tool/fly", For: "fly", Or: true}, {Kind: needToken, Account: "fly/acme", Or: true}, {Kind: needAppSecret, Account: "DATABASE_URL", Optional: true}}},
 		{Name: "staging", Platform: "Kubernetes", App: "web", Destination: "Kubernetes context arn:aws:eks:eu-central-1:123456789012:cluster/staging-main at https://0123456789ABCDEF0123456789ABCDEF.gr7.eu-central-1.eks.amazonaws.com, namespace acme-storefront-staging", Needs: []need{{Kind: needKubeconfig, Account: "kubeconfig", Optional: true}, {Kind: needAppSecret, Account: "DATABASE_URL", Optional: true}}},
 		{Name: "office", Platform: "Docker", App: "web", Destination: "Docker on deploy@192.0.2.10:22", Needs: []need{{Kind: needKeyFile, Account: "ssh/deploy@192.0.2.10:22/key", Or: true}, {Kind: needPassphrase, Account: "ssh/deploy@192.0.2.10:22/passphrase", Optional: true}, {Kind: needPassword, Account: "ssh/deploy@192.0.2.10:22/password", Or: true}}},
 		{Name: "canary", Platform: "Kubernetes", App: "web", Destination: "Kubernetes context acme-canary at https://canary.k8s.example.com, namespace web"},
@@ -82,5 +82,14 @@ func platforms() backend {
 			}
 			return f.Close()
 		},
+		Login: func(ctx context.Context, _, _ string, _ func(string)) (string, error) {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(3 * time.Second):
+				return "demo", nil
+			}
+		},
+		Tool: func(context.Context, string) (string, error) { return "dev@acme.example", nil },
 	}
 }

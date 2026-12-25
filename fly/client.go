@@ -30,21 +30,76 @@ type client struct {
 	base     http.RoundTripper
 	tokens   *tokens.Tokens
 	affinity *affinity
+	renew    renewal
 }
 
-func newClient(token string, base http.RoundTripper) (*client, error) {
+func newClient(token string, base http.RoundTripper, hide func(...string)) (*client, error) {
 	if base == nil {
 		base = http.DefaultTransport
 	}
 	c := &client{base: base, tokens: tokens.Parse(token), affinity: &affinity{}}
+	c.renew = renewal{tokens: c.tokens, hide: hide, update: func(ctx context.Context, t *tokens.Tokens) error {
+		_, err := t.Update(ctx, tokens.WithAdvancePrune(2*time.Minute), tokens.WithDischargeTimeout(30*time.Second))
+		return err
+	}}
+	signed := throttled{signer{&c.renew, base}}
 	var err error
 	if c.flaps, err = flaps.NewWithOptions(context.Background(), flaps.NewClientOpts{
-		UserAgent: userAgent, Tokens: c.tokens, Transport: throttled{base}, AffinityStore: c.affinity,
+		UserAgent: userAgent, Tokens: c.tokens, Transport: signed, AffinityStore: c.affinity,
 	}); err != nil {
 		return nil, err
 	}
-	c.http, err = fly.NewHTTPClient(nil, throttled{base})
+	c.http, err = fly.NewHTTPClient(nil, signed)
 	return c, err
+}
+
+// renewal keeps the token of a person's login usable. Such a login is a user token with one macaroon for each organization, and Fly takes a macaroon only together with a proof of the login that lasts minutes. A token made for deploying carries no user token and needs none of this.
+//
+// Source: MonitorTokens in flyctl's internal/config/tokens.go.
+type renewal struct {
+	tokens *tokens.Tokens
+	hide   func(...string)
+	update func(context.Context, *tokens.Tokens) error // asks Fly for new proofs, if the ones there are about to run out
+
+	mu sync.Mutex
+}
+
+// do works on a copy, so that other requests never see the login between two proofs.
+func (r *renewal) do(ctx context.Context) error {
+	if len(r.tokens.GetUserTokens()) == 0 || len(r.tokens.GetMacaroonTokens()) == 0 {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	next := r.tokens.Copy()
+	if err := r.update(ctx, next); err != nil {
+		return fmt.Errorf("renew the Fly login: %w", err)
+	}
+	if !next.Equal(r.tokens) {
+		r.hide(append(next.GetMacaroonTokens(), next.All())...)
+		r.tokens.Replace(next)
+	}
+	return nil
+}
+
+// signer renews the login before a request and puts it in the place of the one the request was made with.
+type signer struct {
+	renew *renewal
+	base  http.RoundTripper
+}
+
+func (s signer) RoundTrip(req *http.Request) (*http.Response, error) {
+	failed := s.renew.do(req.Context())
+	req = req.Clone(req.Context())
+	// Machines and logs take the same header.
+	req.Header.Set("Authorization", s.renew.tokens.FlapsHeader())
+	resp, err := s.base.RoundTrip(req)
+	// A login is renewed before it has run out, so one that could not be is often still good. If not, the reason is worth more than the refusal.
+	if failed != nil && err == nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+		_ = resp.Body.Close()
+		return nil, failed
+	}
+	return resp, err
 }
 
 // write marks a request that changes something. fly-go would otherwise send it again after a 502 or 503, although the first one may have worked.

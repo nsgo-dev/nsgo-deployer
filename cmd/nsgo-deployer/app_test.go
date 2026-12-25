@@ -40,6 +40,11 @@ type fake struct {
 	opened   []connection
 	created  map[string]newProject
 	live     *demo.Target
+
+	who     string // whose login the command line tool has
+	toolErr error
+	login   func(ctx context.Context, open func(string)) (string, error)
+	before  string
 }
 
 func newFake() *fake {
@@ -113,6 +118,14 @@ func (f *fake) backend() backend {
 			}
 			f.set(func() { f.created[file] = p })
 			return w.Close()
+		},
+		Login: func(ctx context.Context, _, before string, open func(string)) (string, error) {
+			f.set(func() { f.before = before })
+			return f.login(ctx, open)
+		},
+		Tool: func(context.Context, string) (who string, err error) {
+			f.set(func() { who, err = f.who, f.toolErr })
+			return who, err
 		},
 	}
 }
@@ -491,8 +504,12 @@ func TestProjectFilesThatCannotBeRead(t *testing.T) {
 	if err := os.Chtimes(file, later, later); err != nil {
 		t.Fatal(err)
 	}
-	setLifecycle(app, core.LifecycleInactive)
-	setLifecycle(app, core.LifecycleActive)
+	if nsgotest.Target() == "" {
+		setLifecycle(app, core.LifecycleInactive)
+		setLifecycle(app, core.LifecycleActive)
+	} else { // a real window keeps its own lifecycle
+		app.ChooseMenu("File", "Reload")
+	}
 	app.WaitFor("id:need-fly/acme", wait)
 
 	if err := os.Remove(file); err != nil {

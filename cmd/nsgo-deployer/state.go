@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nsgo-dev/nsgo-deployer"
@@ -23,11 +24,47 @@ type secretStore interface {
 	Delete(account string) error
 }
 
+// vault is the secret store, except that a login stays in memory where the system keeps no secrets. A login changes as it is renewed, away from the engine's goroutine, so it cannot be in app.memory.
+type vault struct {
+	secretStore
+	mu   sync.Mutex
+	held map[string]string
+}
+
+func (v *vault) Get(account string) (string, bool, error) {
+	v.mu.Lock()
+	value, ok := v.held[account]
+	v.mu.Unlock()
+	if ok {
+		return value, true, nil
+	}
+	return v.secretStore.Get(account)
+}
+
+func (v *vault) Delete(account string) error {
+	v.mu.Lock()
+	delete(v.held, account)
+	v.mu.Unlock()
+	return v.secretStore.Delete(account)
+}
+
+// keep saves a login.
+func (v *vault) keep(account, value string) error {
+	err := v.Set(account, value)
+	if !errors.Is(err, core.ErrSecretsUnavailable) {
+		return err
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.held[account] = value
+	return nil
+}
+
 // app is what the window shows. Its methods belong to the engine's goroutine.
 type app struct {
 	cx       *core.Scope
 	backend  backend
-	secrets  secretStore
+	secrets  *vault
 	projects *core.Signal[[]*project]
 	selected *core.Signal[string]       // a session's id, or a project's
 	noStore  *core.Signal[bool]         // the system keeps no secrets
@@ -49,6 +86,7 @@ type kept struct {
 	Kubeconfigs map[string]string `json:"kubeconfigs,omitempty"` // a path by session.place, one for each target
 	Helpers     map[string]bool   `json:"helpers,omitempty"`     // the digests of the allowed programs
 	HostKeys    map[string]string `json:"hostKeys,omitempty"`    // the accepted key by server, as user@host:port
+	SignIns     map[string]string `json:"signIns,omitempty"`     // the account of the credential to sign in with, by session.place
 }
 
 // project is a file in the list.
@@ -101,6 +139,7 @@ type sessionView struct {
 	to      string          // asking: the destination the answers are for, "" while it is not known
 	path    string          // asking: the kubeconfig that destination was found with
 	saved   map[string]bool // asking: the credentials there already, by account
+	signIn  string          // asking: the one of them to sign in with, see the function signIn
 	moved   bool            // asking: the target deploys somewhere else than when the user answered
 	back    *sessionView    // what the credentials cover, and cancelling returns to
 	err     error           // refused and broken
@@ -155,7 +194,7 @@ func (s *session) applying() bool {
 
 func newApp(cx *core.Scope, b backend, secrets secretStore) *app {
 	a := &app{
-		cx: cx, backend: b, secrets: secrets, memory: map[string]deployer.Secret{},
+		cx: cx, backend: b, secrets: &vault{secretStore: secrets, held: map[string]string{}}, memory: map[string]deployer.Secret{},
 		keptStored:  core.NewPersisted(cx, "answers", kept{}, core.PersistOptions{}),
 		filesStored: core.NewPersisted[[]string](cx, "projects", nil, core.PersistOptions{}),
 		lastStored:  core.NewPersisted(cx, "selected", "", core.PersistOptions{}),
@@ -170,7 +209,7 @@ func newApp(cx *core.Scope, b backend, secrets secretStore) *app {
 	if a.kept.Helpers = maps.Clone(a.kept.Helpers); a.kept.Helpers == nil {
 		a.kept.Helpers = map[string]bool{}
 	}
-	for _, m := range []*map[string]string{&a.kept.Kubeconfigs, &a.kept.HostKeys} {
+	for _, m := range []*map[string]string{&a.kept.Kubeconfigs, &a.kept.HostKeys, &a.kept.SignIns} {
 		if *m = maps.Clone(*m); *m == nil {
 			*m = map[string]string{}
 		}
@@ -415,18 +454,19 @@ func (s *session) open(path string) {
 	s.cx.Run(func() { ctx = s.cx.Context() })
 	memory, kubeconfigs := s.elsewhere(to)
 	moved := len(memory)+len(kubeconfigs) > 0
-	with := connection{Destination: to, Secrets: map[string]deployer.Secret{}, Kubeconfig: path, Helpers: maps.Clone(a.kept.Helpers), HostKeys: maps.Clone(a.kept.HostKeys)}
+	tools, chosen := s.tools(), a.kept.SignIns[s.place(to)]
+	with := connection{Destination: to, Logins: a.secrets, Secrets: map[string]deployer.Secret{}, Kubeconfig: path, Helpers: maps.Clone(a.kept.Helpers), HostKeys: maps.Clone(a.kept.HostKeys)}
 	var look []need
 	for _, n := range s.target.Needs {
 		if v, ok := a.memory[s.memoryKey(to, n)]; ok {
 			with.Secrets[n.Account] = v
-		} else if n.Kind != needKubeconfig && n.Kind != needAppSecret {
+		} else if n.stored() {
 			look = append(look, n)
 		}
 	}
 	cx, store := s.cx, a.secrets
 	go func() {
-		saved := map[string]bool{}
+		saved := tools
 		for account := range with.Secrets {
 			saved[account] = true
 		}
@@ -446,8 +486,11 @@ func (s *session) open(path string) {
 			}
 		}
 		cx.Post(func() { a.noStore.Set(noStore) })
+		with.SignIn = signIn(s.target.Needs, chosen, saved)
 		if moved || lacks(s.target.Needs, func(n need) bool { return saved[n.Account] }) {
-			cx.Post(func() { s.show(sessionView{phase: asking, to: to, path: path, saved: saved, moved: moved}) })
+			cx.Post(func() {
+				s.show(sessionView{phase: asking, to: to, path: path, saved: saved, signIn: with.SignIn, moved: moved})
+			})
 			return
 		}
 		t, about, err := a.backend.Open(ctx, s.p.file, s.target.Name, with)
@@ -491,7 +534,7 @@ func (s *session) accept(q *hostKeyQuestion) {
 
 // ask shows the credentials to change them. The connection stays until they are saved.
 func (s *session) ask() {
-	store, memory := s.a.secrets, map[string]bool{}
+	store, memory := s.a.secrets, s.tools()
 	for _, n := range s.target.Needs {
 		if _, ok := s.a.memory[s.memoryKey(s.to, n)]; ok {
 			memory[n.Account] = true
@@ -503,7 +546,7 @@ func (s *session) ask() {
 	cx := s.cx
 	go func() {
 		for _, n := range s.target.Needs {
-			if n.Kind == needKubeconfig || n.Kind == needAppSecret || memory[n.Account] {
+			if !n.stored() || memory[n.Account] {
 				continue
 			}
 			// A store that does not answer reads as nothing saved; saving then says why.
@@ -517,9 +560,33 @@ func (s *session) ask() {
 			if back.phase == asking || core.Untracked(cx, s.applying) {
 				return
 			}
-			s.show(sessionView{phase: asking, to: s.to, path: s.kubeconfig(), saved: memory, back: &back})
+			s.show(sessionView{phase: asking, to: s.to, path: s.kubeconfig(), saved: memory, signIn: signIn(s.target.Needs, s.a.kept.SignIns[s.place(s.to)], memory), back: &back})
 		})
 	}()
+}
+
+// tools are the command line tools whose login the user chose for any target. One target is enough, as the login is the same for all of them.
+func (s *session) tools() map[string]bool {
+	out := map[string]bool{}
+	for _, account := range s.a.kept.SignIns {
+		if slices.ContainsFunc(s.target.Needs, func(n need) bool { return n.Kind == needTool && n.Account == account }) {
+			out[account] = true
+		}
+	}
+	return out
+}
+
+// login signs in through the browser and keeps the login. It blocks; open shows a page.
+func (s *session) login(ctx context.Context, n need, open func(page string)) error {
+	before, _, _ := s.a.secrets.Get(n.Account) // without it the login is only a new one
+	value, err := s.a.backend.Login(ctx, n.Account, before, open)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		return err
+	}
+	return s.a.secrets.keep(n.Account, value)
 }
 
 // forget deletes a saved credential.
@@ -528,8 +595,13 @@ func (s *session) forget(n need) {
 	delete(s.a.memory, s.memoryKey(v.to, n))
 	v.saved = maps.Clone(v.saved)
 	delete(v.saved, n.Account)
+	if n.Kind == needTool {
+		maps.DeleteFunc(s.a.kept.SignIns, func(_, account string) bool { return account == n.Account })
+		s.a.keep()
+	}
+	v.signIn = signIn(s.target.Needs, s.a.kept.SignIns[s.place(v.to)], v.saved)
 	s.show(v)
-	if n.Kind == needAppSecret {
+	if !n.stored() {
 		return
 	}
 	cx, store := s.cx, s.a.secrets
@@ -568,8 +640,8 @@ func (s *session) choose(path string, shown *core.Signal[string], finding *core.
 	}()
 }
 
-// save keeps what the user typed for the destination on screen, by account, and connects with it. Fields left empty keep what was there for that destination; what belonged to another one goes.
-func (s *session) save(to string, typed map[string]string, kubeconfig string) {
+// save keeps what the user typed for the destination on screen, by account, and connects with it, signing in with what was typed or else with the account signIn. Fields left empty keep what was there for that destination; what belonged to another one goes.
+func (s *session) save(to string, typed map[string]string, kubeconfig, signIn string) {
 	a := s.a
 	if core.Untracked(a.cx, s.applying) {
 		return
@@ -585,6 +657,15 @@ func (s *session) save(to string, typed map[string]string, kubeconfig string) {
 		delete(a.kept.Kubeconfigs, s.place(to))
 	} else {
 		a.kept.Kubeconfigs[s.place(to)] = kubeconfig
+	}
+	for _, n := range slices.Backward(s.target.Needs) {
+		if typed[n.Account] != "" && (n.Kind == needToken || n.Kind == needProjectToken || n.Kind == needAccountToken) {
+			signIn = n.Account // the first counts, which is the narrowest
+		}
+	}
+	maps.DeleteFunc(a.kept.SignIns, func(key, _ string) bool { return strings.HasPrefix(key, s.id()+"\n") })
+	if signIn != "" {
+		a.kept.SignIns[s.place(to)] = signIn
 	}
 	a.keep()
 	cx, store := s.cx, a.secrets

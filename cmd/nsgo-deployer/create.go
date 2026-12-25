@@ -181,7 +181,7 @@ func (v *view) newProject() core.Node {
 func (v *view) projectFields(f *projectForm) core.Node {
 	a, m := v.a, v.msgs
 	titles := map[string]string{
-		fieldTarget: m.TargetName(), fieldApp: m.AppName(), fieldImage: m.Image(), fieldPort: m.Port(), fieldHealth: m.HealthPath(),
+		fieldTarget: m.TargetName(), fieldApp: m.NameLabel(), fieldImage: m.Image(), fieldPort: m.Port(), fieldHealth: m.HealthPath(),
 		"org": m.Organization(), "region": m.Region(), "context": m.Context(), "namespace": m.Namespace(), "project": m.Project(), "environment": m.Environment(), "host": m.Host(), "user": m.User(), "domain": m.Domain(),
 	}
 	input := func(d field) core.Node {
@@ -192,7 +192,7 @@ func (v *view) projectFields(f *projectForm) core.Node {
 		return v.formRow(title, ui.Input{Value: sig.Get, OnChange: sig.Set, Placeholder: d.placeholder, Label: title, NoAutoCorrect: true, AutoCapitalize: core.AutoCapitalizeNone, TestID: "field-" + d.name, Style: grow})
 	}
 	group := func(title string, rows ...core.Node) core.Node {
-		return core.View{Style: core.Style{Gap: 8}, Children: append([]core.Node{ui.Text(title, 13, ui.Medium, v.colors.Text)}, rows...)}
+		return core.View{Style: core.Style{Gap: 8}, Children: append([]core.Node{core.Text{Content: title, Style: core.Style{FontSize: 13, FontWeight: ui.Medium, Color: core.ColorText}}}, rows...)}
 	}
 	return core.View{Style: core.Style{Gap: 20}, Children: []core.Node{
 		group(m.FormApp(),
@@ -200,7 +200,7 @@ func (v *view) projectFields(f *projectForm) core.Node {
 			input(field{name: fieldImage, placeholder: "ghcr.io/acme/web@sha256:…"}),
 			input(field{name: fieldPort, optional: true}),
 			core.Show{When: func() bool { _, ok := f.port(); return !ok }, Then: func(*core.Scope) core.Node {
-				return ui.Text(m.PortInvalid(), 12, ui.Regular, v.colors.Danger)
+				return core.Text{Content: m.PortInvalid(), Style: core.Style{FontSize: 12, FontWeight: ui.Regular, Color: core.ColorDanger}}
 			}},
 			input(field{name: fieldHealth, placeholder: "/healthz", optional: true})),
 		group(m.FormTarget(),
@@ -236,7 +236,7 @@ func (v *view) projectFields(f *projectForm) core.Node {
 				return core.View{}
 			case errors.Is(err, fs.ErrExist):
 				return core.View{Style: core.Style{Gap: 10}, Children: []core.Node{
-					v.banner(lucide.TriangleAlert, v.colors.Warn, v.tints.Warn, m.CreateExists(), ""),
+					v.banner(lucide.TriangleAlert, core.ColorWarning, v.tints.Warn, m.CreateExists(), ""),
 					row(0, ui.Button{Text: m.OpenExisting(), Variant: ui.ButtonSecondary, TestID: "open-existing", OnPress: func() {
 						file := core.Untracked(a.cx, f.file)
 						a.form.Set(nil)
@@ -244,7 +244,7 @@ func (v *view) projectFields(f *projectForm) core.Node {
 					}}),
 				}}
 			}
-			return v.banner(lucide.CircleX, v.colors.Danger, v.tints.Danger, printable.Text(err.Error(), "\n\t"), "")
+			return v.banner(lucide.CircleX, core.ColorDanger, v.tints.Danger, printable.Text(err.Error(), "\n\t"), "")
 		}),
 	}}
 }

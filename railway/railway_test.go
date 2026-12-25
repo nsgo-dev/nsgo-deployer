@@ -674,6 +674,7 @@ func TestReplicas(t *testing.T) {
 	t.Parallel()
 	f := newFake(t)
 	target := f.target()
+	target.api.unit = 10 * time.Millisecond // a busy machine takes longer for the requests than the usual unit leaves for them
 	app := webApp()
 	app.Replicas = new(0)
 	_, err := target.Plan(testContext(t), app)

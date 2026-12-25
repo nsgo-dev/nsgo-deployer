@@ -3,6 +3,7 @@ package project
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -72,6 +73,8 @@ type Credentials struct {
 	RailwayToken deployer.Secret
 	// RailwayProjectToken says that RailwayToken belongs to one project and not to an account.
 	RailwayProjectToken bool
+	// RailwayTokenSource gives the token of a login, which does not last, in place of RailwayToken.
+	RailwayTokenSource func(context.Context) (deployer.Secret, error)
 
 	// RegistryPassword goes with the registry user a Railway or Docker host target names, for a private image.
 	RegistryPassword deployer.Secret
@@ -246,7 +249,7 @@ func (t Target) open(creds Credentials, image string) (deployer.Target, error) {
 		target, err = fly.New(cfg)
 	case t.Railway != nil:
 		cfg := *t.Railway
-		cfg.Token, cfg.ProjectToken = creds.RailwayToken, creds.RailwayProjectToken
+		cfg.Token, cfg.ProjectToken, cfg.TokenSource = creds.RailwayToken, creds.RailwayProjectToken, creds.RailwayTokenSource
 		if cfg.RegistryUser != "" {
 			// The caller may still change the image, so the target checks the server again.
 			cfg.RegistryPass, cfg.RegistryServer = creds.RegistryPassword, registryName(creds.RegistryServer)
