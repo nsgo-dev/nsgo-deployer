@@ -130,12 +130,12 @@ func secretRef(e corev1.EnvVar) *corev1.SecretKeySelector {
 	return e.ValueFrom.SecretKeyRef
 }
 
-// escape writes the value of a plain variable so that the container gets it unchanged: Kubernetes replaces $(NAME) and turns $$ into $. It leaves the value of a secret alone. A single $ before anything else means itself and stays, so an app that has one does not change.
+// escape writes the value of a plain variable so that the container gets it unchanged: Kubernetes replaces $(NAME) and turns $$ into $. It leaves the value of a secret alone. Before 1.36 it also breaks the letter after a $ if that is not ASCII. A single $ before anything else means itself and stays, so an app that has one does not change.
 func escape(v string) string {
 	return special.ReplaceAllStringFunc(v, func(s string) string { return strings.ReplaceAll(s, "$", "$$") })
 }
 
-var special = regexp.MustCompile(`\$\$+|\$\(`)
+var special = regexp.MustCompile(`\$\$+|\$\(|\$[^\x00-\x7F]`)
 
 // literal returns what the container gets for the value of a plain variable. ok is false if that depends on other variables.
 func literal(v string) (out string, ok bool) {

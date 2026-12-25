@@ -5,6 +5,7 @@ import (
 	"maps"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -12,7 +13,7 @@ import (
 	"github.com/nsgo-dev/nsgo-deployer"
 )
 
-// kubelet returns the plain variables as a container gets them, by the rules in the documentation of EnvVar.Value.
+// kubelet returns the plain variables as a container gets them, by the rules in the documentation of EnvVar.Value. Like the real one before Kubernetes 1.36, it takes the byte after a $ for a whole letter.
 func kubelet(env []corev1.EnvVar) map[string]string {
 	got := map[string]string{}
 	for _, e := range env {
@@ -35,6 +36,11 @@ func kubelet(env []corev1.EnvVar) map[string]string {
 				v = rest
 				continue
 			}
+			if len(v) > 1 && v[0] == '$' && v[1] >= utf8.RuneSelf {
+				out.WriteString("$" + string(rune(v[1])))
+				v = v[2:]
+				continue
+			}
 			out.WriteByte(v[0])
 			v = v[1:]
 		}
@@ -44,7 +50,7 @@ func kubelet(env []corev1.EnvVar) map[string]string {
 }
 
 // awkward are values that Kubernetes would change.
-var awkward = map[string]string{"V_DOUBLE": "a$$b", "V_REF": "$(PORT) $$(PORT) $$$(PORT)", "V_SHELL": "$HOME ${HOME} $$ %PATH% ${{X}} $", "V_OPEN": "$(PORT $"}
+var awkward = map[string]string{"V_DOUBLE": "a$$b", "V_REF": "$(PORT) $$(PORT) $$$(PORT)", "V_SHELL": "$HOME ${HOME} $$ %PATH% ${{X}} $", "V_OPEN": "$(PORT $", "V_LETTER": "$é $$é $中"}
 
 func TestEscape(t *testing.T) {
 	for name, v := range awkward {
