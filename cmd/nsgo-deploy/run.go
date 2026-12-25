@@ -126,6 +126,14 @@ func (c command) run(ctx context.Context, args []string) error {
 		return errUsage
 	}
 
+	// A script passes an empty image when the step that built it gave none. The one in the file may be older than what is running.
+	noImage := false
+	flags.Visit(func(f *flag.Flag) { noImage = noImage || f.Name == "image" && *image == "" })
+	if noImage {
+		fmt.Fprintln(c.err, "-image is empty: name an image, or leave the flag out to deploy the one in the project file")
+		return errUsage
+	}
+
 	p, err := c.load(*file)
 	if err != nil {
 		return err

@@ -135,6 +135,17 @@ func TestImageFlagAndStaleHint(t *testing.T) {
 	}
 }
 
+// In a pipeline an empty -image is a build whose name got lost. Deploying the image in the file would report success for the wrong one.
+func TestEmptyImageFlag(t *testing.T) {
+	for _, args := range [][]string{{"apply", "prod", "-yes", "-image", ""}, {"apply", "-image=", "-yes", "prod"}, {"plan", "-image", "", "prod"}} {
+		f := &fakeTarget{}
+		out, err := runWith(t, f, false, "", args...)
+		if !errors.Is(err, errUsage) || !strings.Contains(out, "-image is empty") || f.applied || f.planned.Name != "" {
+			t.Errorf("%q: applied %v, planned %q, error %v, output %q", args, f.applied, f.planned.Name, err, out)
+		}
+	}
+}
+
 func TestRollbackPicksLastHealthy(t *testing.T) {
 	f := &fakeTarget{releases: []deployer.Release{
 		{ID: "r5", Current: true}, {ID: "r4"}, {ID: "r3", Healthy: true, NoRollback: "image is gone"}, {ID: "r2", Healthy: true, Time: time.Now()}, {ID: "r1", Healthy: true},
