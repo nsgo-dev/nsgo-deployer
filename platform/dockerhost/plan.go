@@ -23,6 +23,37 @@ import (
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
 
+// Plan implements deployer.Target. It asks the registry what a tag points to, so a tag that has moved is a change.
+func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, error) {
+	if err := app.Validate(); err != nil {
+		return nil, err
+	}
+	if _, err := reference.ParseDockerRef(app.Image); err != nil {
+		return nil, fmt.Errorf("image %q: %w", app.Image, err)
+	}
+	return t.withLive(ctx, app, func(ctx context.Context, h *host, l *live) (*deployer.Plan, error) {
+		return t.plan(ctx, h, l, app, nil)
+	})
+}
+
+// PlanRollback implements deployer.Target. The image, variables, port and health path come from the release; domains and limits come from today's Config, and secrets keep today's values. It makes a new release with a new ID.
+func (t *Target) PlanRollback(ctx context.Context, name, id string) (*deployer.Plan, error) {
+	if err := deployer.ValidateName(name); err != nil {
+		return nil, err
+	}
+	return t.withLive(ctx, deployer.App{Name: name}, func(ctx context.Context, h *host, l *live) (*deployer.Plan, error) {
+		return t.planRollback(ctx, h, l, name, id)
+	})
+}
+
+// PlanDestroy implements deployer.Target. Destroying the last app also removes the proxy with its certificates.
+func (t *Target) PlanDestroy(ctx context.Context, name string) (*deployer.Plan, error) {
+	if err := deployer.ValidateName(name); err != nil {
+		return nil, err
+	}
+	return t.withLive(ctx, deployer.App{Name: name}, func(ctx context.Context, h *host, l *live) (*deployer.Plan, error) { return t.planDestroy(ctx, h, l) })
+}
+
 // builder collects changes together with the steps that make them, in the order they run.
 type builder struct {
 	t        *Target
@@ -564,7 +595,8 @@ func containerSpec(app, name string, rev int, rel release, history []release, en
 
 // Docker counts CPUs in units of 1e-9. We round to thousandths, so a value survives the way there and back.
 func nanoCPUs(n float64) int64 { return int64(n*1e3+0.5) * 1e6 }
-func cpus(n int64) float64     { return float64(n/1e6) / 1e3 }
+
+func cpus(n int64) float64 { return float64(n/1e6) / 1e3 }
 
 // planRollback plans the app as it was in release id, with today's secrets.
 func (t *Target) planRollback(ctx context.Context, h *host, l *live, name, id string) (*deployer.Plan, error) {

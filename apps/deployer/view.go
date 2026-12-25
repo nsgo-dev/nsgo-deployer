@@ -1,95 +1,18 @@
 package main
 
 import (
-	"github.com/nsgo-dev/nsgo-deployer/cmd/nsgo-deployer/locales"
-	"github.com/nsgo-dev/nsgo-deployer/deployview"
+	"cmp"
+	"strconv"
+	"strings"
+
 	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/core"
-	"github.com/nsgo-dev/nsgo/desktop"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 	"github.com/nsgo-dev/nsgo/ui"
+
+	"github.com/nsgo-dev/nsgo-deployer/apps/deployer/locales"
+	"github.com/nsgo-dev/nsgo-deployer/deployview"
 )
-
-// The shortcuts: Command on a Mac, Control elsewhere.
-const (
-	openKey    = "mod+o"
-	newKey     = "mod+n"
-	reloadKey  = "mod+r"
-	sidebarKey = "mod+b"
-)
-
-// menu is the application menu: a Mac's menu bar, and the window's on Windows and Linux. It follows the language and what is selected.
-func (a *app) menu() []desktop.MenuItem {
-	m := locales.For(a.cx)
-	p, _ := a.current()
-	return []desktop.MenuItem{
-		{Label: "NSGo Deployer", Items: []desktop.MenuItem{
-			{Role: desktop.MenuAbout}, {Separator: true},
-			{Role: desktop.MenuHide}, {Role: desktop.MenuHideOthers}, {Role: desktop.MenuShowAll}, {Separator: true},
-			{Role: desktop.MenuQuit},
-		}},
-		{Label: m.MenuFile(), Items: []desktop.MenuItem{
-			{Label: m.NewProject(), Shortcut: newKey, OnSelect: a.describe},
-			{Label: m.OpenProject(), Shortcut: openKey, OnSelect: a.pick},
-			{Separator: true},
-			{Label: m.Reload(), Shortcut: reloadKey, Disabled: p == nil, OnSelect: func() { a.read(p, true) }},
-			{Label: m.OpenInEditor(), Disabled: p == nil, OnSelect: func() { a.edit(p) }},
-			{Label: m.ShowInFolder(), Disabled: p == nil, OnSelect: func() { a.reveal(p) }},
-			{Separator: true},
-			{Role: desktop.MenuClose},
-		}},
-		{Label: m.MenuEdit(), Items: []desktop.MenuItem{
-			{Role: desktop.MenuUndo}, {Role: desktop.MenuRedo}, {Separator: true},
-			{Role: desktop.MenuCut}, {Role: desktop.MenuCopy}, {Role: desktop.MenuPaste}, {Role: desktop.MenuSelectAll},
-		}},
-		{Label: m.MenuView(), Items: []desktop.MenuItem{
-			{Label: m.ShowSidebar(), Shortcut: sidebarKey, Checkable: true, Checked: a.sidebar.Get(), OnSelect: a.toggleSidebar},
-		}},
-		{Label: m.MenuWindow(), Items: []desktop.MenuItem{
-			{Role: desktop.MenuMinimize}, {Role: desktop.MenuZoom}, {Role: desktop.MenuToggleFullScreen},
-		}},
-	}
-}
-
-func (a *app) toggleSidebar() { a.sidebar.Set(!a.sidebar.GetUntracked()) }
-
-// pick lets the user choose project files.
-func (a *app) pick() {
-	m := locales.For(a.cx)
-	a.cx.PickFiles(core.PickFilesOptions{Multiple: true, Types: []string{".yaml", ".yml"}, TypesName: m.YamlFiles(), Title: m.PickProject()}, func(files []core.File, err error) {
-		if err != nil {
-			a.notice.Set(err.Error())
-			return
-		}
-		paths := make([]string, len(files))
-		for i, f := range files {
-			paths[i] = f.Path
-		}
-		if len(paths) > 0 {
-			a.add(paths...)
-		}
-	})
-}
-
-// edit opens the project file in the user's editor. Where no program opens such files, showing it lets the user pick one.
-func (a *app) edit(p *project) {
-	a.cx.OpenFile(core.SharedFile{Path: p.file}, func(opened bool, err error) {
-		switch {
-		case err != nil:
-			a.notice.Set(err.Error())
-		case !opened:
-			a.reveal(p)
-		}
-	})
-}
-
-func (a *app) reveal(p *project) {
-	desktop.RevealFile(a.cx, p.file, func(err error) {
-		if err != nil {
-			a.notice.Set(err.Error())
-		}
-	})
-}
 
 // view is what the window's parts share.
 type view struct {
@@ -257,4 +180,83 @@ func (v *view) notice() core.Node {
 
 func row(gap core.Points, children ...core.Node) core.Node {
 	return core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: gap}, Children: children}
+}
+
+// page is a column of a readable width at the top of the main area.
+func (v *view) page(children ...core.Node) core.Node {
+	return core.Scroll{Style: ui.FillRest, Children: []core.Node{
+		core.View{Style: core.Style{AlignItems: core.AlignCenter, Padding: core.Edges{Top: 48, Bottom: 32, Left: 24, Right: 24}}, Children: []core.Node{
+			core.View{Style: core.Style{Width: core.Pct(100), MaxWidth: core.Pt(520), Gap: 20}, Children: children},
+		}},
+	}}
+}
+
+func (v *view) heading(title, detail string) core.Node {
+	children := []core.Node{core.Text{Content: title, Role: core.RoleHeader, TestID: "page-title", Style: ui.TypeHeading.Merge(core.Style{LetterSpacing: -0.4, Color: core.ColorText})}}
+	if detail != "" {
+		children = append(children, core.Text{Content: detail, Style: ui.TypeBody.Merge(core.Style{Color: core.ColorTextMuted})})
+	}
+	return core.View{Style: core.Style{Gap: 6}, Children: children}
+}
+
+func (v *view) banner(icon func() *core.SVG, tint core.Color, fill func() core.Color, title, detail string) core.Node {
+	text := []core.Node{core.Text{Content: title, Style: ui.TypeLabel.Merge(core.Style{Color: core.ColorText})}}
+	if detail != "" {
+		text = append(text, core.Text{Content: detail, Style: ui.TypeBody.Merge(core.Style{Color: core.ColorText}), Selectable: core.SelectableOn})
+	}
+	return core.View{TestID: "message", Role: core.RoleStatus, Style: core.Style{Direction: core.Row, Gap: 10, Padding: core.Symmetric(10, 12), CornerRadius: 8}, StyleFunc: func() core.Style { return core.Style{Background: fill()} }, Children: []core.Node{
+		core.View{Style: core.Style{Padding: core.Edges{Top: 1}}, Children: []core.Node{core.Icon{SVG: icon(), Style: core.Style{Width: core.Pt(16), Height: core.Pt(16), Color: tint}}}},
+		core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Gap: 2}, Children: text},
+	}}
+}
+
+// exact is a table of technical values, each shown in full.
+func (v *view) exact(rows ...[2]string) core.Node {
+	var children []core.Node
+	for i, r := range rows {
+		border := core.Edges{Top: 1}
+		if i == 0 {
+			border = core.Edges{}
+		}
+		children = append(children, core.View{Style: core.Style{Direction: core.Row, Gap: 12, Padding: core.Symmetric(10, 12), Borders: border}, StyleFunc: func() core.Style { return core.Style{BorderColor: v.colors.Line()} }, Children: []core.Node{
+			core.Text{Content: r[0], Style: ui.TypeBody.Merge(core.Style{Width: core.Pt(92), FlexShrink: core.NoShrink, Color: core.ColorTextMuted})},
+			core.Text{Content: r[1], Selectable: core.SelectableOn, Style: ui.TypeCode.Merge(grow).Merge(core.Style{Color: core.ColorText})},
+		}})
+	}
+	return core.View{StyleFunc: func() core.Style {
+		return core.Style{Background: v.colors.Inset(), CornerRadius: 8, BorderWidth: 1, BorderColor: v.colors.Border()}
+	}, Children: children}
+}
+
+// lines shows each value on a line of its own. One with a character that would not show, or that would rearrange the line, is quoted.
+func lines(values []string, none string) string {
+	if len(values) == 0 {
+		return none
+	}
+	out := make([]string, len(values))
+	for i, s := range values {
+		if out[i] = s; s == "" || strings.ContainsFunc(s, func(r rune) bool { return !strconv.IsPrint(r) }) {
+			out[i] = strconv.Quote(s)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+// grow lets a child take the rest of a row.
+var grow = core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}
+
+// formRow is a label beside its control.
+func (v *view) formRow(title string, controls ...core.Node) core.Node {
+	label := core.Text{Content: title, Style: ui.TypeBody.Merge(core.Style{Width: core.Pt(132), FlexShrink: core.NoShrink, Color: core.ColorTextMuted})}
+	return row(12, append([]core.Node{label}, controls...)...)
+}
+
+// chosen is what a row whose value comes from a dialog shows in place of a field: the value, or a hint while there is none.
+func (v *view) chosen(value func() string, hint, testID string) core.Node {
+	return core.Text{ContentFunc: func() string { return cmp.Or(value(), hint) }, MaxLines: 1, EllipsizeMode: core.EllipsizeMiddle, TestID: testID, Style: ui.TypeBody.Merge(grow), StyleFunc: func() core.Style {
+		if value() == "" {
+			return core.Style{Color: v.colors.Faint()}
+		}
+		return core.Style{Color: v.colors.Text()}
+	}}
 }

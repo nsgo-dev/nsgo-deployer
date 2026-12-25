@@ -14,13 +14,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/distribution/reference"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/nsgo-dev/nsgo-deployer"
@@ -188,37 +186,6 @@ func (t *Target) healthHost() string {
 	return ""
 }
 
-// Plan implements deployer.Target. It asks the registry what a tag points to, so a tag that has moved is a change.
-func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, error) {
-	if err := app.Validate(); err != nil {
-		return nil, err
-	}
-	if _, err := reference.ParseDockerRef(app.Image); err != nil {
-		return nil, fmt.Errorf("image %q: %w", app.Image, err)
-	}
-	return t.withLive(ctx, app, func(ctx context.Context, h *host, l *live) (*deployer.Plan, error) {
-		return t.plan(ctx, h, l, app, nil)
-	})
-}
-
-// PlanRollback implements deployer.Target. The image, variables, port and health path come from the release; domains and limits come from today's Config, and secrets keep today's values. It makes a new release with a new ID.
-func (t *Target) PlanRollback(ctx context.Context, name, id string) (*deployer.Plan, error) {
-	if err := deployer.ValidateName(name); err != nil {
-		return nil, err
-	}
-	return t.withLive(ctx, deployer.App{Name: name}, func(ctx context.Context, h *host, l *live) (*deployer.Plan, error) {
-		return t.planRollback(ctx, h, l, name, id)
-	})
-}
-
-// PlanDestroy implements deployer.Target. Destroying the last app also removes the proxy with its certificates.
-func (t *Target) PlanDestroy(ctx context.Context, name string) (*deployer.Plan, error) {
-	if err := deployer.ValidateName(name); err != nil {
-		return nil, err
-	}
-	return t.withLive(ctx, deployer.App{Name: name}, func(ctx context.Context, h *host, l *live) (*deployer.Plan, error) { return t.planDestroy(ctx, h, l) })
-}
-
 func (t *Target) withLive(ctx context.Context, app deployer.App, plan func(context.Context, *host, *live) (*deployer.Plan, error)) (*deployer.Plan, error) {
 	ctx, cancel := reading(ctx)
 	defer cancel()
@@ -243,113 +210,4 @@ func (t *Target) withLive(ctx context.Context, app deployer.App, plan func(conte
 // reading limits a call that only looks at the server.
 func reading(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, readLimit)
-}
-
-// Status implements deployer.Target.
-func (t *Target) Status(ctx context.Context, name string) (deployer.Status, error) {
-	if err := deployer.ValidateName(name); err != nil {
-		return deployer.Status{}, err
-	}
-	ctx, cancel := reading(ctx)
-	defer cancel()
-	h, err := t.connect(ctx)
-	if err != nil {
-		return deployer.Status{}, err
-	}
-	defer h.close()
-	l, err := h.read(ctx, name)
-	if err != nil {
-		return deployer.Status{}, h.red.Error(err)
-	}
-	return t.status(ctx, h, l), nil
-}
-
-func (t *Target) status(ctx context.Context, h *host, l *live) deployer.Status {
-	updating := slices.ContainsFunc(l.replicas, func(r replica) bool { return r.rev > l.cur })
-	cur := l.current()
-	if len(cur) == 0 {
-		if !updating {
-			return deployer.Status{State: deployer.Absent}
-		}
-		newest := l.replicas[len(l.replicas)-1]
-		return deployer.Status{State: deployer.Updating, Release: newest.rel.ID, Image: newest.rel.Image, Problems: h.problems(ctx, t, l.replicas)}
-	}
-	s := deployer.Status{Release: cur[0].rel.ID, Image: cur[0].rel.Image, Wanted: l.wanted()}
-	var wanted []replica
-	for _, r := range cur {
-		if r.wanted() {
-			wanted = append(wanted, r)
-		}
-	}
-	s.Problems = h.problems(ctx, t, wanted)
-	s.Ready = s.Wanted - len(s.Problems)
-	if cur[0].rel.Port != 0 && s.Wanted > 0 {
-		s.URLs = t.urls()
-		if l.proxy != proxyRunning {
-			s.Problems = append(s.Problems, "the proxy container "+proxyName+" is not running")
-		} else if route, ok := l.routes[l.app]; !ok {
-			s.Problems = append(s.Problems, "the proxy has no route for this app")
-		} else if slices.ContainsFunc(route.Targets, func(to string) bool {
-			return !slices.ContainsFunc(l.replicas, func(r replica) bool { return to == target(r.id, r.rel.Port) })
-		}) {
-			s.Problems = append(s.Problems, "the proxy sends requests to a container that is gone")
-		}
-	}
-	switch {
-	case updating:
-		s.State = deployer.Updating
-	case s.Wanted == 0:
-		s.State = deployer.Idle
-	case len(s.Problems) > 0:
-		s.State = deployer.Failing
-	default:
-		s.State = deployer.Running
-	}
-	return s
-}
-
-func (t *Target) urls() []string {
-	if len(t.cfg.Domains) == 0 {
-		return []string{(&url.URL{Scheme: "http", Host: t.cfg.Host}).String()}
-	}
-	scheme := "http://"
-	if t.tls() {
-		scheme = "https://"
-	}
-	var out []string
-	for _, d := range t.cfg.Domains {
-		out = append(out, scheme+d)
-	}
-	return out
-}
-
-// Releases implements deployer.Target. The history is the current release and up to five before it, and holds only releases that became healthy.
-func (t *Target) Releases(ctx context.Context, name string) ([]deployer.Release, error) {
-	if err := deployer.ValidateName(name); err != nil {
-		return nil, err
-	}
-	ctx, cancel := reading(ctx)
-	defer cancel()
-	h, err := t.connect(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer h.close()
-	l, err := h.read(ctx, name)
-	if err != nil {
-		return nil, h.red.Error(err)
-	}
-	var out []deployer.Release
-	for i, rel := range l.releases() {
-		r := deployer.Release{ID: rel.ID, Image: rel.Image, Time: rel.Time, Current: i == 0, Healthy: true}
-		if rel.Digest == "" {
-			if ok, err := h.hasImage(ctx, rel.ImageID); err != nil {
-				return nil, h.red.Error(err)
-			} else if !ok {
-				r.NoRollback = "its image is no longer on the server and did not come from a registry"
-			}
-		}
-		out = append(out, r)
-	}
-	return out, nil
 }

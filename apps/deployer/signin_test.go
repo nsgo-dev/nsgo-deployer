@@ -29,7 +29,7 @@ func newLoginFake(appSecrets ...string) *fake {
 	return f
 }
 
-// needsBrowser skips a test that opens a page. In a real window nsgotest hands the page to the system's browser and does not ask App.OpenURL.
+// needsBrowser skips a test that opens a page. In a real window nsgotest hands the page to the system's browser and does not ask App.OpenURL, until https://github.com/nsgo-dev/nsgo/issues/5995 is fixed.
 func needsBrowser(t *testing.T) {
 	t.Helper()
 	if nsgotest.Target() != "" {

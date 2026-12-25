@@ -15,7 +15,7 @@ import (
 	"github.com/nsgo-dev/nsgo-deployer/internal/demo"
 )
 
-// platforms is a build of the app for trying it out: go run -tags demo ./cmd/nsgo-deployer. It reads any project file as one with the targets below, and deploys to memory.
+// platforms is a build of the app for trying it out: go run -tags demo ./apps/deployer. It reads any project file as one with the targets below, and deploys to memory.
 func platforms() backend {
 	live := deployer.App{Name: "web", Image: "ghcr.io/acme/web:2.8.1", Env: map[string]string{"LOG_LEVEL": "debug"}, Port: 8080, HealthPath: "/healthz", Replicas: new(3)}
 	next := deployer.App{Name: "web", Image: "ghcr.io/acme/web:2.9.0", Env: map[string]string{"LOG_LEVEL": "info", "FEATURE_CART": "on"}, Port: 8080, HealthPath: "/healthz", Replicas: new(3)}
