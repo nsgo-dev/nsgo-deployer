@@ -11,13 +11,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/nsgo-dev/nsgo-deployer/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/nsgo-dev/nsgo-deployer"></a>
   <a href="https://pkg.go.dev/github.com/nsgo-dev/nsgo-deployer"><img alt="Go Reference" src="https://pkg.go.dev/badge/github.com/nsgo-dev/nsgo-deployer.svg"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
 </p>
 
 <p align="center">
-  <a href="https://nsgo.dev"><img alt="Website" src="https://img.shields.io/badge/Website-nsgo.dev-0969da"></a>
+  <a href="https://nsgo.dev/deployer/"><img alt="Website" src="https://img.shields.io/badge/Website-nsgo.dev%2Fdeployer-0969da"></a>
+  <a href="https://nsgo.dev/deployer/docs/"><img alt="Docs" src="https://img.shields.io/badge/docs-nsgo.dev%2Fdeployer-0969da"></a>
   <a href="https://nsgo.dev/sponsors/"><img alt="Sponsors" src="https://img.shields.io/badge/Sponsors-nsgo.dev-ea4aaa?logo=githubsponsors&logoColor=white"></a>
 </p>
 
