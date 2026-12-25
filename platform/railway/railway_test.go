@@ -321,6 +321,17 @@ func TestVariablesOfOthers(t *testing.T) {
 		"update Service/web variables.THEIRS: [secret] -> mine")
 }
 
+// TestEmptyVariable sets variables to nothing, which is not the same as deleting them.
+func TestEmptyVariable(t *testing.T) {
+	t.Parallel()
+	f := newFake(t)
+	target := f.target()
+	deploy(t, target, webApp())
+	app := webApp()
+	app.Env = map[string]string{"MODE": "", "NEW": ""}
+	wantFields(t, plan(t, target, app), `update Service/web variables.MODE: live -> ""`, `update Service/web variables.NEW:  -> ""`)
+}
+
 // TestVariableSetAgainByOthers has someone set a variable that we set once, after we deleted it or in place of our value. From then on it is theirs.
 func TestVariableSetAgainByOthers(t *testing.T) {
 	t.Parallel()
@@ -825,7 +836,7 @@ func TestFailingDeployment(t *testing.T) {
 		t.Errorf("done: %v", failed.Done)
 	}
 	s, err := target.Status(testContext(t), "web")
-	if err != nil || s.State != deployer.Failing || s.Release != first || s.Ready != 2 || !strings.Contains(strings.Join(s.Problems, "\n"), "never answered") {
+	if err != nil || s.State != deployer.Failing || !s.NewerFailed || s.Release != first || s.Ready != 2 || !strings.Contains(strings.Join(s.Problems, "\n"), "never answered") {
 		t.Errorf("status is %+v, %v", s, err)
 	}
 
@@ -835,7 +846,7 @@ func TestFailingDeployment(t *testing.T) {
 	wantFields(t, p, "create Deployment/web status: FAILED -> SUCCESS")
 	apply(t, p)
 	wantEmpty(t, target, app)
-	if s, err := target.Status(testContext(t), "web"); err != nil || s.State != deployer.Running || s.Release == first {
+	if s, err := target.Status(testContext(t), "web"); err != nil || s.State != deployer.Running || s.NewerFailed || s.Release == first {
 		t.Errorf("status is %+v, %v", s, err)
 	}
 }
@@ -965,7 +976,7 @@ func TestStatus(t *testing.T) {
 		unlock := f.lock()
 		d.status, d.instances = test.status, test.instances
 		unlock()
-		if s, err := target.Status(testContext(t), "web"); err != nil || s.State != test.want {
+		if s, err := target.Status(testContext(t), "web"); err != nil || s.State != test.want || s.NewerFailed {
 			t.Errorf("%s is %+v, %v", test.status, s, err)
 		}
 	}

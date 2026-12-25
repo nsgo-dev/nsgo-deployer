@@ -35,12 +35,15 @@ type fake struct {
 	status    deployer.Status
 	statusErr error
 	releases  []deployer.Release
+	relErr    error         // of the releases
+	hold      chan struct{} // if set, the releases are not answered before it is closed
 	changes   []deployer.Change
 	warnings  []string
 	planErr   error
 	apply     func(ctx context.Context, emit func(deployer.Event)) error
 	logs      []deployer.LogLine
 	logsErr   error
+	logsEnd   bool // nothing runs, so even a followed stream ends
 	calls     []string
 	logOpts   []deployer.LogOptions
 	open      int // calls that have not returned
@@ -97,15 +100,21 @@ func (f *fake) Status(context.Context, string) (deployer.Status, error) {
 }
 func (f *fake) Releases(context.Context, string) ([]deployer.Release, error) {
 	f.call("releases")
+	var hold chan struct{}
+	if f.set(func() { hold = f.hold }); hold != nil {
+		<-hold
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return slices.Clone(f.releases), nil
+	return slices.Clone(f.releases), f.relErr
 }
 func (f *fake) Logs(ctx context.Context, _ string, o deployer.LogOptions) iter.Seq2[deployer.LogLine, error] {
 	return func(yield func(deployer.LogLine, error) bool) {
 		var lines []deployer.LogLine
 		var err error
+		var end bool
 		f.set(func() {
+			end = f.logsEnd
 			lines, err, f.open, f.logOpts = slices.Clone(f.logs), f.logsErr, f.open+1, append(f.logOpts, o)
 		})
 		defer f.set(func() { f.open-- })
@@ -118,7 +127,7 @@ func (f *fake) Logs(ctx context.Context, _ string, o deployer.LogOptions) iter.S
 			yield(deployer.LogLine{}, err)
 			return
 		}
-		if o.Follow {
+		if o.Follow && !end {
 			<-ctx.Done()
 			yield(deployer.LogLine{}, ctx.Err())
 		}
@@ -223,6 +232,162 @@ func TestStatusFollowsAndKeepsTheLastAnswer(t *testing.T) {
 	app.Advance(pollStill + time.Second)
 	app.WaitUntil(wait, func() bool { return shows(app, "connection refused") })
 	mustShow(t, app, "Running", "3 of 3 ready", "Could not read what is running")
+}
+
+// TestFollowsADeployMadeElsewhere has someone deploy a release that crashes. The one to go back to is then the one the list still shows as current.
+func TestFollowsADeployMadeElsewhere(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	app := start(t, f)
+	hold := make(chan struct{})
+	f.set(func() {
+		f.hold = hold
+		f.status.State, f.status.Release = deployer.Failing, "r4"
+		f.releases[0].Current = false
+		f.releases = slices.Insert(f.releases, 0, deployer.Release{ID: "r4", Image: "registry.test/web:v4", Current: true})
+	})
+	app.Advance(pollStill + time.Second)
+	app.WaitUntil(wait, func() bool { return shows(app, "Failing") })
+	app.Press("id:more")
+	if app.Enabled("id:roll-back-last") {
+		t.Error("the menu goes by a list from before the deploy")
+	}
+	close(hold)
+	app.WaitUntil(wait, func() bool { return app.Exists("id:release-r4") && app.Enabled("id:roll-back-last") })
+	app.Press("id:roll-back-last")
+	app.WaitFor("text:Roll back web to r3", wait)
+	app.WaitFor("id:changes", wait)
+	app.Press("id:leave")
+
+	// It recovers by itself, which only the list says of a release.
+	if n := len(app.Query("id:release-r4 >> label:Healthy")); n != 0 {
+		t.Fatal("r4 is healthy already")
+	}
+	f.set(func() { f.status.State, f.releases[0].Healthy = deployer.Running, true })
+	app.Advance(pollStill + time.Second)
+	app.WaitUntil(wait, func() bool { return app.Exists("id:release-r4 >> label:Healthy") })
+}
+
+// TestReadsTheReleasesUntilTheyFit has a list that fails, at any time and just when something was deployed, and one that comes later than the status.
+func TestReadsTheReleasesUntilTheyFit(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	app := start(t, f)
+	const failed = "Could not read the releases"
+	f.set(func() { f.relErr = errors.New("connection refused") })
+	app.Press("id:refresh")
+	app.WaitUntil(wait, func() bool { return shows(app, failed) })
+	f.set(func() { f.relErr = nil })
+	app.Advance(pollStill + time.Second)
+	app.WaitUntil(wait, func() bool { return !shows(app, failed) })
+
+	deployed := func(id string) {
+		f.releases[0].Current = false
+		f.releases = slices.Insert(f.releases, 0, deployer.Release{ID: id, Image: "registry.test/web:" + id, Current: true, Healthy: true})
+	}
+	f.set(func() { f.status.Release, f.relErr = "r4", errors.New("connection refused"); deployed("r4") })
+	app.Advance(pollStill + time.Second)
+	app.WaitUntil(wait, func() bool { return shows(app, failed) })
+	f.set(func() { f.relErr = nil })
+	app.Advance(pollStill + time.Second)
+	app.WaitUntil(wait, func() bool { return app.Exists("id:release-r4") })
+
+	// The status names r5 and the list does not have it yet. The other image shows that this list has arrived.
+	f.set(func() { f.status.Release, f.releases[1].Image = "r5", "registry.test/web:again" })
+	app.Advance(pollStill + time.Second)
+	app.WaitUntil(wait, func() bool { return shows(app, "registry.test/web:again") })
+	f.set(func() { deployed("r5") })
+	app.Advance(pollStill + time.Second)
+	app.WaitUntil(wait, func() bool { return app.Exists("id:release-r5") })
+
+	// One that fits is left alone.
+	n := f.called("releases")
+	for ready := range 2 {
+		f.set(func() { f.status.Ready = ready })
+		app.Advance(pollStill + time.Second)
+		app.WaitUntil(wait, func() bool { return shows(app, fmt.Sprintf("%d of 3 ready", ready)) })
+	}
+	if got := f.called("releases"); got != n {
+		t.Errorf("read the releases %d more times although nothing changed", got-n)
+	}
+}
+
+// TestLastHealthyWhileFailing has a current release that is not the newest: on Railway it still serves while a newer one failed, and on Kubernetes someone brought it back and it is what fails.
+func TestLastHealthyWhileFailing(t *testing.T) {
+	t.Parallel()
+	for newerFailed, want := range map[bool]string{true: "r3", false: "r1"} {
+		t.Run(want, func(t *testing.T) {
+			t.Parallel()
+			f := newFake()
+			f.status.State, f.status.NewerFailed = deployer.Failing, newerFailed
+			f.releases = slices.Insert(f.releases, 0, deployer.Release{ID: "r4", Image: "registry.test/web:v4"})
+			app := start(t, f)
+			app.Press("id:more")
+			app.Press("id:roll-back-last")
+			app.WaitFor("text:Roll back web to "+want, wait)
+		})
+	}
+}
+
+// TestKeepsUpWithoutAPanel shows only the dot, as a host does for the apps in its list that are not on screen.
+func TestKeepsUpWithoutAPanel(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	var shown *core.Signal[bool]
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		m := Bind(cx, f, testApp())
+		shown = core.NewSignal(cx, false)
+		return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
+			core.Show{When: shown.Get, Then: func(*core.Scope) core.Node { return Panel{Model: m} }, Else: func(*core.Scope) core.Node { return Dot{Model: m} }},
+		}}
+	}, nsgotest.Size(900, 700), nsgotest.Idiom(core.IdiomDesktop))
+	app.WaitFor("label:Running", wait)
+	f.set(func() { f.status.State = deployer.Failing })
+	app.Advance(pollStill + time.Second)
+	app.WaitFor("label:Failing", wait)
+
+	// What a panel shows when it comes back is read at once.
+	f.set(func() { f.status.State, f.status.Image = deployer.Running, "registry.test/web:v4" })
+	n := f.called("releases")
+	app.Post(func() { shown.Set(true) })
+	app.WaitUntil(wait, func() bool { return shows(app, "Running") && app.Find("id:image").Text == "registry.test/web:v4" })
+	app.WaitUntil(wait, func() bool { return f.called("releases") > n })
+}
+
+// TestMasksWhatThePlatformDoesNot has a target that cannot know the value of a secret, as after a restart without a plan.
+func TestMasksWhatThePlatformDoesNot(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.status.State, f.status.Problems = deployer.Failing, []string{"cannot use " + marker}
+	f.logs = []deployer.LogLine{{Instance: "web-1", Text: "using " + marker}}
+	f.warnings = []string{"could not check " + marker}
+	f.apply = func(_ context.Context, emit func(deployer.Event)) error {
+		emit(deployer.Event{Change: 0, Message: "sent " + marker})
+		return fmt.Errorf("%w\nlast log lines:\n  printed %s", deployer.ErrUnhealthy, marker)
+	}
+	app := start(t, f)
+	mustShow(t, app, "cannot use [secret]")
+	noMarker(t, app)
+	app.Press("id:tab-logs")
+	app.WaitFor("text:using [secret]", wait)
+	noMarker(t, app)
+	app.Press("id:copy")
+	if app.Clipboard != "web-1 using [secret]\n" {
+		t.Errorf("copied %q", app.Clipboard)
+	}
+	app.Press("id:tab-releases")
+	app.Press("id:release-r2 >> id:roll-back")
+	app.WaitFor("id:changes", wait)
+	mustShow(t, app, "could not check [secret]")
+	noMarker(t, app)
+	app.Press("id:apply")
+	app.WaitFor("text:The new release did not become healthy", wait)
+	mustShow(t, app, "sent [secret]", "printed [secret]")
+	noMarker(t, app)
+	app.Press("id:leave")
+	f.set(func() { f.statusErr = errors.New("refused " + marker) })
+	app.Press("id:refresh")
+	app.WaitUntil(wait, func() bool { return shows(app, "refused [secret]") })
 }
 
 func TestPlanThenApply(t *testing.T) {
@@ -501,6 +666,46 @@ func TestLogs(t *testing.T) {
 	app.WaitUntil(wait, func() bool { n, _ := reading(); return n == 0 })
 }
 
+// TestFollowsAfterNothingRan opens the logs of an app that has stopped. The stream ends, and starts again when something is deployed.
+func TestFollowsAfterNothingRan(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.logs, f.logsEnd = []deployer.LogLine{{Instance: "web-1", Text: "crashed"}}, true
+	streams := func() (n int) { f.set(func() { n = len(f.logOpts) }); return n }
+	app := start(t, f)
+	app.Press("id:tab-logs")
+	app.WaitFor("text:crashed", wait)
+	f.set(func() { f.status.Ready = 1 })
+	app.Advance(pollStill + time.Second)
+	app.WaitUntil(wait, func() bool { return shows(app, "1 of 3 ready") })
+	if n := streams(); n != 1 {
+		t.Errorf("read %d times although nothing changed", n)
+	}
+	deploy := func(release, line string) {
+		n := f.called("status")
+		f.set(func() { f.status.Release, f.logs = release, []deployer.LogLine{{Instance: "web-1", Text: line}} })
+		app.Advance(pollStill + time.Second)
+		app.WaitUntil(wait, func() bool {
+			return f.called("status") > n && app.Exists("id:release") && app.Find("id:release").Text == release
+		})
+	}
+	f.set(func() { f.logsEnd = false })
+	deploy("r4", "listening")
+	app.WaitFor("text:listening", wait)
+	if shows(app, "crashed") || streams() != 2 {
+		t.Errorf("%d streams, and on screen is\n%s", streams(), strings.Join(app.Texts(), "\n"))
+	}
+
+	// One that goes on is left alone, and so is one the user does not follow.
+	deploy("r5", "unseen")
+	app.Press("id:follow")
+	app.WaitFor("text:unseen", wait)
+	deploy("r6", "later")
+	if n := streams(); n != 3 || shows(app, "later") {
+		t.Errorf("%d streams, want 3", n)
+	}
+}
+
 func TestLinesStayBounded(t *testing.T) {
 	t.Parallel()
 	var tl tail
@@ -623,7 +828,7 @@ func TestImportsNoPlatform(t *testing.T) {
 	const module = "github.com/nsgo-dev/nsgo-deployer"
 	for pkg := range strings.Lines(string(out)) {
 		pkg = strings.TrimSpace(pkg)
-		if strings.HasPrefix(pkg, module) && pkg != module && !strings.HasPrefix(pkg, module+"/deployview") && pkg != module+"/internal/printable" {
+		if strings.HasPrefix(pkg, module) && pkg != module && !strings.HasPrefix(pkg, module+"/deployview") && pkg != module+"/internal/printable" && pkg != module+"/internal/redact" {
 			t.Errorf("deployview imports %s", pkg)
 		}
 	}
@@ -643,6 +848,24 @@ func TestLongValuesStayInThePlan(t *testing.T) {
 	}
 	if value.Size.Height < 30 {
 		t.Errorf("the value is %v high, too low to show %d characters", value.Size.Height, len(digest))
+	}
+}
+
+// TestDestroyFitsANarrowPanel asks for the app's name in a window as narrow as the app allows.
+func TestDestroyFitsANarrowPanel(t *testing.T) {
+	t.Parallel()
+	for _, locale := range []string{"en", "zh-CN"} {
+		app := start(t, newFake(), nsgotest.Size(458, 480), nsgotest.Locale(locale))
+		app.Press("id:more")
+		app.Press("id:destroy")
+		app.WaitFor("id:confirm-name", wait)
+		name, button := app.Find("id:confirm-name").Bounds(), app.Find("id:apply").Bounds()
+		if end := button.Origin.X + button.Size.Width; end > 458-gutter {
+			t.Errorf("%s: the button ends at %v, past the gutter at %v", locale, end, 458-gutter)
+		}
+		if name.Size.Width < 120 {
+			t.Errorf("%s: the name has only %v to be typed in", locale, name.Size.Width)
+		}
 	}
 }
 

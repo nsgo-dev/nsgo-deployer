@@ -19,6 +19,7 @@ import (
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/rest"
 
@@ -111,6 +112,40 @@ func TestUpdate(t *testing.T) {
 	c.apply(p, nil)
 	if p := c.plan(target, worker); !p.Empty() {
 		t.Errorf("then plans %s", resources(p))
+	}
+}
+
+// TestEmptyVariable sets a variable to nothing, which is not the same as removing it.
+func TestEmptyVariable(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	c.deploy(web())
+	with := func(mode string) deployer.App {
+		return web(func(a *deployer.App) { a.Env = maps.Clone(a.Env); a.Env["MODE"] = mode })
+	}
+	for _, step := range []struct{ mode, before, after string }{{"", "blue", `""`}, {"green", `""`, "green"}} {
+		p := c.plan(c.target(), with(step.mode))
+		if f := field(p, "env[MODE].value"); f == nil || f.Old != step.before || f.New != step.after {
+			t.Errorf("MODE set to %q: %+v", step.mode, f)
+		}
+		c.apply(p, nil)
+	}
+}
+
+// TestEmptyFields is about the same without a cluster: the preview comes back without the empty value.
+func TestEmptyFields(t *testing.T) {
+	t.Parallel()
+	deployment := func(env ...any) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "web", "env": env}}}}}}}
+	}
+	shown := newMask("web")
+	shown.before[shown.envPath("CLEARED")], shown.before[shown.envPath("GONE")] = "a", "b"
+	shown.after[shown.envPath("FILLED")] = "c"
+	o := &object{kind: deployments, live: deployment(map[string]any{"name": "CLEARED", "value": "a"}, map[string]any{"name": "GONE", "value": "b"}, map[string]any{"name": "FILLED"})}
+	got, err := (&Target{}).fields(o, &live{}, deployment(map[string]any{"name": "CLEARED"}, map[string]any{"name": "FILLED", "value": "c"}), shown)
+	want := []deployer.FieldChange{{Path: shown.envPath("CLEARED"), Old: "a", New: `""`}, {Path: shown.envPath("FILLED"), Old: `""`, New: "c"}, {Path: shown.envPath("GONE"), Old: "b"}}
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("got  %+v, %v\nwant %+v", got, err, want)
 	}
 }
 

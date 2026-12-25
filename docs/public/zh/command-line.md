@@ -21,7 +21,7 @@ nsgo-deploy apply production
 | `releases <target>` | 列出版本，新的在前，当前版本标有 `*` |
 | `rollback <target> [release]` | 显示计划并询问，然后回到较早的版本 |
 | `logs <target>` | 打印应用的日志 |
-| `destroy <target>` | 显示计划并询问，然后删除它为应用创建的内容 |
+| `destroy <target>` | 显示计划并询问，然后删除应用。在 Fly.io 和 Railway 上，别人加到应用里的内容也会一起删掉 |
 | `targets` | 列出项目文件里的目标 |
 | `version` | 打印工具的版本 |
 

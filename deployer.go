@@ -21,7 +21,7 @@ type Target interface {
 	Plan(ctx context.Context, app App) (*Plan, error)
 	// PlanRollback returns the changes that bring back an earlier release. It uses today's secrets: a rollback never restores an old secret value.
 	PlanRollback(ctx context.Context, app, release string) (*Plan, error)
-	// PlanDestroy returns the changes that remove everything this library created for app.
+	// PlanDestroy returns the changes that remove app. A platform that keeps an app as one thing, as Fly.io and Railway do, removes what others added to it too.
 	PlanDestroy(ctx context.Context, app string) (*Plan, error)
 	// Status reports what is running now. An app that was never deployed is Absent, not an error.
 	Status(ctx context.Context, app string) (Status, error)
@@ -137,6 +137,8 @@ type Status struct {
 	Wanted   int
 	URLs     []string
 	Problems []string // the platform's own words
+	// NewerFailed says that a release newer than Release failed and Release still serves. State and Problems are then about the newer one.
+	NewerFailed bool
 }
 
 // Release is one running configuration. Scaling or a route change does not make a new one.

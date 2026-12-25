@@ -26,7 +26,7 @@ Commands:
   releases   list releases, newest first
   rollback   go back to an earlier release: nsgo-deploy rollback <target> [release]
   logs       print logs; -follow keeps going
-  destroy    remove everything this tool created for the app
+  destroy    remove the app; on Fly.io and Railway also what others added to it
   targets    list the targets in the project file
   version    print the version of this tool
 
@@ -65,9 +65,11 @@ type command struct {
 	err  io.Writer
 	tty  bool // in is a person who can answer a question
 	load func(file string) (targets, error)
+
+	hidden *redact.Redactor // the values of the app's secrets, set once a target is open
 }
 
-func (c command) run(ctx context.Context, args []string) error {
+func (c command) run(ctx context.Context, args []string) (err error) {
 	flags := flag.NewFlagSet("nsgo-deploy", flag.ContinueOnError)
 	flags.SetOutput(c.err)
 	var (
@@ -148,6 +150,15 @@ func (c command) run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	// Fly gives no secret value back and Railway no sealed one, so their targets cannot mask what the app prints, and a failed deploy quotes its last lines. The values set here are known.
+	var secrets []string
+	for _, s := range app.Secrets {
+		if v, ok := s.Reveal(); ok {
+			secrets = append(secrets, v)
+		}
+	}
+	c.hidden = redact.New(secrets...)
+	defer func() { err = c.hidden.Error(err) }()
 	destination := p.Destination(pos[0], target)
 	if *image != "" {
 		app.Image = *image
@@ -186,19 +197,11 @@ func (c command) run(ctx context.Context, args []string) error {
 		if *since > 0 {
 			opts.Since = time.Now().Add(-*since)
 		}
-		// Fly gives no secret value back, so its target cannot mask what the app prints. The values set here are known.
-		var secrets []string
-		for _, s := range app.Secrets {
-			if v, ok := s.Reveal(); ok {
-				secrets = append(secrets, v)
-			}
-		}
-		masked := redact.New(secrets...)
 		for line, err := range target.Logs(ctx, app.Name, opts) {
 			if err != nil {
 				return err
 			}
-			c.println(line.Instance, printable.LogLine(masked.String(line.Text)))
+			c.println(line.Instance, printable.LogLine(c.hidden.String(line.Text)))
 		}
 		return nil
 	}
@@ -217,7 +220,7 @@ func lastHealthy(ctx context.Context, target deployer.Target, app string) (strin
 		if err != nil {
 			return "", err
 		}
-		if status.State == deployer.Failing {
+		if status.NewerFailed {
 			from = current
 		}
 	}
@@ -237,7 +240,7 @@ func (c command) println(parts ...string) {
 func (c command) show(plan *deployer.Plan, destination string) {
 	c.println("target:", destination)
 	for _, w := range plan.Warnings {
-		c.println("warning:", w)
+		c.println("warning:", c.hidden.String(w))
 	}
 	if plan.Empty() {
 		fmt.Fprintln(c.out, "Nothing to change.")
@@ -297,7 +300,7 @@ func (c command) apply(ctx context.Context, plan *deployer.Plan, err error, dest
 			e.Message = "undone: " + string(change.Action) + " " + change.Resource
 		}
 		if e.Message != "" {
-			c.println(e.Message)
+			c.println(c.hidden.String(e.Message))
 		}
 	})
 	switch {
@@ -328,7 +331,7 @@ func (c command) status(ctx context.Context, target deployer.Target, app string)
 		c.println("url     ", u)
 	}
 	for _, p := range s.Problems {
-		c.println("problem ", p)
+		c.println("problem ", c.hidden.String(p))
 	}
 	return nil
 }

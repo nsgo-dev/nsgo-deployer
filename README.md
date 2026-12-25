@@ -44,9 +44,9 @@
 | **Kubernetes** | A Deployment, a Service if the app has a port, a Secret if it has secrets | The whole Pod template, from the ReplicaSets | A kubeconfig and an existing namespace |
 | **Fly.io** | One app with a Machine per replica, in one region; public addresses if asked | The whole Machine config, from the Machines' versions | A login or a token |
 | **Railway** | One service in an existing project and environment; a Railway domain if asked | The image only | A login or a token |
-| **Docker server** | Containers behind a shared [kamal-proxy](https://github.com/basecamp/kamal-proxy), with Let's Encrypt certificates for the domains you list | Image, variables, port and health path, for up to five earlier releases | Linux with Docker 25 or newer, SSH as root or a user who may use Docker, and ports 80 and 443 free |
+| **Docker server** | Containers behind a shared [kamal-proxy](https://github.com/basecamp/kamal-proxy), with Let's Encrypt certificates for the domains you list | Image, variables, port and health path, for up to five earlier releases | Linux with Docker 25 or newer, SSH as root or a user who may use Docker, an SSH server that allows forwarding (`AllowTcpForwarding yes` or `local`; Alpine Linux turns it off), and ports 80 and 443 free |
 
-A rollback never brings back an old secret value: it uses today's. Removing an app from Fly.io or Railway removes all of it, with the secrets and variables others added, and on Railway its domains.
+A rollback never brings back an old secret value: it uses today's. Removing an app from Fly.io or Railway also removes the secrets and variables others added, and on Railway its domains. It stops if the app has a volume or, on Fly.io, a certificate for a custom domain.
 
 ## Install
 

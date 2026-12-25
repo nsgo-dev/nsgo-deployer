@@ -31,7 +31,7 @@ func (t *Target) Status(ctx context.Context, app string) (deployer.Status, error
 	if shown.ID == "" {
 		shown = latest
 	}
-	s := deployer.Status{Release: shown.ID, Image: cmp.Or(shown.image(), imageOf(l.svc))}
+	s := deployer.Status{Release: shown.ID, Image: cmp.Or(shown.image(), imageOf(l.svc)), NewerFailed: latest.failed() && serving.ID != ""}
 	var regions []string
 	s.Wanted, regions = l.svc.Deploy.replicas()
 	s.Ready = t.running(serving, regions)

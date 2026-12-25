@@ -9,6 +9,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/internal/printable"
+	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 	"github.com/nsgo-dev/nsgo/ui"
@@ -33,11 +34,12 @@ type tail struct {
 	mu      sync.Mutex
 	pending []deployer.LogLine
 	posted  bool
+	hidden  *redact.Redactor
 }
 
 // add keeps line for the next take, and reports whether the caller has to ask for one.
 func (t *tail) add(line deployer.LogLine) bool {
-	line.Instance, line.Text = printable.Text(line.Instance, ""), printable.LogLine(line.Text)
+	line.Instance, line.Text = printable.Text(line.Instance, ""), printable.LogLine(t.hidden.String(line.Text))
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.pending = append(t.pending, line)
@@ -76,6 +78,8 @@ func (l logs) Render(cx *core.Scope) core.Node {
 	kept := core.NewSignalFunc(cx, lines{}, nil)
 	reading := core.NewSignal(cx, true)
 	broke := core.NewSignal(cx, "")
+	state := core.NewMemo(cx, func() string { s, _ := l.m.status.Get(); return s.Release + " " + string(s.State) })
+	before := "" // the state when the stream was started
 
 	// Each run of the effect cancels the stream of the one before, and leaving the logs cancels the last.
 	cx.Effect(func() {
@@ -84,15 +88,22 @@ func (l logs) Render(cx *core.Scope) core.Node {
 			opts.Since = cx.WallTime().Add(-d)
 		}
 		restart.Get()
+		before = state.GetUntracked()
 		kept.Set(lines{})
 		broke.Set("")
 		reading.Set(true)
 		l.read(cx, cx.Context(), opts, func(more []deployer.LogLine) {
 			kept.Update(func(k lines) lines { return k.with(more) })
 		}, func(err error) {
-			broke.Set(errorText(err))
+			broke.Set(l.m.errorText(err))
 			reading.Set(false)
 		})
+	})
+	// A stream ends without an error when nothing runs. What is deployed later is followed too.
+	cx.Effect(func() {
+		if now := state.Get(); follow.Get() && !reading.Get() && broke.Get() == "" && now != before {
+			restart.Update(func(n int) int { return n + 1 })
+		}
 	})
 
 	at := func(i int) deployer.LogLine {
@@ -172,7 +183,7 @@ func (v *view) read(cx *core.Scope, ctx context.Context, opts deployer.LogOption
 	}
 	m := v.m
 	go func() {
-		var t tail
+		t := tail{hidden: m.hidden}
 		var failed error
 		for line, err := range m.target.Logs(ctx, m.app.Name, opts) {
 			if err != nil {
