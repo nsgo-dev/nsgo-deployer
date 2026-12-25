@@ -128,6 +128,17 @@ func (l *live) releases() []release {
 	return append([]release{cur[0].rel}, cur[0].history...)
 }
 
+// leftovers returns the releases of containers that a deploy left behind when it broke off. No history mentions them.
+func (l *live) leftovers() []release {
+	var out []release
+	for _, r := range l.replicas {
+		if r.rev != l.cur {
+			out = append(out, r.rel)
+		}
+	}
+	return out
+}
+
 func (l *live) nextRevision() int {
 	n := l.fence
 	for _, r := range l.replicas {

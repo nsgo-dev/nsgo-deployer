@@ -206,8 +206,8 @@ func (t *Target) plan(ctx context.Context, h *host, l *live, app deployer.App, p
 		if err := b.newRelease(ctx, want, values, count, fields); err != nil {
 			return nil, err
 		}
-	} else {
-		b.sameRelease(count)
+	} else if err := b.sameRelease(ctx, count); err != nil {
+		return nil, err
 	}
 	return b.plan(), nil
 }
@@ -242,11 +242,11 @@ func (b *builder) newRelease(ctx context.Context, want release, values map[strin
 		}
 	}
 	b.finish(final, &want, rev, b.l.replicas, nil)
-	return b.images(ctx, past[len(history):], append(slices.Clone(history), want))
+	return b.images(ctx, append(past[len(history):], b.l.leftovers()...), append(slices.Clone(history), want))
 }
 
 // sameRelease brings the number of containers, their state and the route in order.
-func (b *builder) sameRelease(count int) {
+func (b *builder) sameRelease(ctx context.Context, count int) error {
 	var (
 		cur      = b.l.current()
 		rel      = cur[0].rel
@@ -289,6 +289,7 @@ func (b *builder) sameRelease(count int) {
 	}
 	// The proxy may have been switched to a later release whose containers are gone. The route has to keep up with that revision, or the proxy would refuse this one as too old for ever.
 	b.finish(final, &rel, max(b.l.cur, b.l.fence), obsolete, park)
+	return b.images(ctx, b.l.leftovers(), b.l.releases())
 }
 
 // finish adds what follows once the containers exist: wait until they are healthy, move the traffic, and only then stop and remove what is no longer needed.
@@ -322,14 +323,15 @@ func (b *builder) remove(replicas []replica) {
 	}
 }
 
-// images removes the images of releases that can no longer be rolled back to. Without this every deploy would leave one on the disk for good. We pull by digest, so an image with a tag came to the server in another way and stays, and so does one that somebody else uses. When the last two apps that use an image go at the same moment, each still sees the other and the image stays; docker image prune removes it.
+// images removes the images of old releases that can no longer be rolled back to, or that never became current. Without this every deploy would leave one on the disk for good. We pull by digest, so an image with a tag came to the server in another way and stays, and so does one that somebody else uses. When the last two apps that use an image go at the same moment, each still sees the other and the image stays; docker image prune removes it.
 func (b *builder) images(ctx context.Context, old, inUse []release) error {
 	seen := maps.Clone(b.l.imagesInUse)
 	for _, rel := range inUse {
 		seen[rel.ImageID] = true
 	}
 	for _, rel := range old {
-		if seen[rel.ImageID] {
+		// An image that is still to be pulled has no ID yet, only a digest.
+		if seen[rel.ImageID] || slices.ContainsFunc(inUse, func(u release) bool { return u.imageKey() == rel.imageKey() }) {
 			continue
 		}
 		seen[rel.ImageID] = true

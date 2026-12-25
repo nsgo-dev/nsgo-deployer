@@ -47,3 +47,39 @@ func TestRebuiltLocalImage(t *testing.T) {
 		t.Errorf("without the registry it plans %s", resources(p))
 	}
 }
+
+func TestImageOfAnInterruptedDeploy(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		next string
+		left bool // whether the image of the interrupted deploy stays
+	}{
+		"another release":     {"c", false},
+		"the current release": {"a", false},
+		"the same release":    {"b", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f, target := newFake(t)
+			f.push("a", "b", "c")
+			deployed(t, target, worker("a", 1))
+			interrupted(t, target, worker("b", 1))
+			if !f.has("b") {
+				t.Fatal("the image was not pulled")
+			}
+			p := planned(t, target, worker(c.next, 1))
+			if got := strings.Contains(resources(p), "delete Image/app:b"); got == c.left {
+				t.Errorf("the plan is %s", resources(p))
+			}
+			if err := p.Apply(t.Context(), nil); err != nil {
+				t.Fatal(err)
+			}
+			if a, next, b := f.has("a"), f.has(c.next), f.has("b"); !a || !next || b != c.left {
+				t.Errorf("the server has the image of a: %v, of %s: %v, of b: %v", a, c.next, next, b)
+			}
+			if p := planned(t, target, worker(c.next, 1)); !p.Empty() {
+				t.Errorf("then plans %s", resources(p))
+			}
+		})
+	}
+}
