@@ -1,0 +1,116 @@
+---
+title: 项目文件
+description: nsgo-deployer.yaml 里各平台共用的全部设置：应用、变量和密钥、目标，以及私有镜像。
+group: 使用 NSGo Deployer
+order: 4
+---
+
+`nsgo-deployer.yaml` 描述一个应用和它要部署到的地方。请把它提交到仓库：文件里只有密钥的名字，没有值。
+
+```yaml
+app:
+  name: web
+  image: ghcr.io/acme/web:2.9.0
+  port: 8080
+  healthPath: /healthz
+  env:
+    LOG_LEVEL: info
+  secrets: [DATABASE_URL]
+
+targets:
+  production:
+    fly: {org: acme, region: nrt, public: true}
+    replicas: 3
+  staging:
+    k8s: {context: staging, namespace: web}
+    env: {LOG_LEVEL: debug}
+  office:
+    dockerhost: {host: box.example.com, user: deploy, domains: [web.example.com]}
+```
+
+不认识的键会报错，所以打错字不会让某个设置悄悄失效。
+
+## app
+
+| 键 | 含义 |
+| --- | --- |
+| `name` | 必填。1 到 40 个小写字母、数字和连字符，以字母开头，不能以连字符结尾 |
+| `image` | 必填。容器镜像；最好写摘要（digest），因为标签指向的镜像会变 |
+| `port` | 应用监听的端口，也会通过 `PORT` 传给应用。后台任务不用写 |
+| `healthPath` | 一个 HTTP 路径，它返回成功后，版本才算[健康](#健康检查)。需要 `port` |
+| `env` | [普通变量](#变量)。能查看部署的人都能看到它们 |
+| `secrets` | [密钥](#密钥)的名字 |
+| `replicas` | 运行几个副本。不写时保持当前数量，首次为 1。0 表示停止应用，Railway 不支持 |
+
+## targets
+
+从你自取的名字到一个平台及其设置的映射：
+
+| 键 | 设置 |
+| --- | --- |
+| `k8s` | [Kubernetes](kubernetes.md#设置) |
+| `fly` | [Fly.io](fly.md#设置) |
+| `railway` | [Railway](railway.md#设置) |
+| `dockerhost` | [Docker 服务器](docker-server.md#设置) |
+
+目标里还可以写 `env`，它会并入应用的变量，同名时以目标的为准；也可以写 `replicas`，它会取代应用的副本数。
+
+## 变量
+
+如果 YAML 不会把某个名字或值当作文本，就要加引号，否则会报错。
+
+```yaml
+env:
+  VERSION: "1.10"
+  MODE: "0022"
+  FEATURE: "yes"
+  EMPTY: ""
+  "N": "1"
+```
+
+从文件里去掉的变量，下次部署时会被删除。别人在平台上设置的变量会保留。
+
+## 密钥
+
+文件里只列名字，`nsgo-deploy` 从同名的环境变量读取值：
+
+```sh
+export DATABASE_URL=...
+nsgo-deploy apply production
+```
+
+- 没有设置的密钥沿用平台上已有的值，所以首次部署要全部设置。
+- 设置了但为空会报错。
+- 计划里从不显示值，只显示 `[secret]`。
+- [桌面应用](desktop-app.md#连接目标)不读环境变量，而是让你填写这些值。
+
+部署后的密钥在各平台上谁能读到，见 [SECURITY.md](../../../SECURITY.md)（英文）。
+
+## 健康检查
+
+新版本健康后部署才算完成，没能达到则失败。
+
+| | 有 `healthPath` | 没有 |
+| --- | --- | --- |
+| Kubernetes | 对该路径的就绪探针 | 持续运行 10 秒 |
+| Fly.io | 对该路径的健康检查 | 持续运行 10 秒 |
+| Railway | Railway 对该路径的健康检查 | 持续运行 75 秒 |
+| Docker 服务器 | 该路径返回 200 到 299 | 持续运行 5 秒；有 `port` 时，`GET /` 还要返回 200 到 299 |
+
+## 私有镜像
+
+| 平台 | 登录信息从哪里来 |
+| --- | --- |
+| Kubernetes | [`pullSecret`](kubernetes.md#设置) 指定你在集群里建好的 Secret |
+| Railway | [`registryUser`](railway.md#设置)，密码来自环境变量 |
+| Docker 服务器 | [`registry`](docker-server.md#设置)，密码来自环境变量 |
+| Fly.io | 不支持登录，所以其他仓库里的镜像必须是公开的 |
+
+对 Railway 和 Docker 服务器，`nsgo-deploy` 读取两个变量：
+
+| 变量 | 值 |
+| --- | --- |
+| `REGISTRY_PASSWORD` | 密码或令牌 |
+| `REGISTRY_SERVER` | 密码所属的镜像仓库，例如 `ghcr.io`。没有设置时是 Docker Hub |
+
+密码不会发给你指定之外的镜像仓库。它会经过 Docker 服务器，所以在那里还要把 `DEPLOY_SSH_HOST` 设为目标的 `host`。桌面应用会让你填写密码。

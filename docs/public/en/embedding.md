@@ -1,0 +1,72 @@
+---
+title: Embed deployview
+description: Show an app's status, plans, releases and logs in your own NSGo app with one model and one panel.
+group: Go library
+order: 13
+---
+
+`deployview` is the main area of the [desktop app](desktop-app.md) as an NSGo view: what runs, the plan, its progress, the releases and the logs. Bind a model to a target and an app, then place the panel:
+
+```go
+package main
+
+import (
+	"log"
+	"os"
+
+	"github.com/nsgo-dev/nsgo"
+	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/deployview"
+	"github.com/nsgo-dev/nsgo-deployer/platform/fly"
+	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/ui"
+)
+
+func main() {
+	target, err := fly.New(fly.Config{Token: deployer.NewSecret(os.Getenv("FLY_API_TOKEN")), Org: "acme", Region: "nrt"})
+	if err != nil {
+		log.Fatal(err)
+	}
+	app := deployer.App{Name: "web", Image: "ghcr.io/acme/web:2.9.0", Port: 8080, HealthPath: "/healthz"}
+
+	nsgo.Run(func(cx *core.Scope) core.Node {
+		model := deployview.Bind(cx, target, app)
+		model.Destination = "Fly.io organization acme, region nrt" // shown beside the button that applies a plan
+		return core.View{Style: ui.FillRest.Merge(core.Style{Background: core.ColorBackground}), Children: []core.Node{
+			deployview.Panel{Model: model},
+		}}
+	}, nsgo.WindowSize(840, 620))
+}
+```
+
+The panel fills its container and follows your theme. The module picks the version of [NSGo](https://github.com/nsgo-dev/nsgo) it needs.
+
+## Try the example
+
+[`examples/embed`](../../../examples/embed/main.go) runs without an account, on a target in memory:
+
+```sh
+git clone https://github.com/nsgo-dev/nsgo-deployer
+cd nsgo-deployer
+go run ./examples/embed
+```
+
+That target is internal to this module; yours comes from a [platform package](library.md#pick-a-platform).
+
+## Keep a deploy running
+
+When the scope you bind in ends, so does every call to the target, a running apply included. That can leave a deploy half made. If the user can move between apps, bind in a scope that outlives the panel.
+
+| Method of `Model` | Use |
+| --- | --- |
+| `Applying()` | Whether a plan is being applied, for example to ask before quitting |
+| `State()` | The app's state as last read, and false before the first answer |
+| `Refresh()` | Read the status and the releases again |
+
+## Show the state in a list
+
+`deployview.Dot{Model: model}` is the app's state as a small colored mark, for a list of apps beside the panel.
+
+## Languages
+
+The words are in English and Simplified Chinese, and follow your app's language. For another language, add the messages to your app's own catalog under the key `github.com/nsgo-dev/nsgo-deployer/deployview/locales`.

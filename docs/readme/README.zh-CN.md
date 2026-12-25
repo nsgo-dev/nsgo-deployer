@@ -46,25 +46,25 @@
 | **Railway** | 在已有的项目和环境里建一个服务；需要时生成 Railway 域名 | 只有镜像 | 登录或令牌 |
 | **Docker 服务器** | 若干容器，前面是共用的 [kamal-proxy](https://github.com/basecamp/kamal-proxy)，为你列出的域名申请 Let's Encrypt 证书 | 镜像、变量、端口和健康检查路径，最多往前五个版本 | 装有 Docker 25 或更新版本的 Linux；以 root 或有权使用 Docker 的用户通过 SSH 登录；80 和 443 端口空闲 |
 
-回滚不会恢复旧的密钥值，用的始终是当前的值。从 Fly.io 或 Railway 删除应用会删掉它的全部内容，包括别人加上的密钥、变量和域名。
+回滚不会恢复旧的密钥值，用的始终是当前的值。从 Fly.io 或 Railway 删除应用会删掉它的全部内容，包括别人加上的密钥和变量，在 Railway 上还包括域名。
 
 ## 安装
 
-从[最新版本](https://github.com/nsgo-dev/nsgo-deployer/releases/latest)下载桌面应用或命令行工具，下面文件名里的 `<arch>` 是 `arm64` 或 `amd64`，校验和在 `SHA256SUMS.txt` 里。
-
-| 平台 | 桌面应用 | 命令行工具 |
-| --- | --- | --- |
-| macOS | 磁盘映像（arm64、x64） | `nsgo-deploy_darwin_<arch>.tar.gz` |
-| Windows | 安装程序（x64、arm64） | `nsgo-deploy_windows_<arch>.zip` |
-| Linux | AppImage、Debian 和 Arch 软件包（x64、arm64） | `nsgo-deploy_linux_<arch>.tar.gz` |
-
-Windows 安装程序还没有签名，SmartScreen 会弹出警告。在 Linux 上，桌面应用需要 GTK 4.14 或更新版本、Pango 和 Cairo。
-
-命令行工具也可以直接用 Go 安装：
+目前还没有发布任何版本。用 Go 1.27.5 或更新版本可以从 main 分支安装命令行工具：
 
 ```sh
 go install github.com/nsgo-dev/nsgo-deployer/cmd/nsgo-deploy@latest
 ```
+
+也可以从源码运行桌面应用：
+
+```sh
+git clone https://github.com/nsgo-dev/nsgo-deployer
+cd nsgo-deployer
+go run ./apps/deployer
+```
+
+桌面应用在 Linux 上的要求和首个版本的安装包见[安装](../public/zh/install.md)。
 
 ## 快速开始
 
@@ -98,26 +98,11 @@ nsgo-deploy logs production -follow
 nsgo-deploy rollback production  # 回到当前版本之前的健康版本，也可以指定版本
 ```
 
-其余命令是 `status`、`releases`、`destroy`、`targets` 和 `version`。CI 里没有人确认，`apply` 要加 `-yes`；`-image` 可以指定刚构建好的镜像。文件的全部设置见[单独的说明（英文）](../project-file.md)。
+其余命令是 `status`、`releases`、`destroy`、`targets` 和 `version`。CI 里没有人确认，`apply` 要加 `-yes`；`-image` 可以指定刚构建好的镜像。全部设置见[项目文件](../public/zh/project-file.md)，全部命令和参数见[命令行与 CI](../public/zh/command-line.md)。
 
-### 登录
+各平台的登录方式和设置在它们自己的页面：[Kubernetes](../public/zh/kubernetes.md)、[Fly.io](../public/zh/fly.md)、[Railway](../public/zh/railway.md)、[Docker 服务器](../public/zh/docker-server.md)。[桌面应用](../public/zh/desktop-app.md)打开的是同样的项目文件，也可以用表单新建一个。
 
-| 目标 | 凭据，按尝试的先后顺序 |
-| --- | --- |
-| Kubernetes | `KUBECONFIG`；没有设置时用默认的 kubeconfig。两者都没有时，用它所在的集群，前提是目标没写 `context` |
-| Fly.io | `FLY_API_TOKEN`，然后是 `fly` 命令行工具的登录 |
-| Railway | `RAILWAY_TOKEN`（单个项目）、`RAILWAY_API_TOKEN`（整个账户），然后是 `railway` 命令行工具的登录 |
-| Docker 服务器 | `DEPLOY_SSH_KEY_FILE`，私钥加密时再加 `DEPLOY_SSH_KEY_PASSPHRASE`；然后是 `DEPLOY_SSH_PASSWORD`，同时要把 `DEPLOY_SSH_HOST` 设为目标的 `host`。不使用 SSH agent 和 `~/.ssh` |
-
-文件里还没有 Docker 服务器的公钥时，连接会停下来，并打印指纹和公钥。核对指纹后，把公钥写进该目标的 `dockerhost`，键名是 `hostKey`。
-
-私有镜像还需要[镜像仓库的登录（英文）](../project-file.md#private-images)。
-
-### 使用桌面应用
-
-它打开的是同样的项目文件，也可以用表单新建一个。Fly.io 和 Railway 可以在浏览器里登录，可以直接用它们的命令行工具已有的登录，也可以用令牌。这些凭据保存在系统的密钥存储里。桌面应用不读环境变量：首次部署前，请在“连接”里填写应用自己的 `secrets` 的值，它们在退出后就会丢弃。
-
-没有账户也想看看的话，先克隆仓库，运行 `go run -tags demo ./apps/deployer`，再在一个空文件夹里新建项目。不管填什么，它都会显示虚构的目标，并部署到内存里。
+全部文档从[介绍](../public/zh/index.md)开始。
 
 ## 作为库使用
 
@@ -146,7 +131,7 @@ for _, c := range plan.Changes {
 return plan.Apply(ctx, func(e deployer.Event) { fmt.Println(e.Message) })
 ```
 
-`platform/k8s`、`platform/railway` 和 `platform/dockerhost` 的目标都实现了同一个 `deployer.Target` 接口，它还有 `Status`、`Releases`、`Logs`、`PlanRollback` 和 `PlanDestroy`。你的程序只会链接它导入的平台，不会带上界面。`project` 包负责读取 `nsgo-deployer.yaml` 并打开其中的目标。
+`platform/k8s`、`platform/railway` 和 `platform/dockerhost` 的目标都实现了同一个 `deployer.Target` 接口，它还有 `Status`、`Releases`、`Logs`、`PlanRollback` 和 `PlanDestroy`。你的程序只会链接它导入的平台，不会带上界面。`project` 包负责读取 `nsgo-deployer.yaml` 并打开其中的目标。完整的程序、回滚和错误处理见 [Go 库](../public/zh/library.md)。
 
 ## 嵌进你自己的应用
 
@@ -159,16 +144,11 @@ model.Destination = "Fly.io organization acme, region nrt" // 显示在执行计
 deployview.Panel{Model: model}
 ```
 
-[`examples/embed`](../../examples/embed/main.go) 是一个完整的示例应用，用 `go run ./examples/embed` 运行。它的目标在内存里，只供本模块内部使用；你的应用请用平台包里的目标。
+[`examples/embed`](../../examples/embed/main.go) 是一个完整的示例应用，用 `go run ./examples/embed` 运行。它的目标在内存里，只供本模块内部使用；你的应用请用平台包里的目标。其余内容见[嵌入 deployview](../public/zh/embedding.md)。
 
-## 它不做的事
+## 限制
 
-- 不构建镜像。请先推送镜像，最好用摘要（digest）指定：除了 Docker 服务器，标签指向的镜像变了不会被当作变更。
-- 不会自动回滚。没能变健康的版本会报告为失败。在 Docker 服务器上，它会被移除，旧版本继续服务。在其他平台上，它会留在那里，直到你回滚或重新部署；只有一台 Fly.io Machine 的应用在此期间不可用。
-- 在 Kubernetes 上不创建 Ingress，也不签发证书。
-- 在 Fly.io 上不能提供镜像仓库的登录，所以部署不了其他仓库里的私有镜像。
-- 不创建存储卷：写在容器里的文件，下次发布后就没有了。
-- 在 Railway 上用到了一个被 Railway 标为实验性的 API。
+它不构建镜像，不会自动回滚，也不创建存储卷。其余限制，以及版本失败时继续运行的是什么，见[限制](../public/zh/limits.md)。
 
 ## 开发
 

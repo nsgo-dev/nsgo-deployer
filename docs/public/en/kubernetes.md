@@ -1,0 +1,81 @@
+---
+title: Kubernetes
+description: Deploy to a namespace of a cluster, with the kubeconfig you have, as one Deployment, one Service and one Secret.
+group: Platforms
+order: 8
+---
+
+```yaml
+targets:
+  staging:
+    k8s: {context: staging, namespace: web}
+```
+
+The namespace must exist. The app becomes a Deployment with the app's name, a Service of the same name if it has a `port`, and a Secret if it has `secrets`.
+
+## Sign in
+
+`nsgo-deploy` uses the files in `KUBECONFIG`, or the default kubeconfig when that is not set. With neither, it uses the cluster it runs in, for a target without `context`.
+
+The user or service account needs these rights in the namespace:
+
+| Resources | Rights |
+| --- | --- |
+| Deployments, Services, Secrets | Read and write |
+| ReplicaSets | Read and patch |
+| Pods, their logs, Events | Read |
+
+## Settings
+
+| Key | Meaning |
+| --- | --- |
+| `context` | The kubeconfig context; the current one when left out |
+| `namespace` | Must exist; the context's when left out |
+| `cpu` | CPU request, such as `250m`. No limit is set |
+| `memory` | Memory request and limit, such as `256Mi` |
+| `pullSecret` | An existing image pull Secret, for a private image |
+| `deploymentPatch` | A strategic merge patch for the Deployment, for [everything else](#change-anything-else) |
+
+Leave `replicas` out of the project file if an autoscaler sets it: the current count is kept.
+
+## Reach the app
+
+Inside the cluster, the Service answers on the app's `port`. From your computer, forward it:
+
+```sh
+kubectl port-forward -n web service/web 8080:8080
+```
+
+For a public address, add an Ingress or a Gateway route to that Service yourself.
+
+## Change anything else
+
+`deploymentPatch` is merged into the Deployment. Containers are matched by name, and the app's container has the app's name:
+
+```yaml
+k8s:
+  namespace: web
+  deploymentPatch:
+    spec:
+      revisionHistoryLimit: 20
+      template:
+        spec:
+          serviceAccountName: web
+          containers:
+            - name: web
+              livenessProbe: {httpGet: {path: /healthz, port: 8080}}
+```
+
+It cannot change the image, the app's variables or the replica count. A plan shows the values a patch sets as `[secret]`.
+
+## Roll back
+
+A rollback brings back the whole Pod template of an earlier release: image, variables, port, health check and the rest. Secrets keep today's values, and the replica count stays.
+
+The releases are the Deployment's ReplicaSets, and Kubernetes keeps ten old ones unless the patch sets `revisionHistoryLimit`. A release that needs a secret you have removed since cannot be restored.
+
+## What it leaves alone
+
+- Fields that others set on the same objects stay, such as annotations added with `kubectl`.
+- A Deployment or Service of the same name that something else created is refused, and so is one that Argo CD or Flux manages.
+- `destroy` deletes the Deployment, the Service and the app's Secrets. The namespace stays.

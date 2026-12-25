@@ -1,0 +1,94 @@
+---
+title: 命令行与 CI
+description: nsgo-deploy 的命令、参数和退出码，以及怎样在没有终端的 CI 里部署。
+group: 使用 NSGo Deployer
+order: 5
+---
+
+`nsgo-deploy` 读取当前文件夹里的 `nsgo-deployer.yaml`。大多数命令后面要写目标的名字：
+
+```sh
+nsgo-deploy apply production
+```
+
+## 命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `plan <target>` | 显示会改什么，不做任何改动 |
+| `apply <target>` | 显示计划，询问，部署并等到健康 |
+| `status <target>` | 显示正在运行什么、它的地址和问题 |
+| `releases <target>` | 列出版本，新的在前，当前版本标有 `*` |
+| `rollback <target> [release]` | 显示计划并询问，然后回到较早的版本 |
+| `logs <target>` | 打印应用的日志 |
+| `destroy <target>` | 显示计划并询问，然后删除它为应用创建的内容 |
+| `targets` | 列出项目文件里的目标 |
+| `version` | 打印工具的版本 |
+
+## 参数
+
+写在目标前面或后面都可以。
+
+| 参数 | 用于 | 含义 |
+| --- | --- | --- |
+| `-f <file>` | 全部 | 使用另一个项目文件 |
+| `-image <image>` | `plan`、`apply` | 部署这个镜像，而不是文件里的 |
+| `-yes` | `apply`、`rollback`、`destroy` | 不询问 |
+| `-follow` | `logs` | 持续打印新的日志 |
+| `-since <duration>` | `logs` | 只要这段时间内的日志，例如 `10m` |
+
+## 看懂计划
+
+```text
+update Deployment/web
+  spec.replicas: 5 -> 3  (changed outside nsgo-deploy)
+  spec.template.spec.containers[web].env[LOG_LEVEL].value: debug -> info
+```
+
+- `create`、`update` 和 `delete` 后面是资源，下面各行是字段和它的新旧值。
+- `(changed outside nsgo-deploy)` 表示这个值在上次部署后被人改过。执行计划会改回你的值。
+- `[secret]` 代替机密的值，或可能机密的值。
+- `Nothing to change.` 表示平台上已经一致。`apply` 仍会等到应用健康。
+
+## 回滚
+
+```sh
+nsgo-deploy releases production
+nsgo-deploy rollback production            # 当前版本之前最近的健康版本
+nsgo-deploy rollback production <release>  # 指定的版本
+```
+
+如果最新的版本失败了，仍由旧版本提供服务，不写版本的 `rollback` 会把那个旧版本完整恢复。密钥用的始终是当前的值。其他内容恢复多少取决于平台：[Kubernetes](kubernetes.md#回滚)、[Fly.io](fly.md#回滚)、[Railway](railway.md#回滚)、[Docker 服务器](docker-server.md#回滚)。
+
+## 从 CI 部署
+
+把平台的凭据和应用的密钥作为环境变量交给任务，再传入刚构建好的镜像：
+
+```sh
+nsgo-deploy apply production -yes -image "ghcr.io/acme/web@$DIGEST"
+```
+
+- 没有终端可以询问时，不加 `-yes`，`apply` 就不做任何改动。
+- `-image` 为空会报错，所以构建步骤失败时不会部署文件里的旧镜像。
+- `-image` 不修改文件。之后不带它的 `apply` 会部署文件里写的镜像。
+- 对 Docker 服务器，要先提交它的 [`hostKey`](docker-server.md#主机密钥)。
+- 同一个应用的两次部署同时进行时不会混在一起，其中一次会停下。请让 CI 逐个运行它们。
+
+想在发布前审阅变更，可以在拉取请求的任务里运行 `nsgo-deploy plan production`。它需要同样的凭据。
+
+## 退出码
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 已完成，包括没有任何变更的情况 |
+| 1 | 失败，或者你没有确认 |
+| 2 | 命令、参数或目标写错了 |
+
+## 中途停下时
+
+| 发生了什么 | 怎么办 |
+| --- | --- |
+| 计划生成后，线上状态变了 | 再运行一次，查看新的计划 |
+| 你中断了 `apply` 或 `destroy` | 再运行一次。已做的变更不会撤销，已经开始的发布会继续进行 |
+| 你中断了 `rollback` | 写上版本的名字再运行一次，提示信息里有这个名字 |
+| 新版本没有变健康 | 看提示信息里的原因，然后修好应用再执行，或者回滚。在那之前运行的是什么，见[限制](limits.md#失败的版本) |
