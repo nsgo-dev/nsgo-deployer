@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"time"
 )
 
@@ -102,14 +104,45 @@ func (c *callback) close() {
 	}
 }
 
-// program finds a command line tool. An app that was not started from a shell has only the system's folders in its PATH.
+// folders are where command line tools are installed that often only a shell has in its PATH. The first ones are not looked in on Windows, where any user could make them.
+func folders() []string {
+	var out []string
+	if runtime.GOOS != "windows" {
+		out = []string{"/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin", "/opt/homebrew/share/google-cloud-sdk/bin", "/usr/local/share/google-cloud-sdk/bin"}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		out = append(out, filepath.Join(home, ".local", "bin"), filepath.Join(home, "google-cloud-sdk", "bin"), filepath.Join(home, ".krew", "bin"))
+	}
+	return out
+}
+
+// ExtendPath adds the folders command line tools are installed in to the end of the process's PATH. An app that was not started from a shell has only the system's folders there, and a kubeconfig's sign-in program, and what that one starts, are looked up in it.
+func ExtendPath() error {
+	path := os.Getenv("PATH")
+	have := filepath.SplitList(path)
+	for _, dir := range folders() {
+		if slices.Contains(have, dir) {
+			continue
+		}
+		if path != "" {
+			path += string(filepath.ListSeparator)
+		}
+		path += dir
+	}
+	return os.Setenv("PATH", path)
+}
+
+// program finds a command line tool, also in the folder of its own that its installer may have made.
 func program(name string) (string, error) {
 	path, err := exec.LookPath(name)
 	if err == nil {
 		return path, nil
 	}
-	home, _ := os.UserHomeDir()
-	for _, dir := range []string{"/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin", filepath.Join(home, ".local", "bin"), filepath.Join(home, "."+name, "bin")} {
+	dirs := folders()
+	if home, homeErr := os.UserHomeDir(); homeErr == nil {
+		dirs = append(dirs, filepath.Join(home, "."+name, "bin"))
+	}
+	for _, dir := range dirs {
 		if path, lookErr := exec.LookPath(filepath.Join(dir, name)); lookErr == nil {
 			return path, nil
 		}

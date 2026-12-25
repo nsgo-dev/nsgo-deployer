@@ -321,14 +321,14 @@ func TestAskedAgainWhenTheContextMoves(t *testing.T) {
 	if !shows(app, toStaging) || shows(app, toProduction) {
 		t.Error("a plan for staging no longer says so")
 	}
-	app.ChooseMenu("File", "Reload")
+	app.Key(reloadKey)
 	waitText(t, app, "This target now deploys somewhere else", toProduction)
 	if _, n := f.last(); n != 2 {
 		t.Fatal("connected to production without asking")
 	}
 	// Reading everything once more is not an answer.
 	before := resolves.Load()
-	app.ChooseMenu("File", "Reload")
+	app.Key(reloadKey)
 	app.WaitUntil(wait, func() bool { return resolves.Load() > before })
 	waitText(t, app, "This target now deploys somewhere else", toProduction)
 	app.Press("id:save-connection")

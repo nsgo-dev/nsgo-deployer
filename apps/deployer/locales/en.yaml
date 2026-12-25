@@ -85,7 +85,7 @@ choose: "Choose…"
 clear:
   message: "Remove"
   description: Deletes a credential from the secret store.
-noSecretStore: "This computer has no secret store. Credentials are kept until you quit."
+noSecretStore: "Some credentials cannot be saved on this computer. They are kept until you quit."
 storeFailed: "The secret store did not answer"
 helperTitle: "Allow this program to run?"
 helperDetail: "The kubeconfig signs in with a program. It runs with your user's rights."

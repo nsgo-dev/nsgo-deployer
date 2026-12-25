@@ -32,7 +32,7 @@ Select a target. The app connects, or asks first if it has no credentials for it
 - For a Docker server, compare the fingerprint with the one on the server itself before you accept it.
 - If a kubeconfig signs in with a program, the app shows the command and asks before it runs it.
 
-The credentials stay in the keychain on macOS, the Credential Manager on Windows and the Secret Service on Linux. The app's own secrets are only in memory and gone when you quit.
+The credentials stay in the keychain on macOS, the Credential Manager on Windows and the Secret Service on Linux. One that cannot be saved there, such as a long private key on Windows, is kept until you quit, and the app says so. The app's own secrets are only in memory and gone when you quit.
 
 ## Deploy
 

@@ -153,6 +153,7 @@ func (s *session) open(path string) {
 		}
 	}
 	cx, store := s.cx, a.secrets
+	holding := a.holding() // the store has refused a credential already, so that it does not answer keeps nobody from the ones in memory
 	go func() {
 		saved := tools
 		for account := range with.Secrets {
@@ -162,7 +163,7 @@ func (s *session) open(path string) {
 		for _, n := range look {
 			value, ok, err := store.Get(n.Account)
 			switch {
-			case errors.Is(err, core.ErrSecretsUnavailable):
+			case errors.Is(err, core.ErrSecretsUnavailable), err != nil && holding:
 				noStore = true
 			case err != nil:
 				cx.Post(func() { s.show(sessionView{phase: broken, err: storeError{err}}) })
@@ -173,7 +174,7 @@ func (s *session) open(path string) {
 				saved[n.Account] = true
 			}
 		}
-		cx.Post(func() { a.noStore.Set(noStore) })
+		cx.Post(func() { a.noStore.Set(noStore || a.holding()) })
 		with.SignIn = signIn(s.target.Needs, chosen, saved)
 		if moved || lacks(s.target.Needs, func(n need) bool { return saved[n.Account] }) {
 			cx.Post(func() {
@@ -234,7 +235,7 @@ func (s *session) ask() {
 			if !n.stored() || memory[n.Account] {
 				continue
 			}
-			// A store that does not answer reads as nothing saved; saving then says why.
+			// A store that does not answer reads as nothing saved.
 			if _, ok, err := store.Get(n.Account); err == nil && ok {
 				memory[n.Account] = true
 			}
@@ -367,16 +368,17 @@ func (s *session) save(to string, typed map[string]string, kubeconfig, signIn st
 	}
 	go func() {
 		for n, v := range values {
-			switch err := store.Set(n.Account, v); {
-			case err == nil:
-				// One held since the store was away would win over the one just saved.
-				a.cx.Post(func() { delete(a.memory, s.memoryKey(to, n)) })
-			case errors.Is(err, core.ErrSecretsUnavailable):
-				a.cx.Post(func() { a.memory[s.memoryKey(to, n)] = deployer.NewSecret(v) })
-			default:
-				cx.Post(func() { s.show(sessionView{phase: broken, err: storeError{err}}) })
-				return
-			}
+			err := store.Set(n.Account, v)
+			a.cx.Post(func() {
+				if err == nil {
+					// One held since the store was away would win over the one just saved.
+					delete(a.memory, s.memoryKey(to, n))
+					return
+				}
+				// Whatever the reason, such as a key too long for the store, what the user supplied is good until the app quits.
+				a.memory[s.memoryKey(to, n)] = deployer.NewSecret(v)
+				a.refused()
+			})
 		}
 		cx.Post(s.connect)
 	}()

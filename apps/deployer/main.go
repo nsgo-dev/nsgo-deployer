@@ -5,9 +5,12 @@ import (
 	"github.com/nsgo-dev/nsgo"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/desktop"
+
+	"github.com/nsgo-dev/nsgo-deployer/internal/login"
 )
 
 func main() {
+	_ = login.ExtendPath() // without it only the programs that sign in to a cluster are not found, which is said then
 	nsgo.Run(func(cx *core.Scope) { run(cx, platforms(), openStore(cx)) }, nsgo.WindowSize(1040, 700), nsgo.WindowConstraints(core.WindowConstraints{MinWidth: 720, MinHeight: 480}))
 }
 
@@ -25,10 +28,19 @@ func run(cx *core.Scope, b backend, secrets secretStore) {
 	})
 	cx.Effect(func() { desktop.SetApplicationMenu(cx, a.menu()) })
 	frame := core.NewPersisted(cx, "window.frame", core.WindowFrame{}, core.PersistOptions{})
+	maximized := core.NewPersisted(cx, "window.maximized", false, core.PersistOptions{})
 	desktop.SetMainWindowFrame(cx, frame.GetUntracked())
+	desktop.SetMainWindowMaximized(cx, maximized.GetUntracked())
 	nsgo.SetMainView(cx, func(cx *core.Scope) core.Node {
 		cx.Effect(func() {
-			if f := desktop.Frame(cx); f.Width > 0 {
+			// Neither state says how the window is otherwise.
+			if desktop.FullScreen(cx) || desktop.Minimized(cx) {
+				return
+			}
+			on := desktop.Maximized(cx)
+			_ = maximized.Set(on)
+			// A maximized window's frame is the screen's; the one to return to is kept.
+			if f := desktop.Frame(cx); f.Width > 0 && !on {
 				_ = frame.Set(f)
 			}
 		})

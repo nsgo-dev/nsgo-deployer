@@ -12,8 +12,10 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -153,6 +155,41 @@ func write(t *testing.T, path, content string, mode os.FileMode) {
 	t.Helper()
 	if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o700), os.WriteFile(path, []byte(content), mode)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestExtendPath starts with the PATH of an app that was opened from Finder.
+func TestExtendPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the program here is a shell script")
+	}
+	const bare = "/usr/bin:/bin:/usr/sbin:/sbin"
+	dir := home(t, "", "")
+	t.Setenv("PATH", bare)
+	var programs []string
+	for _, folder := range []string{".local/bin", ".krew/bin", "google-cloud-sdk/bin"} {
+		name := "nsd-test-" + strings.ReplaceAll(strings.Trim(folder, "."), "/", "-")
+		write(t, filepath.Join(dir, folder, name), "#!/bin/sh\n", 0o700)
+		if _, err := exec.LookPath(name); err == nil {
+			t.Fatalf("%s is found already", name)
+		}
+		programs = append(programs, name)
+	}
+	if err := ExtendPath(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range programs {
+		if err := exec.Command(name).Run(); err != nil {
+			t.Error(err)
+		}
+	}
+	path := os.Getenv("PATH")
+	have := filepath.SplitList(path)
+	if !strings.HasPrefix(path, bare+":") || !slices.Contains(have, "/opt/homebrew/bin") || !slices.Contains(have, "/usr/local/bin") {
+		t.Errorf("the PATH is %s", path)
+	}
+	if err := ExtendPath(); err != nil || os.Getenv("PATH") != path {
+		t.Errorf("a second time: %v, %s", err, os.Getenv("PATH"))
 	}
 }
 

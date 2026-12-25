@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,8 +27,19 @@ type projectState struct {
 	sessions []*session
 }
 
-// name is the folder's, as every project file has the same one.
-func (p *project) name() string { return printable.Text(filepath.Base(filepath.Dir(p.file)), "") }
+// name is what p is called in the list: its folder, as every project file has the same name, with as much of the path before it as other projects make necessary. The caller follows the list.
+func (a *app) name(p *project) string {
+	folders := func(p *project) []string { return strings.Split(filepath.ToSlash(filepath.Dir(p.file)), "/") }
+	last := func(path []string, n int) string { return strings.Join(path[max(0, len(path)-n):], "/") }
+	path, n := folders(p), 1
+	for _, q := range a.projects.Get() {
+		other := folders(q)
+		for !slices.Equal(other, path) && last(other, n) == last(path, n) {
+			n++
+		}
+	}
+	return printable.Text(cmp.Or(last(path, n), "/"), "")
+}
 
 // id is what selects the project itself, which its row offers when the file cannot be read.
 func (p *project) id() string { return p.file }
