@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/distribution/reference"
 	"github.com/moby/moby/api/pkg/authconfig"
 	"github.com/moby/moby/api/types/container"
@@ -527,17 +528,22 @@ func (b *builder) resolve(ctx context.Context, old release, want *release) error
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if same {
-		b.warn("the registry could not say whether %s has moved, so the running image is kept: %v", want.Image, err)
-		want.Digest, want.ImageID = old.Digest, old.ImageID
-		return nil
+	if !same || old.Digest == "" {
+		// An image without a digest did not come from a registry, so it was built or loaded on the server, and may have been again since.
+		img, localErr := b.h.docker.ImageInspect(ctx, named.String())
+		switch {
+		case localErr == nil:
+			want.ImageID = img.ID
+			b.warn("%s cannot be pulled, so the copy already on the server is used: %v", want.Image, err)
+			return nil
+		case !same:
+			return fmt.Errorf("the server cannot pull %s: %w", want.Image, err)
+		case !errdefs.IsNotFound(localErr):
+			return localErr
+		}
 	}
-	img, localErr := b.h.docker.ImageInspect(ctx, named.String())
-	if localErr != nil {
-		return fmt.Errorf("the server cannot pull %s: %w", want.Image, err)
-	}
-	want.ImageID = img.ID
-	b.warn("%s cannot be pulled, so the copy already on the server is used: %v", want.Image, err)
+	b.warn("the registry could not say whether %s has moved, so the running image is kept: %v", want.Image, err)
+	want.Digest, want.ImageID = old.Digest, old.ImageID
 	return nil
 }
 
