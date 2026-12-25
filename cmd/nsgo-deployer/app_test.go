@@ -491,8 +491,12 @@ func TestProjectFilesThatCannotBeRead(t *testing.T) {
 	if err := os.Chtimes(file, later, later); err != nil {
 		t.Fatal(err)
 	}
-	setLifecycle(app, core.LifecycleInactive)
-	setLifecycle(app, core.LifecycleActive)
+	if nsgotest.Target() == "" {
+		setLifecycle(app, core.LifecycleInactive)
+		setLifecycle(app, core.LifecycleActive)
+	} else { // a real window keeps its own lifecycle
+		app.ChooseMenu("File", "Reload")
+	}
 	app.WaitFor("id:need-fly/acme", wait)
 
 	if err := os.Remove(file); err != nil {

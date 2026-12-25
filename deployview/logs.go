@@ -110,7 +110,7 @@ func (l logs) Render(cx *core.Scope) core.Node {
 				{Value: 0, Label: l.msgs.SinceAll()},
 			}},
 			ui.Switch{Checked: follow.Get, OnChange: follow.Set, Label: l.msgs.Follow(), Size: ui.SizeSmall, TestID: "follow"},
-			ui.Text(l.msgs.Follow(), 13, ui.Regular, l.colors.Text),
+			core.Text{Content: l.msgs.Follow(), Style: core.Style{FontSize: 13, FontWeight: ui.Regular, Color: core.ColorText}},
 			core.View{Style: core.Style{FlexGrow: 1}},
 			copyButton{l.view, l.msgs.CopyLogs(), func() string { return kept.GetUntracked().text() }},
 			ui.IconButton{Icon: lucide.RotateCw, Label: l.msgs.Reload(), OnPress: func() { restart.Update(func(n int) int { return n + 1 }) }, TestID: "reload-logs"},
@@ -132,14 +132,14 @@ func (l logs) Render(cx *core.Scope) core.Node {
 			}),
 			Row: func(_ *core.Scope, r core.ListRow) core.Node {
 				return core.View{Style: core.Style{Direction: core.Row, Gap: 10, Padding: core.Symmetric(1, 0)}, Children: []core.Node{
-					core.Text{ContentFunc: func() string { return clock(at(r.Index()).Time) }, Style: ui.TypeCode.Merge(core.Style{FlexShrink: core.NoShrink}), StyleFunc: ui.Colored(l.colors.Muted)},
+					core.Text{ContentFunc: func() string { return clock(at(r.Index()).Time) }, Style: ui.TypeCode.Merge(core.Style{FlexShrink: core.NoShrink, Color: core.ColorTextMuted})},
 					core.Show{
 						When: func() bool { return kept.Get().several },
 						Then: func(*core.Scope) core.Node {
-							return core.Text{ContentFunc: func() string { return at(r.Index()).Instance }, MaxLines: 1, EllipsizeMode: core.EllipsizeMiddle, Style: ui.TypeCode.Merge(core.Style{Width: core.Pt(130), FlexShrink: core.NoShrink}), StyleFunc: ui.Colored(l.colors.Muted)}
+							return core.Text{ContentFunc: func() string { return at(r.Index()).Instance }, MaxLines: 1, EllipsizeMode: core.EllipsizeMiddle, Style: ui.TypeCode.Merge(core.Style{Width: core.Pt(130), FlexShrink: core.NoShrink, Color: core.ColorTextMuted})}
 						},
 					},
-					core.Text{ContentFunc: func() string { return at(r.Index()).Text }, Style: ui.TypeCode.Merge(core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}), StyleFunc: ui.Colored(l.colors.Text), Selectable: core.SelectableOn},
+					core.Text{ContentFunc: func() string { return at(r.Index()).Text }, Style: ui.TypeCode.Merge(core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Color: core.ColorText}), Selectable: core.SelectableOn},
 				}}
 			}},
 	}}

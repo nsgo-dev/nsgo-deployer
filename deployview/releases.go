@@ -51,11 +51,11 @@ func (r releases) Render(cx *core.Scope) core.Node {
 }
 
 func (r releases) release(rel deployer.Release, last string) core.Node {
-	icon, tint, health := lucide.Circle, r.colors.Faint, r.msgs.Unverified()
+	icon, tint, health := lucide.Circle, ui.ColorFaint, r.msgs.Unverified()
 	if rel.Healthy {
-		icon, tint, health = lucide.CircleCheck, r.colors.Up, r.msgs.Healthy()
+		icon, tint, health = lucide.CircleCheck, core.ColorSuccess, r.msgs.Healthy()
 	}
-	top := []core.Node{core.Text{Content: printable.Text(rel.Image, ""), MaxLines: 1, EllipsizeMode: core.EllipsizeMiddle, Style: ui.TypeCode.Merge(core.Style{FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}), StyleFunc: ui.Colored(r.colors.Text)}}
+	top := []core.Node{core.Text{Content: printable.Text(rel.Image, ""), MaxLines: 1, EllipsizeMode: core.EllipsizeMiddle, Style: ui.TypeCode.Merge(core.Style{FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Color: core.ColorText})}}
 	if rel.Current {
 		top = append(top, ui.Badge{Text: r.msgs.Current(), Variant: ui.BadgeAccent})
 	} else if rel.ID == last {
@@ -66,16 +66,16 @@ func (r releases) release(rel deployer.Release, last string) core.Node {
 		detail += "  \u00b7  " + r.msgs.ReleaseTime(rel.Time.Local())
 	}
 	children := []core.Node{
-		core.Icon{SVG: icon(), Label: health, Style: core.Style{Width: core.Pt(16), Height: core.Pt(16), FlexShrink: core.NoShrink}, StyleFunc: ui.Colored(tint)},
+		core.Icon{SVG: icon(), Label: health, Style: core.Style{Width: core.Pt(16), Height: core.Pt(16), FlexShrink: core.NoShrink, Color: tint}},
 		core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Gap: 3}, Children: []core.Node{
 			row(8, core.Edges{}, top...),
-			core.Text{Content: detail, MaxLines: 1, Style: ui.TypeCaption, StyleFunc: ui.Colored(r.colors.Muted)},
+			core.Text{Content: detail, MaxLines: 1, Style: ui.TypeCaption.Merge(core.Style{Color: core.ColorTextMuted})},
 		}},
 	}
 	switch {
 	case rel.Current:
 	case rel.NoRollback != "":
-		children = append(children, core.Text{Content: printable.Text(rel.NoRollback, ""), MaxLines: 2, Style: ui.TypeCaption.Merge(core.Style{MaxWidth: core.Pt(220), TextAlign: core.TextAlignEnd}), StyleFunc: ui.Colored(r.colors.Muted)})
+		children = append(children, core.Text{Content: printable.Text(rel.NoRollback, ""), MaxLines: 2, Style: ui.TypeCaption.Merge(core.Style{MaxWidth: core.Pt(220), TextAlign: core.TextAlignEnd, Color: core.ColorTextMuted})})
 	default:
 		children = append(children, ui.Button{Text: r.msgs.RollBack(), Variant: ui.ButtonOutline, Size: ui.SizeSmall, OnPress: func() { r.m.reviewRollback(rel) }, TestID: "roll-back"})
 	}
@@ -84,5 +84,5 @@ func (r releases) release(rel deployer.Release, last string) core.Node {
 
 // note is why a list has nothing to show.
 func (v *view) note(s string) core.Node {
-	return core.View{Style: core.Style{Padding: core.Symmetric(28, gutter), AlignItems: core.AlignCenter}, Children: []core.Node{ui.Text(s, 13, ui.Regular, v.colors.Muted)}}
+	return core.View{Style: core.Style{Padding: core.Symmetric(28, gutter), AlignItems: core.AlignCenter}, Children: []core.Node{core.Text{Content: s, Style: core.Style{FontSize: 13, FontWeight: ui.Regular, Color: core.ColorTextMuted}}}}
 }

@@ -92,7 +92,7 @@ func (d Dot) Render(cx *core.Scope) core.Node {
 			return v.state(s, ok)
 		},
 		Style:     core.Style{Width: core.Pt(8), Height: core.Pt(8), CornerRadius: ui.RadiusFull, FlexShrink: core.NoShrink},
-		StyleFunc: ui.Filled(func() core.Color { return v.stateColor(d.Model.State()) })}
+		StyleFunc: func() core.Style { return core.Style{Background: v.stateColor(d.Model.State())} }}
 }
 
 func (v *view) state(s deployer.State, known bool) string {
@@ -117,13 +117,13 @@ func (v *view) state(s deployer.State, known bool) string {
 func (v *view) stateColor(s deployer.State, known bool) core.Color {
 	switch {
 	case known && s == deployer.Running:
-		return v.colors.Up()
+		return core.ColorSuccess
 	case known && s == deployer.Updating:
-		return v.colors.Info()
+		return ui.ColorInfo
 	case known && s == deployer.Failing:
-		return v.colors.Danger()
+		return core.ColorDanger
 	}
-	return v.colors.Faint()
+	return ui.ColorFaint
 }
 
 // header is the app's name and state over everything else, with what the user can start while no plan is open.
@@ -135,11 +135,11 @@ func (v *view) header(cx *core.Scope, status func() statusShown) core.Node {
 			Style: ui.TypeHeading.Merge(core.Style{LetterSpacing: -0.4, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)})},
 		core.View{TestID: "state", Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6, FlexShrink: core.NoShrink}, Children: []core.Node{
 			Dot{m},
-			ui.Textf(func() string { s := status(); return v.state(s.State, s.known) }, 13, ui.Medium, v.colors.Text),
+			core.Text{ContentFunc: func() string { s := status(); return v.state(s.State, s.known) }, Style: core.Style{FontSize: 13, FontWeight: ui.Medium, Color: core.ColorText}},
 			core.Show{
 				When: func() bool { return status().Wanted > 0 },
 				Then: func(*core.Scope) core.Node {
-					return ui.Tabular(ui.Textf(func() string { s := status(); return v.msgs.Ready(s.Ready, s.Wanted) }, 13, ui.Regular, v.colors.Muted))
+					return core.Text{ContentFunc: func() string { s := status(); return v.msgs.Ready(s.Ready, s.Wanted) }, Style: core.Style{FontSize: 13, FontWeight: ui.Regular, FontVariant: core.FontTabularNums, Color: core.ColorTextMuted}}
 				},
 			},
 		}},
@@ -208,7 +208,7 @@ func (v *view) facts(s statusShown) core.Node {
 	var facts []core.Node
 	fact := func(label string, values ...core.Node) {
 		facts = append(facts, core.View{Style: core.Style{Direction: core.Row, Gap: 12}, Children: []core.Node{
-			core.Text{Content: label, Style: ui.TypeBody.Merge(core.Style{Width: core.Pt(72), FlexShrink: core.NoShrink}), StyleFunc: ui.Colored(v.colors.Muted)},
+			core.Text{Content: label, Style: ui.TypeBody.Merge(core.Style{Width: core.Pt(72), FlexShrink: core.NoShrink, Color: core.ColorTextMuted})},
 			core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Gap: 2}, Children: values},
 		}})
 	}
@@ -261,7 +261,7 @@ func joined(texts []string) string {
 
 // code is text from a platform that people copy, such as an image or an ID.
 func (v *view) code(s, testID string) core.Node {
-	return core.Text{Content: printable.Text(s, ""), TestID: testID, Style: ui.TypeCode, StyleFunc: ui.Colored(v.colors.Text), Selectable: core.SelectableOn}
+	return core.Text{Content: printable.Text(s, ""), TestID: testID, Style: ui.TypeCode.Merge(core.Style{Color: core.ColorText}), Selectable: core.SelectableOn}
 }
 
 type tone uint8
@@ -274,21 +274,21 @@ const (
 
 // banner is something the user has to know before anything else, with the platform's own words under the title.
 func (v *view) banner(t tone, title, detail string) core.Node {
-	icon, tint, fill := lucide.CircleCheck, v.colors.Up, v.tints.Up
+	icon, tint, fill := lucide.CircleCheck, core.ColorSuccess, v.tints.Up
 	switch t {
 	case caution:
-		icon, tint, fill = lucide.TriangleAlert, v.colors.Warn, v.tints.Warn
+		icon, tint, fill = lucide.TriangleAlert, core.ColorWarning, v.tints.Warn
 	case bad:
-		icon, tint, fill = lucide.CircleX, v.colors.Danger, v.tints.Danger
+		icon, tint, fill = lucide.CircleX, core.ColorDanger, v.tints.Danger
 	}
-	text := []core.Node{core.Text{Content: title, Style: ui.TypeLabel, StyleFunc: ui.Colored(v.colors.Text)}}
+	text := []core.Node{core.Text{Content: title, Style: ui.TypeLabel.Merge(core.Style{Color: core.ColorText})}}
 	if detail != "" {
 		text = append(text, core.Scroll{Style: core.Style{MaxHeight: core.Pt(144)}, Children: []core.Node{
-			core.Text{Content: detail, Style: ui.TypeBody, StyleFunc: ui.Colored(v.colors.Text), Selectable: core.SelectableOn},
+			core.Text{Content: detail, Style: ui.TypeBody.Merge(core.Style{Color: core.ColorText}), Selectable: core.SelectableOn},
 		}})
 	}
-	return core.View{TestID: "banner", Role: core.RoleStatus, Style: core.Style{Direction: core.Row, Gap: 10, Padding: core.Symmetric(10, 12), CornerRadius: 8}, StyleFunc: ui.Filled(fill), Children: []core.Node{
-		core.View{Style: core.Style{Padding: core.Edges{Top: 1}}, Children: []core.Node{ui.Icon(icon, 16, tint)}},
+	return core.View{TestID: "banner", Role: core.RoleStatus, Style: core.Style{Direction: core.Row, Gap: 10, Padding: core.Symmetric(10, 12), CornerRadius: 8}, StyleFunc: func() core.Style { return core.Style{Background: fill()} }, Children: []core.Node{
+		core.View{Style: core.Style{Padding: core.Edges{Top: 1}}, Children: []core.Node{core.Icon{SVG: icon(), Style: core.Style{Width: core.Pt(16), Height: core.Pt(16), Color: tint}}}},
 		core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Gap: 2}, Children: text},
 	}}
 }

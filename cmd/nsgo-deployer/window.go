@@ -136,7 +136,7 @@ func (v *view) shell() core.Node {
 				return core.View{}
 			}
 			return core.View{TestID: "place", Style: core.Style{Direction: core.Row, Gap: 6, Margin: core.Edges{Left: 12}}, Children: []core.Node{
-				ui.Text(p.name(), 13, ui.Regular, v.colors.Muted), ui.Text("/", 13, ui.Regular, v.colors.Faint), ui.Text(s.title(), 13, ui.Medium, v.colors.Text)}}
+				core.Text{Content: p.name(), Style: core.Style{FontSize: 13, FontWeight: ui.Regular, Color: core.ColorTextMuted}}, core.Text{Content: "/", Style: core.Style{FontSize: 13, FontWeight: ui.Regular, Color: ui.ColorFaint}}, core.Text{Content: s.title(), Style: core.Style{FontSize: 13, FontWeight: ui.Medium, Color: core.ColorText}}}}
 		})},
 		Actions: []core.Node{core.Dynamic(func(*core.Scope) core.Node {
 			_, s := a.current()
@@ -174,11 +174,11 @@ func (v *view) sections() []ui.SidebarSection {
 		if st.err != nil {
 			section.Items = append(section.Items, ui.SidebarItem{ID: p.id(), Text: v.msgs.Unreadable(), Icon: lucide.TriangleAlert, IconTint: v.colors.Danger, TestID: "unreadable-" + p.name()})
 		} else if st.read && len(st.sessions) == 0 {
-			section.Note = ui.Text(v.msgs.NoTargets(), 12, ui.Regular, v.colors.Muted)
+			section.Note = core.Text{Content: v.msgs.NoTargets(), Style: core.Style{FontSize: 12, FontWeight: ui.Regular, Color: core.ColorTextMuted}}
 		}
 		for _, s := range st.sessions {
 			section.Items = append(section.Items, ui.SidebarItem{ID: s.id(), Text: s.title(), Leading: v.mark(s.id()), TestID: "target-" + s.target.Name,
-				Trailing: ui.Text(s.target.Platform, 12, ui.Regular, v.colors.Muted)})
+				Trailing: core.Text{Content: s.target.Platform, Style: core.Style{FontSize: 12, FontWeight: ui.Regular, Color: core.ColorTextMuted}}})
 		}
 		out = append(out, section)
 	}
@@ -224,7 +224,7 @@ func (v *view) projectMenu(cx *core.Scope, p *project) core.Node {
 // empty fills the main area when there is nothing to show in it.
 func (v *view) empty(title string, actions ...core.Node) core.Node {
 	return core.View{Style: ui.FillRest.Merge(core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Gap: 16, Padding: core.All(24)}), Children: []core.Node{
-		ui.Text(title, 15, ui.Medium, v.colors.Muted),
+		core.Text{Content: title, Style: core.Style{FontSize: 15, FontWeight: ui.Medium, Color: core.ColorTextMuted}},
 		row(8, actions...),
 	}}
 }

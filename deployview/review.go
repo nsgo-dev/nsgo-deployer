@@ -26,7 +26,7 @@ func (v *view) review(r *review) core.Node {
 		core.View{Style: core.Style{Gap: 8, Padding: core.Symmetric(12, gutter), Borders: core.Edges{Top: 1}}, StyleFunc: v.hairline, Children: []core.Node{
 			// The project file chose this place, so it stands beside the button that acts on it. One too long for a line stays above the button as a block and reads from the left like any other text.
 			core.Show{When: func() bool { return v.m.Destination != "" && r.phase.Get() == ready && !r.made.Empty() }, Then: func(*core.Scope) core.Node {
-				return core.Text{Content: printable.Text(v.m.Destination, ""), TestID: "destination", Style: ui.TypeBody.Merge(core.Style{AlignSelf: core.AlignEnd, MaxWidth: core.Pct(100)}), StyleFunc: ui.Colored(v.colors.Text), Selectable: core.SelectableOn}
+				return core.Text{Content: printable.Text(v.m.Destination, ""), TestID: "destination", Style: ui.TypeBody.Merge(core.Style{AlignSelf: core.AlignEnd, MaxWidth: core.Pct(100), Color: core.ColorText}), Selectable: core.SelectableOn}
 			}},
 			row(8, core.Edges{}, v.leave(r), core.Dynamic(func(*core.Scope) core.Node {
 				actions := v.actions(r, r.phase.Get())
@@ -69,7 +69,7 @@ func (v *view) title(r *review) core.Node {
 	}
 	children := []core.Node{core.Text{Content: title, Role: core.RoleHeader, TestID: "review-title", Style: ui.TypeTitle.Merge(core.Style{FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)})}}
 	if r.made != nil && !r.made.Empty() {
-		children = append(children, ui.Text(v.msgs.ChangeCount(len(r.made.Changes)), 13, ui.Regular, v.colors.Muted))
+		children = append(children, core.Text{Content: v.msgs.ChangeCount(len(r.made.Changes)), Style: core.Style{FontSize: 13, FontWeight: ui.Regular, Color: core.ColorTextMuted}})
 	}
 	return row(10, core.Edges{}, children...)
 }
@@ -80,7 +80,7 @@ func (v *view) phase(r *review, p phase) []core.Node {
 	case planning:
 		return []core.Node{row(10, core.Symmetric(12, 0),
 			ui.Spinner{Size: 16, Tint: v.colors.Muted, Label: v.msgs.Planning()},
-			ui.Text(v.msgs.Planning(), 13, ui.Regular, v.colors.Muted))}
+			core.Text{Content: v.msgs.Planning(), Style: core.Style{FontSize: 13, FontWeight: ui.Regular, Color: core.ColorTextMuted}})}
 	case planFailed:
 		return []core.Node{v.banner(bad, v.msgs.PlanFailed(), errorText(r.err))}
 	case ready:
@@ -167,14 +167,14 @@ func (v *view) plan(r *review) []core.Node {
 	return append(out, core.View{TestID: "changes", StyleFunc: v.card, Children: changes})
 }
 
-func (v *view) action(a deployer.Action) (word string, icon func() *core.SVG, tint func() core.Color) {
+func (v *view) action(a deployer.Action) (word string, icon func() *core.SVG, tint core.Color) {
 	switch a {
 	case deployer.Create:
-		return v.msgs.Create(), lucide.Plus, v.colors.Up
+		return v.msgs.Create(), lucide.Plus, core.ColorSuccess
 	case deployer.Delete:
-		return v.msgs.Delete(), lucide.Minus, v.colors.Danger
+		return v.msgs.Delete(), lucide.Minus, core.ColorDanger
 	default:
-		return v.msgs.Update(), lucide.Pencil, v.colors.Info
+		return v.msgs.Update(), lucide.Pencil, ui.ColorInfo
 	}
 }
 
@@ -190,9 +190,9 @@ func (c change) Render(cx *core.Scope) core.Node {
 	open := core.NewSignal(cx, false)
 	word, icon, tint := c.action(c.c.Action)
 	head := []core.Node{
-		ui.Icon(icon, 14, tint),
-		ui.Text(word, 13, ui.Medium, tint),
-		core.Text{Content: printable.Text(c.c.Resource, ""), Style: ui.TypeCode.Merge(core.Style{FontWeight: ui.Medium, FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}), StyleFunc: ui.Colored(c.colors.Text)},
+		core.Icon{SVG: icon(), Style: core.Style{Width: core.Pt(14), Height: core.Pt(14), Color: tint}},
+		core.Text{Content: word, Style: core.Style{FontSize: 13, FontWeight: ui.Medium, Color: tint}},
+		core.Text{Content: printable.Text(c.c.Resource, ""), Style: ui.TypeCode.Merge(core.Style{FontWeight: ui.Medium, FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Color: core.ColorText})},
 	}
 	if len(c.c.Native) > 0 {
 		head = append(head, ui.IconButton{Icon: lucide.Braces, Label: c.msgs.ShowNative(printable.Text(c.c.Resource, "")), Selected: open.Get, OnPress: func() { open.Update(func(o bool) bool { return !o }) }, TestID: "native-" + c.c.Resource})
@@ -215,22 +215,22 @@ func (v *view) field(f deployer.FieldChange) core.Node {
 	old := core.Span{Content: before, StyleFunc: func() core.Style {
 		return core.Style{Color: v.colors.Muted(), TextDecoration: core.TextDecorationLineThrough}
 	}}
-	arrow := core.Span{Content: "  \u2192  ", StyleFunc: ui.Colored(v.colors.Faint)}
+	arrow := core.Span{Content: "  \u2192  ", Style: core.Style{Color: ui.ColorFaint}}
 	var spans []core.Span
 	switch {
 	case f.New == "" && f.Old != "":
-		spans = []core.Span{old, arrow, {Content: v.msgs.Removed(), StyleFunc: ui.Colored(v.colors.Danger)}}
+		spans = []core.Span{old, arrow, {Content: v.msgs.Removed(), Style: core.Style{Color: core.ColorDanger}}}
 	case f.Old == "":
 		spans = []core.Span{{Content: after}}
 	default:
 		spans = []core.Span{old, arrow, {Content: after}}
 	}
-	value := []core.Node{core.Text{Spans: spans, TestID: "value-" + f.Path, Style: ui.TypeCode.Merge(core.Style{FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}), StyleFunc: ui.Colored(v.colors.Text), Selectable: core.SelectableOn}}
+	value := []core.Node{core.Text{Spans: spans, TestID: "value-" + f.Path, Style: ui.TypeCode.Merge(core.Style{FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Color: core.ColorText}), Selectable: core.SelectableOn}}
 	if f.Drift {
 		value = append(value, ui.Badge{Text: v.msgs.Drift(), Variant: ui.BadgeWarn})
 	}
 	return core.View{Style: core.Style{Direction: core.Row, Gap: 12, Padding: core.Edges{Left: 22}}, Children: []core.Node{
-		core.Text{Content: printable.Text(f.Path, ""), Style: ui.TypeCode.Merge(core.Style{Width: core.Pct(34), FlexShrink: core.NoShrink}), StyleFunc: ui.Colored(v.colors.Muted)},
+		core.Text{Content: printable.Text(f.Path, ""), Style: ui.TypeCode.Merge(core.Style{Width: core.Pct(34), FlexShrink: core.NoShrink, Color: core.ColorTextMuted})},
 		core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Direction: core.Row, Wrap: core.Wrap, AlignItems: core.AlignCenter, Gap: 8}, Children: value},
 	}}
 }
@@ -250,10 +250,10 @@ func (n native) Render(cx *core.Scope) core.Node {
 	}
 	// Inside a JSON string an escape still means the same character.
 	text = printable.Text(text, "\n\t")
-	return core.View{Style: core.Style{CornerRadius: 6, Margin: core.Edges{Top: 6, Left: 22, Right: 4}}, StyleFunc: ui.Filled(n.colors.Inset), Children: []core.Node{
+	return core.View{Style: core.Style{CornerRadius: 6, Margin: core.Edges{Top: 6, Left: 22, Right: 4}, Background: ui.ColorInset}, Children: []core.Node{
 		core.Scroll{Style: core.Style{MaxHeight: core.Pt(280)}, Children: []core.Node{
 			core.View{Style: core.Style{Padding: core.All(12)}, Children: []core.Node{
-				core.Text{Content: text, TestID: "native-object", Style: ui.TypeCode, StyleFunc: ui.Colored(n.colors.Text), Selectable: core.SelectableOn},
+				core.Text{Content: text, TestID: "native-object", Style: ui.TypeCode.Merge(core.Style{Color: core.ColorText}), Selectable: core.SelectableOn},
 			}},
 		}},
 		core.View{Style: core.Style{Position: core.Absolute, Top: core.Pt(6), Right: core.Pt(6)}, Children: []core.Node{
@@ -316,8 +316,8 @@ func (v *view) progress(r *review) []core.Node {
 					Count: func() int { return len(r.events.Get()) },
 					Row: func(_ *core.Scope, row core.ListRow) core.Node {
 						return core.View{Style: core.Style{Direction: core.Row, Gap: 10}, Children: []core.Node{
-							core.Text{ContentFunc: func() string { return clock(at(row.Index()).Time) }, Style: ui.TypeCode.Merge(core.Style{FlexShrink: core.NoShrink}), StyleFunc: ui.Colored(v.colors.Muted)},
-							core.Text{ContentFunc: func() string { return at(row.Index()).Message }, Style: ui.TypeCode.Merge(core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}), StyleFunc: ui.Colored(v.colors.Text), Selectable: core.SelectableOn},
+							core.Text{ContentFunc: func() string { return clock(at(row.Index()).Time) }, Style: ui.TypeCode.Merge(core.Style{FlexShrink: core.NoShrink, Color: core.ColorTextMuted})},
+							core.Text{ContentFunc: func() string { return at(row.Index()).Message }, Style: ui.TypeCode.Merge(core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Color: core.ColorText}), Selectable: core.SelectableOn},
 						}}
 					}}
 			},
@@ -337,27 +337,27 @@ func (v *view) step(r *review, i int, word, resource string) core.Node {
 	mark := core.Dynamic(func(*core.Scope) core.Node {
 		phase, done, current := r.phase.Get(), r.done.Get(), r.step() == i
 		finished := i < len(done) && done[i] || i == len(done) && phase == applied
-		glyph := func(icon func() *core.SVG, tint func() core.Color, label string) core.Node {
-			return core.Icon{SVG: icon(), Label: label, Style: core.Style{Width: core.Pt(16), Height: core.Pt(16)}, StyleFunc: ui.Colored(tint)}
+		glyph := func(icon func() *core.SVG, tint core.Color, label string) core.Node {
+			return core.Icon{SVG: icon(), Label: label, Style: core.Style{Width: core.Pt(16), Height: core.Pt(16), Color: tint}}
 		}
 		switch {
 		case finished:
-			return glyph(lucide.CircleCheck, v.colors.Up, v.msgs.Done())
+			return glyph(lucide.CircleCheck, core.ColorSuccess, v.msgs.Done())
 		case current && phase == applying:
 			return ui.Spinner{Size: 16, Tint: v.colors.Info, Label: v.msgs.Applying()}
 		case current && phase == failed && !errors.Is(r.err, deployer.ErrStale):
-			return glyph(lucide.CircleX, v.colors.Danger, v.msgs.NotDone())
+			return glyph(lucide.CircleX, core.ColorDanger, v.msgs.NotDone())
 		}
-		return glyph(lucide.Circle, v.colors.Faint, v.msgs.NotDone())
+		return glyph(lucide.Circle, ui.ColorFaint, v.msgs.NotDone())
 	})
-	text := []core.Node{mark, ui.Textf(func() string { return word }, 13, ui.Regular, func() core.Color {
+	text := []core.Node{mark, core.Text{Content: word, Style: core.Style{FontSize: 13, FontWeight: ui.Regular}, StyleFunc: func() core.Style {
 		if r.step() == i && r.phase.Get() == applying || slices.Contains(r.done.Get(), true) && i < r.step() {
-			return v.colors.Text()
+			return core.Style{Color: core.ColorText}
 		}
-		return v.colors.Muted()
-	})}
+		return core.Style{Color: core.ColorTextMuted}
+	}}}
 	if resource != "" {
-		text = append(text, core.Text{Content: printable.Text(resource, ""), Style: ui.TypeCode.Merge(core.Style{FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}), StyleFunc: ui.Colored(v.colors.Text)})
+		text = append(text, core.Text{Content: printable.Text(resource, ""), Style: ui.TypeCode.Merge(core.Style{FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Color: core.ColorText})})
 	}
 	return row(8, core.Symmetric(5, 14), text...)
 }
