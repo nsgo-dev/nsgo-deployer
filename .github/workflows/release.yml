@@ -9,7 +9,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - apps/deployer/nsgo.yaml
-      - apps/deployer/assets/**
+      - assets/**
       - cmd/nsgo-deploy/**
       - .github/scripts/**
       - go.mod
@@ -31,7 +31,7 @@ env:
 jobs:
   macos:
     name: macOS
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     steps:
       - name: Check out
