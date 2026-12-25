@@ -64,7 +64,7 @@ type Config struct {
 	Adopt           bool            `json:"-"`                         // take over a same-named Deployment and Service
 }
 
-// Target deploys to one namespace of one cluster. Each caller needs to read and write Deployments, Services and Secrets and to read Pods, ReplicaSets and Events there.
+// Target deploys to one namespace of one cluster. Each caller needs to read and write Deployments, Services and Secrets to read and patch ReplicaSets, and to read Pods, their logs and Events there.
 type Target struct {
 	context, server string // for Destination
 	cfg             Config
