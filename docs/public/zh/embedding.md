@@ -2,7 +2,7 @@
 title: 嵌入 deployview
 description: 用一个模型和一个面板，在你自己的 NSGo 应用里显示应用的状态、计划、版本和日志。
 group: Go 库
-order: 13
+order: 14
 ---
 
 `deployview` 就是[桌面应用](desktop-app.md)的主区域，可以当作一个 NSGo 视图来用：运行状态、计划、进度、版本和日志。把模型绑定到目标和应用，再放上面板：
@@ -60,6 +60,7 @@ go run ./examples/embed
 | `Model` 的方法 | 用途 |
 | --- | --- |
 | `Applying()` | 是否正在执行计划，例如用来在退出前询问 |
+| `Stop()` | 取消正在生成或执行的计划。返回的 channel 在它结束后关闭，没有计划时立即关闭；程序结束前请等它，因为目标可能还有文件要删除 |
 | `State()` | 最近读到的应用状态；得到第一次结果之前返回 false |
 | `Refresh()` | 重新读取状态和版本 |
 | `Resume(kind, release, plan)` | 接着显示一次部署，它在你的应用关闭期间由服务器继续执行 |

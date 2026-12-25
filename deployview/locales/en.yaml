@@ -47,8 +47,11 @@ planDestroy: "Destroy {app}"
 planFailed: "Could not plan"
 changeCount: "{count, plural, one {{count} change} other {{count} changes}}"
 upToDate: "Already up to date"
+notRunning:
+  message: "Nothing to change, not running yet"
+  description: The plan is empty because the change was made before, but another image still runs.
 waitHealthy: "Wait until healthy"
-neverHealthy: "This release was never seen healthy."
+healthUnknown: "It is not known whether this release was healthy."
 warnings: "Warnings"
 create: "Create"
 update: "Update"
@@ -70,6 +73,9 @@ notDone: "Not done"
 deployed: "Deployed and healthy"
 rolledBack: "Rolled back and healthy"
 destroyed: "Destroyed"
+pending:
+  message: "Not deployed yet"
+  description: The change is made and waits for something else before it runs, such as a pull request to be merged. The reason follows.
 stopped: "Stopped"
 stoppedDetail: "Changes already made stay, and the platform may go on with the rollout. Plan again to complete it."
 stale: "The live state changed after this plan was made"

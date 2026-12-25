@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/platform/dockerhost"
 	"github.com/nsgo-dev/nsgo-deployer/project"
 )
 
@@ -163,6 +164,41 @@ func TestEmptyImageFlag(t *testing.T) {
 	}
 }
 
+// A pull request that waits is neither a deploy nor a failure, and a pipeline has to be able to tell.
+func TestPendingIsNotDone(t *testing.T) {
+	for _, empty := range []bool{false, true} {
+		f := &fakeTarget{empty: empty, events: []deployer.Event{{Change: 0, Done: true, Message: "update Thing/web"}}, fail: fmt.Errorf("https://git.test/acme/deploy/pull/7 waits to be merged for s3cr3t-value\nand more\x1b[A: %w", deployer.ErrPending)}
+		out, err := runWith(t, f, false, "", "apply", "prod", "-yes")
+		if !strings.HasSuffix(out, "\nNot deployed yet: https://git.test/acme/deploy/pull/7 waits to be merged for [secret]\nand more\\x1b[A\n") || strings.Contains(out, "Done.") {
+			t.Errorf("output %q", out)
+		}
+		var printed strings.Builder
+		if code := exitCode(err, &printed); code != 3 || printed.Len() > 0 {
+			t.Errorf("exit code %d for %v, printed %q", code, err, printed.String())
+		}
+	}
+}
+
+func TestExitCodes(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		code int
+		want string
+	}{
+		{nil, 0, ""},
+		{errUsage, 2, ""},
+		{errors.New("no\x1b[A"), 1, "nsgo-deploy: no\\x1b[A\n"},
+		// Only an apply ends as pending. Anything else that says so is an error to show.
+		{deployer.ErrPending, 1, "nsgo-deploy: the change is made but not deployed yet\n"},
+		{&dockerhost.HostKeyError{Key: "ssh-ed25519 AAAA"}, 1, "hostKey: \"ssh-ed25519 AAAA\"\n"},
+	} {
+		var out strings.Builder
+		if code := exitCode(tc.err, &out); code != tc.code || !strings.HasSuffix(out.String(), tc.want) || tc.want == "" && out.Len() > 0 {
+			t.Errorf("%v: exit code %d, printed %q", tc.err, code, out.String())
+		}
+	}
+}
+
 // Running apply after an interrupted rollback or destroy would undo it.
 func TestInterruptedSaysHowToGoOn(t *testing.T) {
 	for _, tc := range []struct {
@@ -204,6 +240,44 @@ func TestRollbackPicksLastHealthy(t *testing.T) {
 	f.releases = f.releases[:1]
 	if _, err := runWith(t, f, false, "", "rollback", "prod", "-yes"); err == nil {
 		t.Error("rolled back to a release that never worked")
+	}
+	// With Argo CD the one that failed is only in Git, so the current one is the newest in the list.
+	f.releases, f.status.NewerFailed = []deployer.Release{{ID: "r2", Current: true, Healthy: true}, {ID: "r1"}}, true
+	if _, err := runWith(t, f, false, "", "rollback", "prod", "-yes"); err != nil || f.rollback != "r2" {
+		t.Errorf("rolled back to %q, error %v", f.rollback, err)
+	}
+}
+
+// Once the pull request of a rollback is merged, no newer release has failed any more, so the same command without a name would go back one release further.
+func TestPendingRollbackNamesItsRelease(t *testing.T) {
+	f := &fakeTarget{releases: []deployer.Release{{ID: "r2", Current: true, Healthy: true}, {ID: "r1"}}, status: deployer.Status{NewerFailed: true}, fail: fmt.Errorf("https://git.test/acme/deploy/pull/7 waits to be merged: %w", deployer.ErrPending)}
+	const next = "\nTo wait for it, run rollback again and name release r2\n"
+	if out, err := runWith(t, f, false, "", "rollback", "prod", "-yes"); !errors.Is(err, errPending) || f.rollback != "r2" || !strings.HasSuffix(out, next) {
+		t.Errorf("rolled back to %q, error %v:\n%s", f.rollback, err, out)
+	}
+	if out, err := runWith(t, f, false, "", "rollback", "prod", "r2", "-yes"); !errors.Is(err, errPending) || strings.Contains(out, "run rollback again") {
+		t.Errorf("error %v:\n%s", err, out)
+	}
+}
+
+// Argo CD does not say which earlier release was healthy, so a person has to choose.
+func TestRollbackListsWhatToName(t *testing.T) {
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.Local)
+	f := &fakeTarget{releases: []deployer.Release{{ID: "r9", Current: true, Healthy: true}, {ID: "r8", NoRollback: "image is gone"}}}
+	for _, id := range []string{"r7", "r6", "r5", "r4", "r3", "r2"} {
+		f.releases = append(f.releases, deployer.Release{ID: id, Image: "acme/web:" + id + "\nmore", Time: at})
+	}
+	_, err := runWith(t, f, false, "", "rollback", "prod", "-yes")
+	if err == nil || f.applied {
+		t.Fatalf("applied %v, error %v", f.applied, err)
+	}
+	lines := strings.Split(err.Error(), "\n")
+	if len(lines) != 6 || lines[1] != `  r7  2026-01-02 03:04:05  acme/web:r7\nmore` || !strings.HasPrefix(lines[5], "  r3  ") || !strings.Contains(lines[0], "rollback again and name one") {
+		t.Errorf("got %q", lines)
+	}
+	f.releases = f.releases[:2]
+	if _, err := runWith(t, f, false, "", "rollback", "prod", "-yes"); err == nil || strings.Contains(err.Error(), "name one") {
+		t.Errorf("nothing can be restored, and the error is %v", err)
 	}
 }
 

@@ -88,13 +88,19 @@ func (s *session) elsewhere(to string) (memory, kubeconfigs []string) {
 
 func (s *session) show(v sessionView) { s.view.Set(v) }
 
-// applying reports whether a plan is being applied; the caller follows it.
-func (s *session) applying() bool {
+// model is what is connected, also while the credentials cover it, or nil; the caller follows it.
+func (s *session) model() *deployview.Model {
 	v := s.view.Get()
 	for v.back != nil {
 		v = *v.back
 	}
-	return v.model != nil && v.model.Applying()
+	return v.model
+}
+
+// applying reports whether a plan is being applied; the caller follows it.
+func (s *session) applying() bool {
+	m := s.model()
+	return m != nil && m.Applying()
 }
 
 // close ends the connection, which cancels everything it started.

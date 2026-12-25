@@ -16,7 +16,7 @@ nsgo-deploy version
 
 Go puts the program in `$(go env GOPATH)/bin`, which has to be in your `PATH`. While there is no release, `@latest` is the newest commit of the main branch.
 
-The tool works without `kubectl`, `docker` or `ssh`.
+The tool works without `kubectl`, `docker` or `ssh`. Only a target for [Argo CD](argo-cd.md#sign-in) needs other programs: `git` 2.29 or later, and `ssh` if the repository is reached that way.
 
 ## Desktop app
 

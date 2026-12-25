@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/kube"
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
 
@@ -152,7 +153,7 @@ func (m *logMask) learn(ctx context.Context, d *appsv1.Deployment, all []corev1.
 
 // covers is false for a pod that uses a Secret of ours which was cleaned up before it could be read. Such a pod is about to stop, and what to hide in its log is unknown.
 func (m *logMask) covers(p *corev1.Pod) bool {
-	return !slices.ContainsFunc(secretNames(p.Spec), func(name string) bool {
+	return !slices.ContainsFunc(kube.SecretNames(p.Spec), func(name string) bool {
 		return strings.HasPrefix(name, secretPrefix(m.app)) && !m.names[name]
 	})
 }

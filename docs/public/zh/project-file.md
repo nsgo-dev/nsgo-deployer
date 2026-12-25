@@ -40,7 +40,9 @@ targets:
 | `healthPath` | 一个 HTTP 路径，它返回成功后，版本才算[健康](#健康检查)。需要 `port` |
 | `env` | [普通变量](#变量)。能查看部署的人都能看到它们 |
 | `secrets` | [密钥](#密钥)的名字 |
-| `replicas` | 运行几个副本。不写时保持当前数量，首次为 1。0 表示停止应用，Railway 不支持 |
+| `replicas` | 运行几个副本。不写时保持当前数量，首次为 1。0 表示停止应用，Railway 和 Argo CD 不支持 |
+
+[Argo CD](argo-cd.md) 的目标只用 `name` 和 `image`。其余内容由 Git 里的清单决定，被略过的设置会在计划里给出警告。
 
 ## targets
 
@@ -49,11 +51,12 @@ targets:
 | 键 | 设置 |
 | --- | --- |
 | `k8s` | [Kubernetes](kubernetes.md#设置) |
+| `argocd` | [Argo CD](argo-cd.md#设置) |
 | `fly` | [Fly.io](fly.md#设置) |
 | `railway` | [Railway](railway.md#设置) |
 | `dockerhost` | [Docker 服务器](docker-server.md#设置) |
 
-目标里还可以写 `env`，它会并入应用的变量，同名时以目标的为准；也可以写 `replicas`，它会取代应用的副本数。
+目标里还可以写 `env`，它会并入应用的变量，同名时以目标的为准；也可以写 `replicas`，它会取代应用的副本数。在 `argocd` 目标下写这两项会报错。
 
 ## 变量
 
@@ -93,6 +96,7 @@ nsgo-deploy apply production
 | | 有 `healthPath` | 没有 |
 | --- | --- | --- |
 | Kubernetes | 对该路径的就绪探针 | 持续运行 10 秒 |
+| Argo CD | 你的清单里的就绪探针，见 [Argo CD](argo-cd.md#部署的过程) | 同左 |
 | Fly.io | 对该路径的健康检查 | 持续运行 10 秒 |
 | Railway | Railway 对该路径的健康检查 | 持续运行 75 秒 |
 | Docker 服务器 | 该路径返回 200 到 299 | 持续运行 5 秒；有 `port` 时，`GET /` 还要返回 200 到 299 |
@@ -102,6 +106,7 @@ nsgo-deploy apply production
 | 平台 | 登录信息从哪里来 |
 | --- | --- |
 | Kubernetes | [`pullSecret`](kubernetes.md#设置) 指定你在集群里建好的 Secret |
+| Argo CD | 由 Git 里的清单指定 |
 | Railway | [`registryUser`](railway.md#设置)，密码来自环境变量 |
 | Docker 服务器 | [`registry`](docker-server.md#设置)，密码来自环境变量 |
 | Fly.io | 不支持登录，所以其他仓库里的镜像必须是公开的 |

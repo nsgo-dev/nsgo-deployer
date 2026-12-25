@@ -18,7 +18,7 @@ const fileName = "nsgo-deployer.yaml"
 type backend struct {
 	// Load lists the targets of a project file. It contacts nothing and runs nothing.
 	Load func(file string) ([]target, error)
-	// Resolve says where a target deploys to with that kubeconfig: for Kubernetes the context, server and namespace that are meant now, which the project file alone may leave open. It contacts nothing, runs nothing and needs no credential.
+	// Resolve says where a target deploys to with that kubeconfig: for Kubernetes and Argo CD the context and server that are meant now, which the project file alone may leave open. It contacts nothing, runs nothing and needs no credential.
 	Resolve func(file, target, kubeconfig string) (destination string, err error)
 	// Open prepares one target. When a person has to decide first it fails with a [*helperQuestion] or a [*hostKeyQuestion], and is called again with the answer in with.
 	Open func(ctx context.Context, file, target string, with connection) (deployer.Target, deployer.App, error)
@@ -160,6 +160,7 @@ const (
 	platformKubernetes = "kubernetes"
 	platformRailway    = "railway"
 	platformDocker     = "docker"
+	platformArgoCD     = "argocd"
 )
 
 // newProject is what the form collects. Settings are the platform's own, under the names its Config uses.

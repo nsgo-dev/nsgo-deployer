@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -22,6 +21,7 @@ import (
 	"k8s.io/client-go/util/csaupgrade"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/kube"
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
 
@@ -432,7 +432,7 @@ func (r *rollout) waitHealthy(ctx context.Context, emit func(deployer.Event)) er
 		if now := d.Spec.Template.Annotations[releaseAnnotation]; now != r.release {
 			return fmt.Errorf("release %s was replaced by %s during the rollout: %w", r.release, now, deployer.ErrStale)
 		}
-		done, note := progress(&d)
+		done, note := kube.Progress(&d)
 		if done {
 			r.markHealthy(ctx, &d)
 			emit(deployer.Event{Change: -1, Message: note})
@@ -445,8 +445,7 @@ func (r *rollout) waitHealthy(ctx context.Context, emit func(deployer.Event)) er
 		if d.Spec.Paused {
 			return fmt.Errorf("%w: the Deployment is paused, so Kubernetes does not roll it out", deployer.ErrUnhealthy)
 		}
-		observed := d.Status.ObservedGeneration >= d.Generation
-		late := observed && condition(&d, appsv1.DeploymentProgressing).Reason == "ProgressDeadlineExceeded"
+		late := kube.Condition(&d, appsv1.DeploymentProgressing).Reason == "ProgressDeadlineExceeded"
 		var failed *corev1.Pod
 		var why string
 		overdue := func(id types.UID) bool {
@@ -455,7 +454,7 @@ func (r *rollout) waitHealthy(ctx context.Context, emit func(deployer.Event)) er
 			}
 			return time.Since(since[id]) >= r.t.grace
 		}
-		if c := condition(&d, appsv1.DeploymentReplicaFailure); observed && c.Status == corev1.ConditionTrue {
+		if c := kube.Condition(&d, appsv1.DeploymentReplicaFailure); c.Status == corev1.ConditionTrue {
 			note = c.Message
 			if overdue(d.UID) {
 				why = c.Reason + ": " + c.Message
@@ -466,18 +465,18 @@ func (r *rollout) waitHealthy(ctx context.Context, emit func(deployer.Event)) er
 			if p.Annotations[releaseAnnotation] != r.release || p.DeletionTimestamp != nil {
 				continue
 			}
-			tr := diagnose(p)
-			if tr.text == "" {
+			tr := kube.Diagnose(p)
+			if tr.Text == "" {
 				continue
 			}
-			note = tr.text
-			if tr.failing && (overdue(p.UID) || tr.final) || late {
-				failed, why = p, tr.text
+			note = tr.Text
+			if tr.Failing && (overdue(p.UID) || tr.Final) || late {
+				failed, why = p, tr.Text
 				break
 			}
 		}
 		if late {
-			c := condition(&d, appsv1.DeploymentProgressing)
+			c := kube.Condition(&d, appsv1.DeploymentProgressing)
 			why = strings.TrimSuffix(c.Reason+": "+c.Message+"\n"+why, "\n")
 			if failed == nil {
 				failed = notReady(all, r.release)
@@ -499,7 +498,7 @@ func (r *rollout) waitHealthy(ctx context.Context, emit func(deployer.Event)) er
 			last, moved = s, time.Now()
 		}
 		// Kubernetes only times a new pod template, not scaling or a release that was complete once, and it says nothing if its controller is down.
-		if limit := r.t.patience(&d); time.Since(moved) > limit {
+		if limit := kube.Patience(&d, r.t.grace, r.t.limit); time.Since(moved) > limit {
 			more, err := r.evidence(ctx, &d, all, notReady(all, r.release))
 			if err != nil {
 				return fmt.Errorf("%w: no progress for %s, but the reason cannot be shown: %w", deployer.ErrUnhealthy, limit, err)
@@ -536,17 +535,9 @@ func (r *rollout) learn(ctx context.Context, d *appsv1.Deployment, all []corev1.
 	return nil
 }
 
-// patience is a little more than the Deployment's own deadline, so that the cluster's verdict comes first where there is one.
-func (t *Target) patience(d *appsv1.Deployment) time.Duration {
-	if s := d.Spec.ProgressDeadlineSeconds; s != nil && *s != math.MaxInt32 { // which Kubernetes takes as "never"
-		return time.Duration(*s)*time.Second + 2*t.grace
-	}
-	return t.limit
-}
-
 // markHealthy records on the ReplicaSet that this release worked, so a later rollback can tell a good release from a bad one. Failing to do so only makes the history say "unknown".
 func (r *rollout) markHealthy(ctx context.Context, d *appsv1.Deployment) {
-	if wantedReplicas(d) == 0 {
+	if kube.WantedReplicas(d) == 0 {
 		return // it never ran
 	}
 	sets, err := r.t.replicaSets(ctx, d)
@@ -554,7 +545,7 @@ func (r *rollout) markHealthy(ctx context.Context, d *appsv1.Deployment) {
 		return
 	}
 	for _, rs := range sets {
-		if sameTemplate(rs.Spec.Template, d.Spec.Template) && rs.Annotations[healthyAnnotation] == "" {
+		if kube.SameTemplate(rs.Spec.Template, d.Spec.Template) && rs.Annotations[healthyAnnotation] == "" {
 			_, _ = r.t.of(replicaSets).Patch(ctx, rs.Name, types.MergePatchType, fmt.Appendf(nil, `{"metadata":{"annotations":{%q:"true"}}}`, healthyAnnotation), metav1.PatchOptions{FieldManager: fieldManager})
 		}
 	}

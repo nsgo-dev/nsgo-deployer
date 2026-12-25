@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/kube"
 )
 
 // server is a real kube-apiserver with etcd, or nil if its programs are not installed.
@@ -199,7 +200,7 @@ func (c *cluster) reconcile(ctx context.Context, d *appsv1.Deployment) error {
 		var n int
 		fmt.Sscan(rs.Annotations["deployment.kubernetes.io/revision"], &n)
 		revision = max(revision, n)
-		if sameTemplate(rs.Spec.Template, d.Spec.Template) {
+		if kube.SameTemplate(rs.Spec.Template, d.Spec.Template) {
 			current = rs
 		}
 	}

@@ -39,6 +39,7 @@ type fake struct {
 	hold      chan struct{} // if set, the releases are not answered before it is closed
 	changes   []deployer.Change
 	warnings  []string
+	waits     bool // the plan's NotRunning
 	planErr   error
 	apply     func(ctx context.Context, emit func(deployer.Event)) error
 	logs      []deployer.LogLine
@@ -74,10 +75,12 @@ func (f *fake) plan(name string) (*deployer.Plan, error) {
 		return nil, f.planErr
 	}
 	apply := f.apply
-	return deployer.NewPlan(slices.Clone(f.changes), f.warnings, func(ctx context.Context, emit func(deployer.Event)) error {
+	p := deployer.NewPlan(slices.Clone(f.changes), f.warnings, func(ctx context.Context, emit func(deployer.Event)) error {
 		f.call("apply")
 		return apply(ctx, emit)
-	}), nil
+	})
+	p.NotRunning = f.waits
+	return p, nil
 }
 
 func (f *fake) Plan(_ context.Context, app deployer.App) (*deployer.Plan, error) {
@@ -593,7 +596,7 @@ func TestResumeKnowsOnlyWhatItHears(t *testing.T) {
 	mustShow(t, app, "Changes already made stay")
 	app.Press("id:plan-again")
 	app.WaitFor("id:changes", wait)
-	if shows(app, "never seen healthy") {
+	if shows(app, "not known whether this release was healthy") {
 		t.Error("a release known to be healthy is called unhealthy, as only its ID was given")
 	}
 }
@@ -706,7 +709,7 @@ func TestFailures(t *testing.T) {
 func TestEmptyPlan(t *testing.T) {
 	t.Parallel()
 	f := newFake()
-	f.changes = nil
+	f.changes, f.status.Image = nil, testApp().Image
 	app := start(t, f)
 	app.Press("id:review-changes")
 	app.WaitFor("text:Already up to date", wait)
@@ -725,6 +728,220 @@ func TestEmptyPlan(t *testing.T) {
 	app.WaitFor("text:Deployed and healthy", wait)
 }
 
+// TestPending has a change that someone has to act on: it is neither healthy nor a failure, and what to do is on screen without the words every such error ends with.
+func TestPending(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.apply = func(_ context.Context, emit func(deployer.Event)) error {
+		emit(deployer.Event{Change: 0, Done: true})
+		return fmt.Errorf("https://git.test/acme/deploy/pull/7 waits to be merged for %s: %w", marker, deployer.ErrPending)
+	}
+	app := start(t, f)
+	openPlan(t, app)
+	app.Press("id:apply")
+	app.WaitFor("text:Not deployed yet", wait)
+	mustShow(t, app, "https://git.test/acme/deploy/pull/7 waits to be merged for [secret]")
+	for _, wrong := range []string{"Deployed and healthy", "Could not finish", "already done", deployer.ErrPending.Error()} {
+		if shows(app, wrong) {
+			t.Errorf("%q is on screen", wrong)
+		}
+	}
+	if done, failed := len(app.Query("id:steps >> label:Done")), len(app.Query("id:steps >> label:Not done")); done != 1 || failed != 2 {
+		t.Errorf("%d steps are done and %d are not, want 1 and 2", done, failed)
+	}
+	f.set(func() { f.changes, f.waits = nil, true })
+	app.Press("role:button Plan again")
+	app.WaitFor("role:button Wait until healthy", wait)
+}
+
+// TestPendingAfterStop has the answer arrive just as the user stops waiting. It says more than that the user stopped.
+func TestPendingAfterStop(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.apply = func(ctx context.Context, _ func(deployer.Event)) error {
+		<-ctx.Done()
+		return fmt.Errorf("the pull request waits to be merged: %w", deployer.ErrPending)
+	}
+	app := start(t, f)
+	openPlan(t, app)
+	app.Press("id:apply")
+	app.Press("id:stop")
+	app.WaitFor("text:Not deployed yet", wait)
+	mustShow(t, app, "the pull request waits to be merged")
+}
+
+// TestEmptyPlanNotRunningYet has a plan with nothing to change while the platform still runs another image, as between a commit and its rollout.
+func TestEmptyPlanNotRunningYet(t *testing.T) {
+	t.Parallel()
+	const caution, good = "Nothing to change, not running yet", "Already up to date"
+	open := func(t *testing.T, image string, opts ...nsgotest.Option) (*fake, *nsgotest.App) {
+		f := newFake()
+		f.changes, f.status.Image, f.waits = nil, image, true
+		app := start(t, f, opts...)
+		app.WaitUntil(wait, func() bool { return image == "" || app.Exists("id:image") })
+		return f, app
+	}
+	t.Run("deploy", func(t *testing.T) {
+		t.Parallel()
+		f, app := open(t, "registry.test/web:v3")
+		app.Press("id:review-changes")
+		app.WaitFor("text:"+caution, wait)
+		if shows(app, good) {
+			t.Error("the plan is called up to date as well")
+		}
+		app.WaitFor("role:button Wait until healthy", wait)
+
+		// It arrives while the plan is on screen.
+		f.set(func() { f.status.Image = "registry.test/web:v4" })
+		app.Advance(pollStill + time.Second)
+		app.WaitFor("text:"+good, wait)
+		if shows(app, caution) || app.Exists("id:apply") {
+			t.Error("there is still something to wait for")
+		}
+		f.set(func() { f.status.Image = "registry.test/web:v3" })
+		app.Advance(pollStill + time.Second)
+		app.WaitFor("role:button Wait until healthy", wait)
+		app.Press("role:button Wait until healthy")
+		app.WaitFor("text:Deployed and healthy", wait)
+	})
+	t.Run("rollback", func(t *testing.T) {
+		t.Parallel()
+		// The image of the release decides, not the one the app would deploy.
+		_, app := open(t, "registry.test/web:v2")
+		app.Press("id:release-r2 >> id:roll-back")
+		app.WaitFor("text:"+good, wait)
+		app.Press("id:leave")
+		app.Press("id:release-r1 >> id:roll-back")
+		app.WaitFor("text:"+caution, wait)
+	})
+	t.Run("destroy", func(t *testing.T) {
+		t.Parallel()
+		_, app := open(t, "registry.test/web:v3")
+		app.Press("id:more")
+		app.Press("id:destroy")
+		app.WaitFor("text:"+good, wait)
+	})
+	t.Run("unknown image", func(t *testing.T) {
+		t.Parallel()
+		_, app := open(t, "")
+		app.Press("id:review-changes")
+		app.WaitFor("text:"+good, wait)
+	})
+	t.Run("Chinese", func(t *testing.T) {
+		t.Parallel()
+		_, app := open(t, "registry.test/web:v3", nsgotest.Locale("zh-CN"))
+		app.Press("id:release-r2 >> id:roll-back")
+		app.WaitFor("text:无需变更，但尚未运行", wait)
+		mustShow(t, app, "不清楚这个版本是否健康过。", "等待健康")
+	})
+}
+
+// TestEmptyPlanOfAPinnedRelease has a platform that runs a tag by its digest, as Fly.io does after a rollback. The release runs, although the two names differ.
+func TestEmptyPlanOfAPinnedRelease(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.changes, f.status.Image = nil, "registry.test/web@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	app := start(t, f)
+	app.Press("id:release-r1 >> id:roll-back")
+	app.WaitFor("text:Already up to date", wait)
+	if shows(app, "not running yet") || app.Exists("id:apply") {
+		t.Errorf("there is something to wait for:\n%s", strings.Join(app.Texts(), "\n"))
+	}
+}
+
+// TestBackToTheReleaseThatServes has a release that failed before the platform had it, as when Argo CD cannot sync a commit.
+func TestBackToTheReleaseThatServes(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	app := start(t, f)
+	const button = "id:release-r3 >> id:roll-back"
+	if app.Exists(button) {
+		t.Error("going back to what runs is offered while nothing failed")
+	}
+	f.set(func() { f.status.State, f.status.NewerFailed = deployer.Failing, true })
+	app.Press("id:refresh")
+	app.WaitFor(button, wait)
+	app.Press("id:more")
+	if !app.Enabled("id:roll-back-last") {
+		t.Error("the menu does not offer it")
+	}
+	app.Key("Escape")
+	app.Press(button)
+	app.WaitFor("text:Roll back web to r3", wait)
+	app.WaitUntil(wait, func() bool { return f.called("rollback r3") == 1 })
+}
+
+// TestStopWaitsForTheTarget is what a host does before it ends: a target may have files to delete.
+func TestStopWaitsForTheTarget(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	cancelled, clean := make(chan struct{}), make(chan struct{})
+	f.apply = func(ctx context.Context, _ func(deployer.Event)) error {
+		<-ctx.Done()
+		close(cancelled)
+		<-clean
+		return ctx.Err()
+	}
+	var m *Model
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		m = Bind(cx, f, testApp())
+		return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{Panel{Model: m}}}
+	}, nsgotest.Size(900, 700), nsgotest.Idiom(core.IdiomDesktop))
+	app.WaitFor("id:release-r3", wait)
+	stop := func() (ended <-chan struct{}) {
+		app.Post(func() { ended = m.Stop() })
+		app.Settle()
+		return ended
+	}
+	idle := func() bool {
+		select {
+		case <-stop():
+			return true
+		default:
+			return false
+		}
+	}
+	if !idle() {
+		t.Fatal("there is something to wait for before a plan was asked for")
+	}
+	openPlan(t, app)
+	app.WaitUntil(wait, idle)
+	app.Press("id:apply")
+	app.WaitUntil(wait, func() bool { return f.called("apply") == 1 })
+	ended := stop()
+	<-cancelled
+	select {
+	case <-ended:
+		t.Fatal("the target has not returned yet")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(clean)
+	<-ended
+	app.WaitFor("text:Stopped", wait)
+}
+
+func TestSameImage(t *testing.T) {
+	t.Parallel()
+	const digest = "@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	for _, tc := range []struct {
+		a, b string
+		same bool
+	}{
+		{"acme/web:1", "docker.io/acme/web:1", true},
+		{"nginx", "docker.io/library/nginx:latest", true},
+		{"acme/web:1" + digest, "acme/web" + digest, true},
+		{"acme/web:1", "acme/web:2", false},
+		{"acme/web:1", "ghcr.io/acme/web:1", false},
+		{"acme/web:1", "acme/web" + digest, false},
+		{"Not An Image", "Not An Image", true},
+		{"Not An Image", "acme/web:1", false},
+	} {
+		if got := sameImage(tc.a, tc.b); got != tc.same {
+			t.Errorf("%s and %s: %v", tc.a, tc.b, got)
+		}
+	}
+}
+
 func TestRollback(t *testing.T) {
 	t.Parallel()
 	f := newFake()
@@ -739,7 +956,7 @@ func TestRollback(t *testing.T) {
 	app.Press("id:roll-back-last")
 	app.WaitFor("text:Roll back web to r1", wait)
 	app.WaitFor("id:changes", wait)
-	if f.called("rollback r1") != 1 || shows(app, "never seen healthy") {
+	if f.called("rollback r1") != 1 || shows(app, "whether this release was healthy") {
 		t.Errorf("calls %v", f.calls)
 	}
 	app.Press("role:button Apply 2 changes")
@@ -749,7 +966,7 @@ func TestRollback(t *testing.T) {
 	app.WaitFor("id:release-r2 >> id:roll-back", wait)
 	app.Press("id:release-r2 >> id:roll-back")
 	app.WaitFor("id:changes", wait)
-	mustShow(t, app, "This release was never seen healthy.")
+	mustShow(t, app, "It is not known whether this release was healthy.")
 }
 
 func TestDestroyNeedsTheName(t *testing.T) {

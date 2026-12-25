@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/nsgo-dev/nsgo-deployer/internal/diff"
+	"github.com/nsgo-dev/nsgo-deployer/internal/kube"
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
 
@@ -41,9 +42,9 @@ var (
 		"apiVersion": true, "kind": true, "type": true, "immutable": true,
 		"metadata.name": true, "metadata.labels." + appLabel: true, "metadata.labels." + managedByLabel: true,
 		"spec.minReadySeconds": true, "spec.replicas": true,
-		"spec.template.metadata.labels." + appLabel:                 true,
-		"spec.template.metadata.annotations." + releaseAnnotation:   true,
-		"spec.template.metadata.annotations." + containerAnnotation: true,
+		"spec.template.metadata.labels." + appLabel:                      true,
+		"spec.template.metadata.annotations." + releaseAnnotation:        true,
+		"spec.template.metadata.annotations." + kube.ContainerAnnotation: true,
 	}
 	plainTrees      = []string{"spec.selector", "spec.ports", "spec.template.spec.imagePullSecrets"}
 	plainContainer  = map[string]bool{".name": true, ".image": true, ".readinessProbe.httpGet.port": true}

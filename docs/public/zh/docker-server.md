@@ -2,7 +2,7 @@
 title: Docker 服务器
 description: 通过 SSH 部署到装有 Docker 的 Linux 服务器，不中断服务，并为你的域名申请 Let's Encrypt 证书。
 group: 平台
-order: 11
+order: 12
 ---
 
 ```yaml

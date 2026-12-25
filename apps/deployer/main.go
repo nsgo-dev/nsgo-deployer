@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"runtime"
 
 	"github.com/nsgo-dev/nsgo"
@@ -23,11 +24,17 @@ func run(cx *core.Scope, b backend, secrets secretStore) {
 	desktop.OnOpenFiles(cx, func(paths []string) { a.add(paths...) })
 	// Quitting would stop an apply half way, so the user is asked first unless the system insists.
 	desktop.OnQuitRequest(cx, func(q *desktop.QuitRequest) {
-		if q.Forced() || !core.Untracked(cx, func() bool { return a.applying(a.projects.Get()...) }) {
+		if q.Forced() {
 			return
 		}
-		a.quit.Set(q.Defer())
+		if core.Untracked(cx, func() bool { return a.applying(a.projects.Get()...) }) {
+			a.quit.Set(q.Defer())
+		} else if ended := a.stop(); len(ended) > 0 {
+			quitAfter(ended, q.Defer())
+		}
 	})
+	// A quit that cannot be held up leaves a moment to stop.
+	cx.OnQuit(func(ctx context.Context) { waitFor(ctx, a.stop()) })
 	// A Mac's menu bar belongs to the app. Elsewhere a menu belongs to a window, and so do its shortcuts.
 	setMenu := func(cx *core.Scope) {
 		cx.Effect(func() { desktop.SetApplicationMenu(cx, a.menu()) })

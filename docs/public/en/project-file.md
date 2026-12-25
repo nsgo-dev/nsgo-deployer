@@ -40,7 +40,9 @@ An unknown key is an error, so a typo cannot drop a setting silently.
 | `healthPath` | An HTTP path that must answer with success before a release counts as [healthy](#health). Needs `port` |
 | `env` | [Plain variables](#variables). Anyone who can read the deployment can read them |
 | `secrets` | Names of [secrets](#secrets) |
-| `replicas` | How many to run. Left out, it keeps the current count, or 1 at first. 0 stops the app, which Railway does not support |
+| `replicas` | How many to run. Left out, it keeps the current count, or 1 at first. 0 stops the app, which Railway and Argo CD do not support |
+
+A target for [Argo CD](argo-cd.md) uses only `name` and `image`. The manifests in Git say the rest, and a plan warns about what it leaves out.
 
 ## targets
 
@@ -49,11 +51,12 @@ A map from a name of your choice to one platform and its settings:
 | Key | Settings |
 | --- | --- |
 | `k8s` | [Kubernetes](kubernetes.md#settings) |
+| `argocd` | [Argo CD](argo-cd.md#settings) |
 | `fly` | [Fly.io](fly.md#settings) |
 | `railway` | [Railway](railway.md#settings) |
 | `dockerhost` | [Docker server](docker-server.md#settings) |
 
-A target may also have `env`, which is added to the app's and wins over it, and `replicas`, which replaces the app's.
+A target may also have `env`, which is added to the app's and wins over it, and `replicas`, which replaces the app's. Under an `argocd` target both are an error.
 
 ## Variables
 
@@ -93,6 +96,7 @@ A deploy ends when the new release is healthy, or fails when it does not get the
 | | With `healthPath` | Without it |
 | --- | --- | --- |
 | Kubernetes | A readiness probe on the path | Up for 10 seconds |
+| Argo CD | The readiness probe in your manifests; see [Argo CD](argo-cd.md#how-a-deploy-runs) | The same |
 | Fly.io | A health check on the path | Up for 10 seconds |
 | Railway | Railway's health check on the path | Up for 75 seconds |
 | Docker server | The path answers 200 to 299 | Up for 5 seconds and, with a `port`, `GET /` answers 200 to 299 |
@@ -102,6 +106,7 @@ A deploy ends when the new release is healthy, or fails when it does not get the
 | Platform | How it gets the login |
 | --- | --- |
 | Kubernetes | [`pullSecret`](kubernetes.md#settings) names a Secret you made in the cluster |
+| Argo CD | Your manifests in Git say it |
 | Railway | [`registryUser`](railway.md#settings), with the password from the environment |
 | Docker server | [`registry`](docker-server.md#settings), with the password from the environment |
 | Fly.io | It takes none, so an image from another registry has to be public |

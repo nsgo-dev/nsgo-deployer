@@ -1,8 +1,10 @@
 // Command nsgo-deploy deploys the app described in nsgo-deployer.yaml.
 //
-// Credentials come from the environment and never from the project file: FLY_API_TOKEN for Fly.io, RAILWAY_TOKEN (one project) or RAILWAY_API_TOKEN (an account) for Railway, the normal kubeconfig for Kubernetes, and DEPLOY_SSH_KEY_FILE (with DEPLOY_SSH_KEY_PASSPHRASE if it is encrypted) or DEPLOY_SSH_PASSWORD for a Docker host. REGISTRY_PASSWORD goes with the registry user named in the file.
+// Credentials come from the environment and never from the project file: FLY_API_TOKEN for Fly.io, RAILWAY_TOKEN (one project) or RAILWAY_API_TOKEN (an account) for Railway, the normal kubeconfig for Kubernetes and Argo CD, and DEPLOY_SSH_KEY_FILE (with DEPLOY_SSH_KEY_PASSPHRASE if it is encrypted) or DEPLOY_SSH_PASSWORD for a Docker host. REGISTRY_PASSWORD goes with the registry user named in the file.
 //
 // Without those variables for Fly.io and Railway, the login of the fly or railway command line tool on this machine is used.
+//
+// For Argo CD, the Git repository is reached with the git of this machine and its logins, and a pull request on github.com is opened with gh.
 //
 // A project file names the servers, so a password must say where it belongs: DEPLOY_SSH_HOST is the server for DEPLOY_SSH_PASSWORD, and REGISTRY_SERVER the registry for REGISTRY_PASSWORD, with Docker Hub as the default. A registry password for a Docker host passes through that server and needs both.
 //
@@ -13,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
@@ -28,25 +31,38 @@ import (
 )
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	// Closing the terminal must not end this program before it has stopped git and deleted its files. Under nohup it goes on.
+	if !signal.Ignored(syscall.SIGHUP) {
+		signals = append(signals, syscall.SIGHUP)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), signals...)
 	c := command{
 		in: os.Stdin, out: os.Stdout, err: os.Stderr,
 		tty:  term.IsTerminal(int(os.Stdin.Fd())),
 		load: func(file string) (targets, error) { return load(file) },
 	}
-	err := c.run(ctx, os.Args[1:])
+	code := exitCode(c.run(ctx, os.Args[1:]), os.Stderr)
+	stop()
+	os.Exit(code)
+}
+
+// exitCode is what the command ends with after err, which it prints to w unless that is done already.
+func exitCode(err error, w io.Writer) int {
 	var key *dockerhost.HostKeyError
 	switch {
+	case err == nil:
+		return 0
 	case errors.Is(err, errUsage):
-		os.Exit(2)
-	case err != nil:
-		fmt.Fprintln(os.Stderr, "nsgo-deploy:", printable.Text(err.Error(), "\n\t"))
-		if errors.As(err, &key) && !key.Known {
-			fmt.Fprintf(os.Stderr, "If that is the fingerprint of your server, add this to the target's dockerhost settings:\n  hostKey: %q\n", key.Key)
-		}
-		os.Exit(1)
+		return 2
+	case errors.Is(err, errPending):
+		return 3
 	}
+	fmt.Fprintln(w, "nsgo-deploy:", printable.Text(err.Error(), "\n\t"))
+	if errors.As(err, &key) && !key.Known {
+		fmt.Fprintf(w, "If that is the fingerprint of your server, add this to the target's dockerhost settings:\n  hostKey: %q\n", key.Key)
+	}
+	return 1
 }
 
 type file struct{ *project.File }

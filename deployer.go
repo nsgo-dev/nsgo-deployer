@@ -19,9 +19,9 @@ import (
 type Target interface {
 	// Plan compares app with what is running and returns the changes that would make them match.
 	Plan(ctx context.Context, app App) (*Plan, error)
-	// PlanRollback returns the changes that bring back an earlier release. It uses today's secrets: a rollback never restores an old secret value.
+	// PlanRollback returns the changes that bring back an earlier release. It uses today's secrets: a rollback never restores an old secret value. With Argo CD only the image goes back.
 	PlanRollback(ctx context.Context, app, release string) (*Plan, error)
-	// PlanDestroy returns the changes that remove app. A platform that keeps an app as one thing, as Fly.io and Railway do, removes what others added to it too.
+	// PlanDestroy returns the changes that remove app. A platform that keeps an app as one thing, as Fly.io and Railway do, removes what others added to it too. With Argo CD the app is removed in Git and not from here, and the error is errors.ErrUnsupported.
 	PlanDestroy(ctx context.Context, app string) (*Plan, error)
 	// Status reports what is running now. An app that was never deployed is Absent, not an error.
 	Status(ctx context.Context, app string) (Status, error)
@@ -31,7 +31,7 @@ type Target interface {
 	Logs(ctx context.Context, app string, opts LogOptions) iter.Seq2[LogLine, error]
 }
 
-// App is what every platform supports. Everything else is in the target's own Config.
+// App is what every platform supports. Everything else is in the target's own Config. With Argo CD the manifests in Git say everything but the image, and a plan warns about what is set here and left out.
 type App struct {
 	Name       string            `json:"name"`
 	Image      string            `json:"image"`                // a digest is best; a tag can move
@@ -39,7 +39,7 @@ type App struct {
 	Secrets    map[string]Secret `json:"-"`                    // a zero Secret keeps the value already on the platform
 	Port       int               `json:"port,omitempty"`       // 0 is a worker without a port; otherwise PORT is set too
 	HealthPath string            `json:"healthPath,omitempty"` // the platform's HTTP check on this path must pass; needs Port
-	Replicas   *int              `json:"replicas,omitempty"`   // nil keeps the current count, or 1 on the first deploy; 0 stops the app, except on Railway, whose Plan then returns an error that is errors.ErrUnsupported
+	Replicas   *int              `json:"replicas,omitempty"`   // nil keeps the current count, or 1 on the first deploy; 0 stops the app, except on Railway and with Argo CD, whose Plan then returns an error that is errors.ErrUnsupported
 }
 
 var (
@@ -171,6 +171,8 @@ var (
 	ErrNotOwned = errors.New("resource exists and was not created by this library")
 	// ErrUnhealthy means the new release did not become healthy.
 	ErrUnhealthy = errors.New("the new release did not become healthy")
+	// ErrPending means that the change is made but is not running yet, because it waits for something outside this library, such as somebody who merges a pull request. Nothing failed. A Target puts the reason before it, as in "the pull request waits to be merged: %w".
+	ErrPending = errors.New("the change is made but not deployed yet")
 	// ErrPlanUsed means Apply was called twice on one plan.
 	ErrPlanUsed = errors.New("plan was already applied")
 	// ErrNoRelease means the release asked for does not exist or cannot be restored.

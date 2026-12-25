@@ -29,6 +29,8 @@ targets:
     dockerhost: {host: box.example.com, user: deploy, registry: {server: ghcr.io, username: me}}
   staging:
     k8s: {context: kind-dev, namespace: web, deploymentPatch: {spec: {minReadySeconds: 5}}}
+  cluster:
+    argocd: {repository: "git@github.com:acme/deploy.git", context: prod, application: shop-prod, deployment: storefront, pullRequest: true}
 `
 
 func TestOpen(t *testing.T) {
@@ -36,7 +38,7 @@ func TestOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(f.TargetNames(), ","); got != "box,production,staging" {
+	if got := strings.Join(f.TargetNames(), ","); got != "box,cluster,production,staging" {
 		t.Errorf("targets %s", got)
 	}
 	target, app, err := f.Open("production", Credentials{
@@ -211,14 +213,19 @@ func TestRoundTrip(t *testing.T) {
 
 func TestParseRefuses(t *testing.T) {
 	for name, tc := range map[string]struct{ edit, with, want string }{
-		"typo":            {"healthPath", "healthpth", "healthpth"},
-		"token in file":   {"org: personal", "org: personal, token: abc", "token"},
-		"kubeconfig path": {"context: kind-dev", "kubeconfig: /tmp/evil", "kubeconfig"},
-		"two platforms":   {"    replicas: 3", "    k8s: {}", "exactly one"},
-		"bad app":         {"name: web", "name: Web!", "app name"},
-		"secret as env":   {"LOG: warn", "API_KEY: abc", "both an env"},
+		"typo":                        {"healthPath", "healthpth", "healthpth"},
+		"token in file":               {"org: personal", "org: personal, token: abc", "token"},
+		"kubeconfig path":             {"context: kind-dev", "kubeconfig: /tmp/evil", "kubeconfig"},
+		"two platforms":               {"    replicas: 3", "    k8s: {}", "exactly one"},
+		"bad app":                     {"name: web", "name: Web!", "app name"},
+		"secret as env":               {"LOG: warn", "API_KEY: abc", "both an env"},
+		"argocd env":                  {"pullRequest: true}", "pullRequest: true}\n    env: {LOG: warn}", "target cluster: env and replicas cannot be set for argocd"},
+		"argocd replicas":             {"pullRequest: true}", "pullRequest: true}\n    replicas: 2", "target cluster: env and replicas cannot be set for argocd"},
+		"argocd and k8s":              {"pullRequest: true}", "pullRequest: true}\n    k8s: {}", "found 2"},
+		"token in the repository":     {"git@github.com:acme/deploy.git", "https://hidden-token@github.com/acme/deploy.git", "user name, password or token"},
+		"a program as the repository": {"git@github.com:acme/deploy.git", "ext::sh -c hidden-token", "https or ssh Git address"},
 	} {
-		if _, err := Parse([]byte(strings.Replace(sample, tc.edit, tc.with, 1))); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if _, err := Parse([]byte(strings.Replace(sample, tc.edit, tc.with, 1))); err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "hidden-token") {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -304,5 +311,57 @@ func TestUnusedRegistryPassword(t *testing.T) {
 	}
 	if _, _, err := f.Open("t", Credentials{RailwayToken: deployer.NewSecret("token"), RegistryPassword: deployer.NewSecret("p"), RegistryServer: "ghcr.io"}); err != nil {
 		t.Error(err)
+	}
+}
+
+// TestOpenWithoutAPlatform opens a target that did not come from Parse, which would have refused it.
+func TestOpenWithoutAPlatform(t *testing.T) {
+	f := &File{App: App{App: deployer.App{Name: "web", Image: "acme/web:1"}}, Targets: map[string]Target{"prod": {}}}
+	if target, _, err := f.Open("prod", Credentials{}); err == nil || target != nil || !strings.Contains(err.Error(), "target prod: no platform is set") {
+		t.Errorf("target %v, error %v", target, err)
+	}
+}
+
+// TestArgoCD opens targets from a file that also serves other platforms, whose port, variables and secrets the plan only warns about.
+func TestArgoCD(t *testing.T) {
+	f, err := Parse([]byte(`
+app: {name: web, image: "ghcr.io/acme/web:2.9.0", port: 8080, env: {LOG: info}, secrets: [API_KEY], replicas: 2}
+targets:
+  fly: {fly: {org: acme, region: nrt}}
+  main: {argocd: {repository: "https://github.com/acme/deploy.git"}}
+  shop: {argocd: {repository: "git@github.com:acme/deploy.git", context: staging, application: shop-prod}}
+  unnamed: {argocd: {}}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kubeconfig := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(kubeconfig, []byte(`{apiVersion: v1, kind: Config, current-context: production, users: [{name: u, user: {token: hidden-token}}],
+clusters: [{name: s, cluster: {server: "https://staging.invalid"}}, {name: p, cluster: {server: "https://production.invalid"}}],
+contexts: [{name: staging, context: {cluster: s, user: u}}, {name: production, context: {cluster: p, user: u}}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string][2]string{
+		"main":    {"Argo CD application with the name of the app, the current Kubernetes context", "Argo CD application argocd/web, Kubernetes context production at https://production.invalid, repository github.com/acme/deploy"},
+		"shop":    {"Argo CD application shop-prod, Kubernetes context staging", "Argo CD application argocd/shop-prod, Kubernetes context staging at https://staging.invalid, repository github.com/acme/deploy"},
+		"unnamed": {"Argo CD application with the name of the app, the current Kubernetes context", "Argo CD application argocd/web, Kubernetes context production at https://production.invalid"},
+	} {
+		target := f.Targets[name]
+		if got := target.Platform(); got != "argocd" {
+			t.Errorf("%s: platform %q", name, got)
+		}
+		if got := target.Destination(nil); got != want[0] {
+			t.Errorf("%s: unopened it says %q", name, got)
+		}
+		opened, _, err := f.Open(name, Credentials{Kubeconfig: kubeconfig})
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		if got := target.Destination(opened); got != want[1] {
+			t.Errorf("%s: it says %q", name, got)
+		}
+	}
+	if f.Targets["main"].ArgoCD.Application != "" {
+		t.Error("opening a target changed the file")
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/noconsole"
 )
 
 // Where Railway answers; tests change them.
@@ -224,7 +225,7 @@ func RailwayTool() (tokens func(context.Context) (deployer.Secret, error), ok bo
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, path, "whoami")
-		noConsole(cmd)
+		noconsole.Set(cmd)
 		_ = cmd.Run() // what it left in its file says whether it worked
 		if t, err = readRailwayTool(); err != nil {
 			return deployer.Secret{}, err

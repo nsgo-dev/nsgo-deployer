@@ -44,6 +44,7 @@ var platformFields = map[string][]field{
 	platformKubernetes: {{name: "context", optional: true}, {name: "namespace", optional: true}},
 	platformRailway:    {{name: "project"}, {name: "environment", placeholder: "production"}},
 	platformDocker:     {{name: "host"}, {name: "user", placeholder: "root"}, {name: "domain", placeholder: "app.example.com", optional: true}},
+	platformArgoCD:     {{name: "repository", placeholder: "git@github.com:acme/deploy.git"}, {name: "application", optional: true}, {name: "deployment", optional: true}, {name: "context", optional: true}},
 }
 
 // describe opens the form for a new project file.
@@ -72,10 +73,13 @@ func (a *app) describe() {
 
 func (f *projectForm) value(name string) string { return strings.TrimSpace(f.fields[name].Get()) }
 
+// hasPort reports whether the platform takes a port and a health path. With Argo CD the manifests in Git say both. The caller follows it.
+func (f *projectForm) hasPort() bool { return f.platform.Get() != platformArgoCD }
+
 // port is the port typed, 0 for none, and whether it is one.
 func (f *projectForm) port() (int, bool) {
 	text := f.value(fieldPort)
-	if text == "" {
+	if text == "" || !f.hasPort() {
 		return 0, true
 	}
 	n, err := strconv.Atoi(text)
@@ -115,7 +119,10 @@ func (f *projectForm) file() string { return filepath.Join(f.folder.Get(), fileN
 func (f *projectForm) project() newProject {
 	port, _ := f.port()
 	p := newProject{Target: f.value(fieldTarget), Platform: f.platform.Get(), Settings: map[string]string{},
-		App: deployer.App{Name: f.value(fieldApp), Image: f.value(fieldImage), Port: port, HealthPath: f.value(fieldHealth)}}
+		App: deployer.App{Name: f.value(fieldApp), Image: f.value(fieldImage), Port: port}}
+	if f.hasPort() {
+		p.App.HealthPath = f.value(fieldHealth)
+	}
 	for _, d := range platformFields[p.Platform] {
 		if v := f.value(d.name); v != "" {
 			p.Settings[d.name] = v
@@ -163,7 +170,7 @@ func (v *view) newProject() core.Node {
 		if !open {
 			a.form.Set(nil)
 		}
-	}, NoCloseOnBackdropPress: true, Title: m.FormTitle(), TestID: "new-project-form", Style: core.Style{Width: core.Pt(520)},
+	}, NoCloseOnBackdropPress: true, Title: m.FormTitle(), TestID: "new-project-form", Style: core.Style{Width: core.Pt(580)},
 		Children: []core.Node{
 			// Scrolls in a window too low for every field. The room at the sides keeps the focus rings whole, which the scroll's edges would cut, and on the right the scrollbar off the fields.
 			core.Scroll{TestID: "form-fields", Style: core.Style{FlexShrink: core.Shrink(1), MinHeight: core.Pt(0), Margin: core.Edges{Left: -4, Right: -16}}, Children: []core.Node{
@@ -183,6 +190,7 @@ func (v *view) projectFields(f *projectForm) core.Node {
 	titles := map[string]string{
 		fieldTarget: m.TargetName(), fieldApp: m.NameLabel(), fieldImage: m.Image(), fieldPort: m.Port(), fieldHealth: m.HealthPath(),
 		"org": m.Organization(), "region": m.Region(), "context": m.Context(), "namespace": m.Namespace(), "project": m.Project(), "environment": m.Environment(), "host": m.Host(), "user": m.User(), "domain": m.Domain(),
+		"repository": m.Repository(), "application": m.Application(), "deployment": m.Deployment(),
 	}
 	input := func(d field) core.Node {
 		sig, title := f.fields[d.name], titles[d.name]
@@ -198,15 +206,19 @@ func (v *view) projectFields(f *projectForm) core.Node {
 		group(m.FormApp(),
 			input(field{name: fieldApp, placeholder: "web"}),
 			input(field{name: fieldImage, placeholder: "ghcr.io/acme/web@sha256:…"}),
-			input(field{name: fieldPort, optional: true}),
-			core.Show{When: func() bool { _, ok := f.port(); return !ok }, Then: func(*core.Scope) core.Node {
-				return core.Text{Content: m.PortInvalid(), Style: core.Style{FontSize: 12, FontWeight: ui.Regular, Color: core.ColorDanger}}
-			}},
-			input(field{name: fieldHealth, placeholder: "/healthz", optional: true})),
+			core.Show{When: f.hasPort, Then: func(*core.Scope) core.Node {
+				return core.View{Style: core.Style{Gap: 8}, Children: []core.Node{
+					input(field{name: fieldPort, optional: true}),
+					core.Show{When: func() bool { _, ok := f.port(); return !ok }, Then: func(*core.Scope) core.Node {
+						return core.Text{Content: m.PortInvalid(), Style: core.Style{FontSize: 12, FontWeight: ui.Regular, Color: core.ColorDanger}}
+					}},
+					input(field{name: fieldHealth, placeholder: "/healthz", optional: true}),
+				}}
+			}}),
 		group(m.FormTarget(),
 			input(field{name: fieldTarget}),
 			v.formRow(m.Platform(), ui.Tabs[string]{Label: m.Platform(), Value: f.platform.Get, OnChange: f.platform.Set, TestID: "platform", Options: []ui.Option[string]{
-				{Value: platformFly, Label: "Fly", TestID: "platform-fly"}, {Value: platformKubernetes, Label: "Kubernetes", TestID: "platform-kubernetes"}, {Value: platformRailway, Label: "Railway", TestID: "platform-railway"}, {Value: platformDocker, Label: "Docker", TestID: "platform-docker"},
+				{Value: platformFly, Label: "Fly", TestID: "platform-fly"}, {Value: platformKubernetes, Label: "Kubernetes", TestID: "platform-kubernetes"}, {Value: platformRailway, Label: "Railway", TestID: "platform-railway"}, {Value: platformDocker, Label: "Docker", TestID: "platform-docker"}, {Value: platformArgoCD, Label: "Argo CD", TestID: "platform-argocd"},
 			}}),
 			core.Dynamic(func(*core.Scope) core.Node {
 				platform := f.platform.Get()

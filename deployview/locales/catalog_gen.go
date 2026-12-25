@@ -121,8 +121,9 @@ const (
 	textPlanning
 	textPlanFailed
 	textUpToDate
+	textNotRunning
 	textWaitHealthy
-	textNeverHealthy
+	textHealthUnknown
 	textWarnings
 	textCreate
 	textUpdate
@@ -139,6 +140,7 @@ const (
 	textDeployed
 	textRolledBack
 	textDestroyed
+	textPending
 	textStopped
 	textStoppedDetail
 	textStale
@@ -196,8 +198,9 @@ var keyOfText = [numTexts]string{
 	"planning",
 	"planFailed",
 	"upToDate",
+	"notRunning",
 	"waitHealthy",
-	"neverHealthy",
+	"healthUnknown",
 	"warnings",
 	"create",
 	"update",
@@ -214,6 +217,7 @@ var keyOfText = [numTexts]string{
 	"deployed",
 	"rolledBack",
 	"destroyed",
+	"pending",
 	"stopped",
 	"stoppedDetail",
 	"stale",
@@ -237,23 +241,23 @@ var keyOfText = [numTexts]string{
 }
 
 // textsEn are the messages without arguments in en.
-var textsEn = i18n.NewTexts("Not deployedUpdatingRunningStoppedFailingImageReleaseAddressProblemsLoading…RefreshMore actionsReview changesRoll backRoll back to the last healthy releaseDestroyDestroy…Try againCancelCloseReleasesLogsReleases or logsNo releases yetCurrentHealthyNot verifiedLast healthyWorking out what would change…Could not planAlready up to dateWait until healthyThis release was never seen healthy.WarningsCreateUpdateDeleteremovedChanged outsideCopyStopStopping…ApplyingWaiting until healthyDoneNot doneDeployed and healthyRolled back and healthyDestroyedStoppedChanges already made stay, and the platform may go on with the rollout. Plan again to complete it.The live state changed after this plan was madeNothing more was changed. Plan again to see what is different now.The new release did not become healthyCould not finishPlan againFollowTime rangeLast 15 minutesLast hourLast 24 hoursEverythingNo log linesWaiting for log linesThe log stream brokeReloadCopy all linesCould not read what is runningCould not read the releases",
+var textsEn = i18n.NewTexts("Not deployedUpdatingRunningStoppedFailingImageReleaseAddressProblemsLoading…RefreshMore actionsReview changesRoll backRoll back to the last healthy releaseDestroyDestroy…Try againCancelCloseReleasesLogsReleases or logsNo releases yetCurrentHealthyNot verifiedLast healthyWorking out what would change…Could not planAlready up to dateNothing to change, not running yetWait until healthyIt is not known whether this release was healthy.WarningsCreateUpdateDeleteremovedChanged outsideCopyStopStopping…ApplyingWaiting until healthyDoneNot doneDeployed and healthyRolled back and healthyDestroyedNot deployed yetStoppedChanges already made stay, and the platform may go on with the rollout. Plan again to complete it.The live state changed after this plan was madeNothing more was changed. Plan again to see what is different now.The new release did not become healthyCould not finishPlan againFollowTime rangeLast 15 minutesLast hourLast 24 hoursEverythingNo log linesWaiting for log linesThe log stream brokeReloadCopy all linesCould not read what is runningCould not read the releases",
 	[]uint16{
 		12, 8, 7, 7, 7, 5, 7, 7, 8, 10, 7, 12, 14, 9, 37, 7,
-		10, 9, 6, 5, 8, 4, 16, 15, 7, 7, 12, 12, 32, 14, 18, 18,
-		36, 8, 6, 6, 6, 7, 15, 4, 4, 11, 8, 21, 4, 8, 20, 23,
-		9, 7, 98, 47, 66, 38, 16, 10, 6, 10, 15, 9, 13, 10, 12, 21,
-		20, 6, 14, 30, 27,
+		10, 9, 6, 5, 8, 4, 16, 15, 7, 7, 12, 12, 32, 14, 18, 34,
+		18, 49, 8, 6, 6, 6, 7, 15, 4, 4, 11, 8, 21, 4, 8, 20,
+		23, 9, 16, 7, 98, 47, 66, 38, 16, 10, 6, 10, 15, 9, 13, 10,
+		12, 21, 20, 6, 14, 30, 27,
 	})
 
 // textsZhHans are the messages without arguments in zh-Hans.
-var textsZhHans = i18n.NewTexts("未部署更新中运行中已停止异常镜像版本地址问题加载中…刷新更多操作查看变更回滚回滚到上一个健康版本销毁销毁…重试取消关闭版本日志版本或日志还没有版本当前健康未验证上一个健康版本正在计算变更…无法生成计划已是最新等待健康这个版本从未被确认为健康。注意创建更新删除已移除外部修改复制停止正在停止…正在应用等待健康完成未完成已部署，运行健康已回滚，运行健康已销毁已停止已做的变更会保留，平台可能会继续发布。重新计划即可接着完成。生成计划后，线上状态发生了变化没有再做任何变更。重新计划即可看到现在的差异。新版本未能达到健康状态未能完成重新计划跟随时间范围最近 15 分钟最近 1 小时最近 24 小时全部没有日志等待日志日志流中断重新加载复制全部日志无法读取运行状态无法读取版本",
+var textsZhHans = i18n.NewTexts("未部署更新中运行中已停止异常镜像版本地址问题加载中…刷新更多操作查看变更回滚回滚到上一个健康版本销毁销毁…重试取消关闭版本日志版本或日志还没有版本当前健康未验证上一个健康版本正在计算变更…无法生成计划已是最新无需变更，但尚未运行等待健康不清楚这个版本是否健康过。注意创建更新删除已移除外部修改复制停止正在停止…正在应用等待健康完成未完成已部署，运行健康已回滚，运行健康已销毁尚未部署已停止已做的变更会保留，平台可能会继续发布。重新计划即可接着完成。生成计划后，线上状态发生了变化没有再做任何变更。重新计划即可看到现在的差异。新版本未能达到健康状态未能完成重新计划跟随时间范围最近 15 分钟最近 1 小时最近 24 小时全部没有日志等待日志日志流中断重新加载复制全部日志无法读取运行状态无法读取版本",
 	[]uint16{
 		9, 9, 9, 9, 6, 6, 6, 6, 6, 12, 6, 12, 12, 6, 30, 6,
-		9, 6, 6, 6, 6, 6, 15, 15, 6, 6, 9, 21, 21, 18, 12, 12,
-		39, 6, 6, 6, 6, 9, 12, 6, 6, 15, 12, 12, 6, 9, 24, 24,
-		9, 9, 90, 45, 69, 33, 12, 12, 6, 12, 16, 15, 16, 6, 12, 12,
-		15, 12, 18, 24, 18,
+		9, 6, 6, 6, 6, 6, 15, 15, 6, 6, 9, 21, 21, 18, 12, 30,
+		12, 39, 6, 6, 6, 6, 9, 12, 6, 6, 15, 12, 12, 6, 9, 24,
+		24, 9, 12, 9, 90, 45, 69, 33, 12, 12, 6, 12, 16, 15, 16, 6,
+		12, 12, 15, 12, 18, 24, 18,
 	})
 
 // texts returns the messages without arguments in lang, nil for a
@@ -903,6 +907,15 @@ func UpToDate(cx *core.Scope) string { return textFor(cx, textUpToDate) }
 // UpToDate is the package's UpToDate in the language of msgs.
 func (msgs Messages) UpToDate() string { return msgs.text(textUpToDate) }
 
+// NotRunning says "Nothing to change, not running yet"
+// in the language the app shows under cx.
+//
+// The plan is empty because the change was made before, but another image still runs.
+func NotRunning(cx *core.Scope) string { return textFor(cx, textNotRunning) }
+
+// NotRunning is the package's NotRunning in the language of msgs.
+func (msgs Messages) NotRunning() string { return msgs.text(textNotRunning) }
+
 // WaitHealthy says "Wait until healthy"
 // in the language the app shows under cx.
 func WaitHealthy(cx *core.Scope) string { return textFor(cx, textWaitHealthy) }
@@ -910,12 +923,12 @@ func WaitHealthy(cx *core.Scope) string { return textFor(cx, textWaitHealthy) }
 // WaitHealthy is the package's WaitHealthy in the language of msgs.
 func (msgs Messages) WaitHealthy() string { return msgs.text(textWaitHealthy) }
 
-// NeverHealthy says "This release was never seen healthy."
+// HealthUnknown says "It is not known whether this release was healthy."
 // in the language the app shows under cx.
-func NeverHealthy(cx *core.Scope) string { return textFor(cx, textNeverHealthy) }
+func HealthUnknown(cx *core.Scope) string { return textFor(cx, textHealthUnknown) }
 
-// NeverHealthy is the package's NeverHealthy in the language of msgs.
-func (msgs Messages) NeverHealthy() string { return msgs.text(textNeverHealthy) }
+// HealthUnknown is the package's HealthUnknown in the language of msgs.
+func (msgs Messages) HealthUnknown() string { return msgs.text(textHealthUnknown) }
 
 // Warnings says "Warnings"
 // in the language the app shows under cx.
@@ -1169,6 +1182,15 @@ func Destroyed(cx *core.Scope) string { return textFor(cx, textDestroyed) }
 
 // Destroyed is the package's Destroyed in the language of msgs.
 func (msgs Messages) Destroyed() string { return msgs.text(textDestroyed) }
+
+// Pending says "Not deployed yet"
+// in the language the app shows under cx.
+//
+// The change is made and waits for something else before it runs, such as a pull request to be merged. The reason follows.
+func Pending(cx *core.Scope) string { return textFor(cx, textPending) }
+
+// Pending is the package's Pending in the language of msgs.
+func (msgs Messages) Pending() string { return msgs.text(textPending) }
 
 // Stopped says "Stopped"
 // in the language the app shows under cx.

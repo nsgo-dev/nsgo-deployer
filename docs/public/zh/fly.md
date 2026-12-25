@@ -2,7 +2,7 @@
 title: Fly.io
 description: 部署到 Fly.io：一个应用，每个副本一台 Machine，都在同一个区域，需要时有公网地址。
 group: 平台
-order: 9
+order: 10
 ---
 
 ```yaml

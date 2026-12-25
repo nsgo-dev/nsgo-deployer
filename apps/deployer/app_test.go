@@ -40,6 +40,7 @@ type fake struct {
 	opened   []connection
 	created  map[string]newProject
 	live     *demo.Target
+	slow     *slowTarget
 
 	who     string // whose login the command line tool has
 	toolErr error
@@ -108,6 +109,10 @@ func (f *fake) backend() backend {
 			}
 			if f.live == nil {
 				f.live = demo.New(deployer.App{Name: "web", Image: "registry.test/web:v1", Port: 80}, f.step)
+			}
+			if f.slow != nil {
+				f.slow.Target = f.live
+				return f.slow, app, nil
 			}
 			return f.live, app, nil
 		},
@@ -578,6 +583,82 @@ func TestQuittingAsksWhileApplying(t *testing.T) {
 	app.WaitUntil(wait, func() bool { return app.Quits == 1 })
 }
 
+// slowTarget makes plans that take a while to end after a cancel, as when a program has to be killed and its files deleted.
+type slowTarget struct {
+	deployer.Target
+	planning  bool // Plan does not end by itself either
+	cancelled chan struct{}
+	clean     chan struct{}
+}
+
+func (s *slowTarget) wait(ctx context.Context) error {
+	<-ctx.Done()
+	close(s.cancelled)
+	<-s.clean
+	return ctx.Err()
+}
+
+func (s *slowTarget) Plan(ctx context.Context, _ deployer.App) (*deployer.Plan, error) {
+	if s.planning {
+		return nil, s.wait(ctx)
+	}
+	return deployer.NewPlan([]deployer.Change{{Action: deployer.Create, Resource: "Thing/web"}}, nil, func(ctx context.Context, _ func(deployer.Event)) error { return s.wait(ctx) }), nil
+}
+
+// TestQuittingWaitsForTheTarget: git and its clone must not be left behind.
+func TestQuittingWaitsForTheTarget(t *testing.T) {
+	t.Parallel()
+	for name, planning := range map[string]bool{"planning": true, "applying": false} {
+		for _, forced := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, forced %v", name, forced), func(t *testing.T) {
+				t.Parallel()
+				f := newFake()
+				f.targets[0].Needs = nil
+				f.slow = &slowTarget{planning: planning, cancelled: make(chan struct{}), clean: make(chan struct{})}
+				var root *core.Scope
+				app := nsgotest.StartApp(t, func(cx *core.Scope) { root = cx; run(cx, f.backend(), cx.Secrets()) }, nsgotest.Size(1040, 700),
+					nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop, Locale: "en-US"}))
+				open(t, app, projectFile(t, "shop"))
+				app.WaitFor("id:deployview", wait)
+				app.Press("id:review-changes")
+				if !planning {
+					app.WaitFor("id:apply", wait)
+					app.Press("id:apply")
+					app.WaitFor("id:stop", wait)
+				}
+				if forced {
+					// The engine does this as it ends, and gives it a moment.
+					time.AfterFunc(20*time.Millisecond, func() { close(f.slow.clean) })
+					app.Post(func() { root.Quitting() })
+					app.Settle()
+					select {
+					case <-f.slow.cancelled:
+					default:
+						t.Error("the plan was not cancelled")
+					}
+					return
+				}
+				app.RequestQuit(false)
+				if !planning {
+					app.WaitFor("id:quit-dialog", wait)
+					app.Press("id:quit")
+				}
+				select {
+				case <-f.slow.cancelled:
+				case <-time.After(wait):
+					t.Fatal("the plan was not cancelled")
+				}
+				app.Advance(time.Second)
+				if app.Quits != 0 {
+					t.Error("the app quit before the target had returned")
+				}
+				close(f.slow.clean)
+				app.WaitUntil(wait, func() bool { return app.Quits == 1 })
+			})
+		}
+	}
+}
+
 func TestQuitsAtOnceWhenNothingIsApplied(t *testing.T) {
 	t.Parallel()
 	app := start(t, newFake())
@@ -639,6 +720,40 @@ func TestNewProject(t *testing.T) {
 	}
 }
 
+// TestNewArgoCDProject turns to Argo CD after typing a port and a health path, which the manifests in Git say there.
+func TestNewArgoCDProject(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	app := start(t, f)
+	dir := t.TempDir()
+	app.PickDirectories = func(nsgotest.DirectoryPick) []core.Directory { return []core.Directory{{Path: dir, Name: "blog"}} }
+	app.Key(newKey)
+	app.WaitFor("id:field-app", wait)
+	app.Type("id:field-app", "blog")
+	app.Type("id:field-image", "registry.test/blog:v1")
+	app.Type("id:field-port", "99999")
+	app.Type("id:field-healthPath", "/up")
+	app.Press("id:choose-folder")
+	app.Press("id:platform-argocd")
+	app.WaitFor("id:field-repository", wait)
+	if app.Exists("id:field-port") || app.Exists("id:field-healthPath") || shows(app, "The port must be a number") {
+		t.Error("the form asks for a port or a health path, which are not deployed")
+	}
+	if app.Enabled("id:create") {
+		t.Error("a project without a repository can be created")
+	}
+	app.Type("id:field-repository", "git@github.com:acme/deploy.git")
+	app.Type("id:field-application", "blog-prod")
+	app.Press("id:create")
+	app.WaitForGone("id:new-project-form", wait)
+	want := newProject{Target: "production", Platform: "argocd", App: deployer.App{Name: "blog", Image: "registry.test/blog:v1"}, Settings: map[string]string{"repository": "git@github.com:acme/deploy.git", "application": "blog-prod"}}
+	f.set(func() {
+		if got := f.created[filepath.Join(dir, fileName)]; fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("created %+v, want %+v", got, want)
+		}
+	})
+}
+
 func TestSpeaksChinese(t *testing.T) {
 	t.Parallel()
 	app := start(t, newFake(), nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop, Locale: "zh-CN"}))
@@ -686,6 +801,9 @@ func TestNewProjectFitsALowWindow(t *testing.T) {
 	}
 	if got, edge := right("id:choose-folder"), right("id:form-fields"); got > edge-12 {
 		t.Errorf("the fields end at %v, under the scrollbar at %v", got, edge)
+	}
+	if got, edge := right("id:platform-argocd"), right("id:choose-folder"); got > edge {
+		t.Errorf("the platforms end at %v, past the other fields at %v", got, edge)
 	}
 }
 

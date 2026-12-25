@@ -21,7 +21,7 @@ nsgo-deploy apply production
 | `releases <target>` | Lists the releases, newest first, with `*` at the current one |
 | `rollback <target> [release]` | Goes back to an earlier release, after a plan and a question |
 | `logs <target>` | Prints the app's logs |
-| `destroy <target>` | Removes the app, after a plan and a question. On Fly.io and Railway that includes what others added to it |
+| `destroy <target>` | Removes the app, after a plan and a question. On Fly.io and Railway that includes what others added to it. Not possible with Argo CD |
 | `targets` | Lists the targets in the project file |
 | `version` | Prints the version of the tool |
 
@@ -48,7 +48,7 @@ update Deployment/web
 - `create`, `update` and `delete` name a resource; the lines below it are fields with the old and the new value.
 - `(changed outside nsgo-deploy)` marks a value that somebody changed since the last deploy. Applying the plan puts yours back.
 - `[secret]` hides a value that is secret or may be.
-- `Nothing to change.` means the platform already matches. `apply` still waits until the app is healthy.
+- `Nothing to change.` means the platform already matches, or with Argo CD that Git does. `apply` still waits until the app is healthy.
 
 ## Roll back
 
@@ -58,7 +58,9 @@ nsgo-deploy rollback production            # the last healthy release before the
 nsgo-deploy rollback production <release>  # this one
 ```
 
-If the newest release failed and an older one still serves, `rollback` without a name brings that one back in full. Secrets keep today's values. What else goes back depends on the platform: [Kubernetes](kubernetes.md#roll-back), [Fly.io](fly.md#roll-back), [Railway](railway.md#roll-back), [Docker server](docker-server.md#roll-back).
+If the newest release failed and an older one still serves, `rollback` without a name brings that one back in full. Secrets keep today's values. What else goes back depends on the platform: [Kubernetes](kubernetes.md#roll-back), [Argo CD](argo-cd.md#roll-back), [Fly.io](fly.md#roll-back), [Railway](railway.md#roll-back), [Docker server](docker-server.md#roll-back).
+
+With Argo CD nobody knows which earlier release was healthy, so there you name one, except [after a failed sync](argo-cd.md#roll-back). Without a name, `rollback` lists the newest ones and changes nothing.
 
 ## Deploy from CI
 
@@ -71,6 +73,7 @@ nsgo-deploy apply production -yes -image "ghcr.io/acme/web@$DIGEST"
 - Without a terminal to ask in, `apply` changes nothing unless you pass `-yes`.
 - An empty `-image` is an error, so a failed build step cannot deploy the older image in the file.
 - `-image` does not change the file. A later `apply` without it deploys the image the file names.
+- For Argo CD, the job also needs [access to the Git repository](argo-cd.md#in-ci).
 - For a Docker server, commit its [`hostKey`](docker-server.md#host-key) first.
 - Two deploys of one app at the same time do not mix: one of them stops. Let your CI run them one after another.
 
@@ -83,12 +86,14 @@ To review changes before they ship, run `nsgo-deploy plan production` in the pul
 | 0 | Done; also when there was nothing to change |
 | 1 | It failed, or you did not confirm |
 | 2 | A wrong command, flag or argument |
+| 3 | The change is made but not deployed yet, because it waits for something else. Only with Argo CD, for example until a pull request is merged |
 
 ## When it stops half way
 
 | What happened | What to do |
 | --- | --- |
 | The live state changed since the plan was made | Run the command again to see the new plan |
-| You interrupted `apply` or `destroy` | Run it again. Nothing is undone. On Kubernetes and Railway a rollout that started goes on by itself; on Fly.io and a Docker server the remaining steps wait for the next run |
+| You interrupted `apply` or `destroy` | Run it again. Nothing is undone. On Kubernetes and Railway a rollout that started goes on by itself; on Fly.io and a Docker server the remaining steps wait for the next run. With Argo CD a commit that was pushed stays, and Argo CD deploys it |
 | You interrupted `rollback` | Run it again with the release's name, which the message prints |
+| It printed `Not deployed yet:` and ended with 3 | Do what the message says, such as merging the pull request. Then run the same command again, after `rollback` without a release with the name it printed: it changes nothing more and waits until the app is healthy |
 | The new release did not become healthy | Read the reason in the message, then fix the app and apply, or roll back. [Limits](limits.md#a-release-that-fails) says what runs until then |

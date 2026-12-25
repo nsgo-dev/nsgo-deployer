@@ -4,6 +4,7 @@ package demo
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"maps"
@@ -29,6 +30,7 @@ type Target struct {
 	releases []deployer.Release
 	version  int // changes with every write, so a plan can tell that it is out of date
 	started  time.Time
+	git      string // the image Git names, or "" for a platform without Git
 }
 
 var _ deployer.Target = (*Target)(nil)
@@ -68,6 +70,17 @@ func (t *Target) Drift(n int) {
 	t.version++
 }
 
+// UseGit makes t run what Git names, as Argo CD does: a plan commits another image and changes nothing else, and nobody knows whether an earlier release was healthy. An image whose name contains "pending" is committed and does not run. The texts are those of package argocd.
+func (t *Target) UseGit() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.git = t.live.Image
+	for i := range t.releases {
+		t.releases[i].Healthy = t.releases[i].Current
+	}
+	t.version++
+}
+
 // SetStep changes how long each step takes from now on.
 func (t *Target) SetStep(step time.Duration) {
 	t.mu.Lock()
@@ -101,6 +114,9 @@ func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, er
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.git != "" {
+		return t.gitPlan(app.Image, "Deploy "+app.Name+" ", []string{"only the image is deployed here: env, port, healthPath, replicas of this app come from its manifests in Git"}), nil
+	}
 	if app.Replicas == nil {
 		app.Replicas = t.live.Replicas
 	}
@@ -176,6 +192,55 @@ func (t *Target) plan(app deployer.App, warnings []string) *deployer.Plan {
 	})
 }
 
+const demoRepository = "git@github.com:acme/deploy.git"
+
+// gitPlan is the commit that makes Git name image. The caller holds the lock.
+func (t *Target) gitPlan(image, title string, warnings []string) *deployer.Plan {
+	app := t.live
+	app.Image = image
+	repo, tag, _ := strings.Cut(image, ":")
+	_, before, _ := strings.Cut(t.git, ":")
+	var changes []deployer.Change
+	add := func(action deployer.Action, resource string, fields ...deployer.FieldChange) {
+		type value struct {
+			Path string `json:"path"`
+			Old  string `json:"old,omitempty"`
+			New  string `json:"new,omitempty"`
+		}
+		var values []value
+		for _, f := range fields {
+			values = append(values, value{f.Path, f.Old, f.New})
+		}
+		raw, _ := json.Marshal(struct {
+			Repository string  `json:"repository"`
+			Branch     string  `json:"branch"`
+			Changes    []value `json:"changes"`
+		}{demoRepository, "main", values}) // strings always marshal
+		changes = append(changes, deployer.Change{Action: action, Resource: resource, Fields: fields, Native: raw})
+	}
+	switch {
+	case t.git != image:
+		add(deployer.Update, "File/apps/"+app.Name+"/kustomization.yaml", deployer.FieldChange{Path: "images[" + repo + "].newTag", Old: before, New: tag})
+		add(deployer.Create, "Commit/main",
+			deployer.FieldChange{Path: "repository", New: demoRepository},
+			deployer.FieldChange{Path: "author", New: "Ann <ann@example.com>"},
+			deployer.FieldChange{Path: "signed", New: "no"},
+			deployer.FieldChange{Path: "message", New: title + tag})
+		if strings.Contains(image, "pending") {
+			warnings = append(warnings, "automated sync is off: after the commit, sync Application argocd/"+app.Name+" in Argo CD")
+		}
+	case t.live.Image != image:
+		warnings = append(warnings, "Git already names "+image+"; the cluster still runs "+t.live.Image)
+	}
+	warnings = append(warnings, image+" is a tag, and a tag can move; use a digest to always get the same image")
+	version := t.version
+	p := deployer.NewPlan(changes, warnings, func(ctx context.Context, emit func(deployer.Event)) error {
+		return t.apply(ctx, version, changes, app, emit)
+	})
+	p.NotRunning = p.Empty() && t.live.Image != image
+	return p
+}
+
 // shown is a variable as a change shows it, and "" if it is not set.
 func shown(env map[string]string, name string) string {
 	v, ok := env[name]
@@ -198,19 +263,28 @@ func (t *Target) apply(ctx context.Context, version int, changes []deployer.Chan
 		t.mu.Unlock()
 		return fmt.Errorf("Deployment/%s was changed by someone else: %w", app.Name, deployer.ErrStale)
 	}
+	git := t.git != ""
 	t.mu.Unlock()
 	event := func(change int, done bool, message string) {
 		emit(deployer.Event{Time: time.Now(), Change: change, Done: done, Message: message})
 	}
-	for i, c := range changes {
-		event(i, false, "writing "+c.Resource)
-		if err := t.wait(ctx); err != nil {
+	wanted, starts, progress := replicas(app), len(changes) > 0, "%d of %d replicas ready"
+	if git {
+		progress = "Deployment/" + app.Name + ": %d of %d replicas available"
+		var err error
+		if starts, err = t.commit(ctx, len(changes), app, event); err != nil {
 			return err
 		}
-		event(i, true, c.Resource+" written")
+	} else {
+		for i, c := range changes {
+			event(i, false, "writing "+c.Resource)
+			if err := t.wait(ctx); err != nil {
+				return err
+			}
+			event(i, true, c.Resource+" written")
+		}
 	}
-	wanted := replicas(app)
-	if len(changes) > 0 {
+	if starts {
 		t.mu.Lock()
 		t.version++
 		t.live, t.state, t.ready, t.problems, t.drift = app, deployer.Updating, 0, nil, nil
@@ -239,7 +313,7 @@ func (t *Target) apply(ctx context.Context, version int, changes []deployer.Chan
 		t.mu.Lock()
 		t.ready = n + 1
 		t.mu.Unlock()
-		event(-1, false, fmt.Sprintf("%d of %d replicas ready", n+1, wanted))
+		event(-1, false, fmt.Sprintf(progress, n+1, wanted))
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -248,6 +322,39 @@ func (t *Target) apply(ctx context.Context, version int, changes []deployer.Chan
 	}
 	t.releases[0].Healthy = true
 	return nil
+}
+
+// commit makes the changes, if there are any, and waits for Argo CD to take them up. starts is false if the image runs already.
+func (t *Target) commit(ctx context.Context, changes int, app deployer.App, event func(change int, done bool, message string)) (starts bool, err error) {
+	if changes > 0 {
+		if err := t.wait(ctx); err != nil {
+			return false, err
+		}
+		t.mu.Lock()
+		t.git = app.Image
+		t.version++
+		t.mu.Unlock()
+		// One push makes them all.
+		message := "commit 3f9c2a7 is on main"
+		for i := range changes {
+			event(i, true, message)
+			message = ""
+		}
+	}
+	t.mu.Lock()
+	starts = t.live.Image != app.Image
+	t.mu.Unlock()
+	if !starts {
+		return false, nil
+	}
+	event(-1, false, "waiting for Argo CD to start a sync")
+	if err := t.wait(ctx); err != nil {
+		return false, err
+	}
+	if strings.Contains(app.Image, "pending") {
+		return false, fmt.Errorf("automated sync is off for Application argocd/%s; sync it in Argo CD: %w", app.Name, deployer.ErrPending)
+	}
+	return true, nil
 }
 
 func (t *Target) PlanRollback(ctx context.Context, _, release string) (*deployer.Plan, error) {
@@ -260,6 +367,9 @@ func (t *Target) PlanRollback(ctx context.Context, _, release string) (*deployer
 	if i < 0 || t.releases[i].NoRollback != "" {
 		return nil, fmt.Errorf("%s: %w", release, deployer.ErrNoRelease)
 	}
+	if t.git != "" {
+		return t.gitPlan(t.releases[i].Image, "Roll back "+t.live.Name+" to ", []string{"only the image goes back: everything else stays as Git has it today"}), nil
+	}
 	back := t.live
 	back.Image, back.Secrets = t.releases[i].Image, nil
 	return t.plan(back, []string{"secrets are not rolled back; today's stay"}), nil
@@ -271,6 +381,9 @@ func (t *Target) PlanDestroy(ctx context.Context, app string) (*deployer.Plan, e
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.git != "" {
+		return nil, fmt.Errorf("argocd: remove the app's Application and its manifests from Git instead: %w", errors.ErrUnsupported)
+	}
 	if t.state == deployer.Absent {
 		return deployer.NewPlan(nil, nil, func(context.Context, func(deployer.Event)) error { return nil }), nil
 	}

@@ -24,11 +24,18 @@ Commands:
   apply      show the plan, ask, then deploy and wait until healthy
   status     show what is running
   releases   list releases, newest first
-  rollback   go back to an earlier release: nsgo-deploy rollback <target> [release]
+  rollback   go back to an earlier release: nsgo-deploy rollback <target> [release];
+             without a name, to the last one known to be healthy
   logs       print logs; -follow keeps going
-  destroy    remove the app; on Fly.io and Railway also what others added to it
+  destroy    remove the app; on Fly.io and Railway also what others added to it; not possible with Argo CD
   targets    list the targets in the project file
   version    print the version of this tool
+
+Exit codes:
+  0  done
+  1  it failed, or you did not confirm
+  2  wrong command, flag or argument
+  3  the change is made but not deployed yet; it waits, for example for a pull request to be merged
 
 Flags:
 `
@@ -49,6 +56,9 @@ func versionOf() string {
 
 // errUsage asks main for exit code 2. The message is already printed.
 var errUsage = errors.New("usage")
+
+// errPending asks main for exit code 3. The reason is already printed.
+var errPending = errors.New("pending")
 
 // project is what the commands need from a project file.
 type targets interface {
@@ -174,20 +184,22 @@ func (c command) run(ctx context.Context, args []string) (err error) {
 		return nil
 	case "apply":
 		plan, err := target.Plan(ctx, app)
-		return c.apply(ctx, plan, err, destination, *yes, "Changes already made stay, and the platform may go on with the rollout; run the same command again to complete it")
+		return c.apply(ctx, plan, err, destination, *yes, "Changes already made stay, and the platform may go on with the rollout; run the same command again to complete it", "")
 	case "rollback":
-		release := ""
+		release, pending := "", ""
 		if len(pos) == 2 {
 			release = pos[1]
 		} else if release, err = lastHealthy(ctx, target, app.Name); err != nil {
 			return err
+		} else {
+			pending = "To wait for it, run rollback again and name release " + release
 		}
 		plan, err := target.PlanRollback(ctx, app.Name, release)
 		// Without a name, the next rollback could go back one release further.
-		return c.apply(ctx, plan, err, destination, *yes, "Changes already made stay, and the platform may go on with the rollout; run rollback again and name release "+release+" to complete it")
+		return c.apply(ctx, plan, err, destination, *yes, "Changes already made stay, and the platform may go on with the rollout; run rollback again and name release "+release+" to complete it", pending)
 	case "destroy":
 		plan, err := target.PlanDestroy(ctx, app.Name)
-		return c.apply(ctx, plan, err, destination, *yes, "Part of it may be gone already; run the same command again to remove the rest")
+		return c.apply(ctx, plan, err, destination, *yes, "Part of it may be gone already; run the same command again to remove the rest", "")
 	case "status":
 		return c.status(ctx, target, app.Name)
 	case "releases":
@@ -215,7 +227,7 @@ func lastHealthy(ctx context.Context, target deployer.Target, app string) (strin
 	}
 	current := slices.IndexFunc(releases, func(r deployer.Release) bool { return r.Current })
 	from := current + 1
-	if current > 0 {
+	if current >= 0 { // the newer one may not be in the list, as when Argo CD could not deploy it
 		status, err := target.Status(ctx, app)
 		if err != nil {
 			return "", err
@@ -224,12 +236,23 @@ func lastHealthy(ctx context.Context, target deployer.Target, app string) (strin
 			from = current
 		}
 	}
+	const shown = 5
+	var newest []string
 	for _, r := range releases[from:] {
-		if r.Healthy && r.NoRollback == "" {
+		if r.NoRollback != "" {
+			continue
+		}
+		if r.Healthy {
 			return r.ID, nil
 		}
+		if len(newest) < shown {
+			newest = append(newest, "\n  "+printable.Text(fmt.Sprintf("%s  %s  %s", r.ID, r.Time.Local().Format(time.DateTime), r.Image), ""))
+		}
 	}
-	return "", errors.New("no earlier healthy release to go back to; run releases to see what there is and name one")
+	if len(newest) == 0 {
+		return "", errors.New("no earlier release to go back to; run releases to see what there is")
+	}
+	return "", fmt.Errorf("no earlier release is known to be healthy; run rollback again and name one, such as:%s", strings.Join(newest, ""))
 }
 
 // println prints one line. Its parts come from project files, platforms and running apps, so anything that could move the cursor, start a new line or reorder text is shown as an escape. Otherwise a value could hide the part of a plan a person is about to approve.
@@ -266,8 +289,8 @@ func (c command) show(plan *deployer.Plan, destination string) {
 	}
 }
 
-// apply shows a plan, asks, and carries it out. interrupted says how to go on after an interrupt.
-func (c command) apply(ctx context.Context, plan *deployer.Plan, err error, destination string, yes bool, interrupted string) error {
+// apply shows a plan, asks, and carries it out. interrupted says how to go on after an interrupt, and pending after a deploy that waits for something, unless that is the same command.
+func (c command) apply(ctx context.Context, plan *deployer.Plan, err error, destination string, yes bool, interrupted, pending string) error {
 	if err != nil {
 		return err
 	}
@@ -304,6 +327,14 @@ func (c command) apply(ctx context.Context, plan *deployer.Plan, err error, dest
 		}
 	})
 	switch {
+	case errors.Is(err, deployer.ErrPending):
+		// Apply puts the changes it made around the reason. They are on the screen already.
+		reason := strings.TrimSuffix(errors.Unwrap(err).Error(), ": "+deployer.ErrPending.Error())
+		fmt.Fprintln(c.out, "Not deployed yet:", printable.Text(c.hidden.String(reason), "\n\t"))
+		if pending != "" {
+			c.println(pending)
+		}
+		return errPending
 	case errors.Is(err, deployer.ErrStale):
 		return fmt.Errorf("%w\nRun the command again to see the new plan", err)
 	case errors.Is(err, context.Canceled):

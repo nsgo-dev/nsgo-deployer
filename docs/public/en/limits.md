@@ -12,7 +12,8 @@ order: 7
 - **Create volumes.** Files written in a container are gone with the next release.
 - **Make an Ingress or a certificate on Kubernetes.** The Service is as far as it goes.
 - **Log in to a registry for Fly.io.** It cannot deploy a private image from another registry there.
-- **Stop an app on Railway.** `replicas: 0` is an error there.
+- **Stop an app on Railway or with Argo CD.** `replicas: 0` is an error there.
+- **Change more than the image with Argo CD.** [What it does not support](argo-cd.md#what-it-does-not-support) there is a list of its own.
 
 ## A release that fails
 
@@ -21,20 +22,21 @@ order: 7
 | Platform | Until you roll back or deploy again |
 | --- | --- |
 | Kubernetes | The failed release stays, and the old Pods it has not replaced yet keep serving |
+| Argo CD | The commit stays in Git and the failed release in the cluster, and the old Pods it has not replaced yet keep serving. If the sync failed, the old version runs |
 | Fly.io | Machines are updated one at a time, and the rest keep the old release. With a single Machine the app is down |
 | Railway | The failed deployment stays. The one before it keeps serving if Railway had not switched to the new one |
 | Docker server | The new containers are removed, and the old ones never stopped serving |
 
 ## What it refuses to touch
 
-- **An app it did not create.** It has no command to take one over; only the [Go library](library.md#settings-only-go-has) can.
-- **An app that Argo CD or Flux manages.** They would revert the change.
+- **An app it did not create.** It has no command to take one over; only the [Go library](library.md#settings-only-go-has) can. A target for Argo CD is the exception: it only changes apps that are there already.
+- **An app that Argo CD or Flux manages,** with a Kubernetes target. They would revert the change. For Argo CD there is [a target of its own](argo-cd.md).
 - **A Railway environment with staged changes.** Deploy or discard them in the dashboard first.
 - **A Fly.io app with volumes or certificates, or a Railway service with a volume,** when you remove it.
 
 ## Removing an app
 
-On Fly.io and Railway, `destroy` removes all of the app, with the secrets and variables others added, and on Railway its domains too. The plan lists them. On Kubernetes and a Docker server it removes only what it created.
+On Fly.io and Railway, `destroy` removes all of the app, with the secrets and variables others added, and on Railway its domains too. The plan lists them. On Kubernetes and a Docker server it removes only what it created. With Argo CD there is no `destroy`: remove the app in Git.
 
 ## APIs without a promise
 

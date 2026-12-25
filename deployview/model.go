@@ -3,8 +3,11 @@ package deployview
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"time"
+
+	"github.com/distribution/reference"
 
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/internal/printable"
@@ -29,6 +32,7 @@ type Model struct {
 	status   *core.Resource[deployer.Status]
 	releases *core.Resource[[]deployer.Release]
 	review   *core.Signal[*review]
+	work     []chan struct{}  // each closed once a plan being made or applied has returned
 	hidden   *redact.Redactor // the values of app's secrets: not every platform gives them back, so its target may not know them
 }
 
@@ -85,6 +89,44 @@ func (m *Model) State() (deployer.State, bool) {
 func (m *Model) Applying() bool {
 	r := m.review.Get()
 	return r != nil && r.phase.Get() == applying
+}
+
+// Stop cancels the plan being made or applied, and returns a channel that closes once the target has returned from it, which is at once if there is nothing to wait for. A target may have to end a program and delete its files first, so a host waits for this before it ends.
+func (m *Model) Stop() <-chan struct{} {
+	m.work = slices.DeleteFunc(m.work, func(ended chan struct{}) bool {
+		select {
+		case <-ended:
+			return true
+		default:
+			return false
+		}
+	})
+	all := make(chan struct{})
+	if len(m.work) == 0 {
+		close(all)
+		return all
+	}
+	if r := m.review.GetUntracked(); r != nil && r.cancel != nil {
+		r.stop()
+	}
+	work := slices.Clone(m.work)
+	go func() {
+		defer close(all)
+		for _, ended := range work {
+			<-ended
+		}
+	}()
+	return all
+}
+
+// start runs f, which makes or applies a plan, on a goroutine of its own. See Stop.
+func (m *Model) start(f func()) {
+	ended := make(chan struct{})
+	m.work = append(m.work, ended)
+	go func() {
+		defer close(ended)
+		f()
+	}()
 }
 
 // Refresh reads the status and the releases again.
@@ -194,6 +236,7 @@ const (
 	ready    // the plan is on screen and nothing has changed
 	applying // the only phase the user cannot leave without stopping it
 	applied
+	pending // the changes are made and wait for something else before they run
 	stopped
 	failed
 )
@@ -207,7 +250,7 @@ type review struct {
 	cx      *core.Scope // ends with the review, and cancels what it started
 	kind    Kind
 	release deployer.Release   // what a rollback goes back to
-	cancel  context.CancelFunc // ends the apply that is running; see stop
+	cancel  context.CancelFunc // ends the plan being made or applied; see stop
 
 	phase    *core.Signal[phase]
 	stopping *core.Signal[bool] // the user stopped the apply and it has not returned yet
@@ -252,9 +295,11 @@ func (r *review) plan() {
 	r.done.Set(nil)
 	r.events.Set(nil)
 	r.phase.Set(planning)
-	ctx := r.context()
-	go func() {
+	ctx, cancel := context.WithCancel(r.context())
+	r.cancel = cancel
+	r.m.start(func() {
 		p, err := r.make(ctx)
+		cancel()
 		r.cx.Post(func() {
 			if err != nil {
 				r.err = err
@@ -270,7 +315,7 @@ func (r *review) plan() {
 			r.done.Set(make([]bool, len(p.Changes)))
 			r.phase.Set(ready)
 		})
-	}()
+	})
 }
 
 // allowed reports whether the user has confirmed enough to apply; the caller follows it.
@@ -290,12 +335,12 @@ func (r *review) run() {
 	r.stopping.Set(false)
 	r.phase.Set(applying)
 	plan := r.made
-	go func() {
+	r.m.start(func() {
 		err := plan.Apply(ctx, func(e deployer.Event) { r.cx.Post(func() { r.progress(e) }) })
 		wasStopped := ctx.Err() != nil
 		cancel()
 		r.cx.Post(func() { r.finish(err, wasStopped) })
-	}()
+	})
 }
 
 // stop ends the apply. A call to a platform out of reach can take a while to return, so the button says meanwhile that it was heard.
@@ -339,12 +384,37 @@ func (r *review) finish(err error, wasStopped bool) {
 			r.madeBefore(len(r.made.Changes))
 		}
 		r.phase.Set(applied)
+	case errors.Is(err, deployer.ErrPending):
+		r.phase.Set(pending)
 	case wasStopped:
 		r.phase.Set(stopped)
 	default:
 		r.phase.Set(failed)
 	}
 	r.m.Refresh()
+}
+
+// notRunning reports whether what the plan is for does not run yet although nothing is left to change. The target says so when it makes the plan, and the image that runs tells when it arrives; alone it is no sign, as a platform may pin a tag to its digest. The caller follows it.
+func (r *review) notRunning() bool {
+	want := r.m.app.Image
+	switch r.kind {
+	case Rollback:
+		want = r.release.Image
+	case Destroy:
+		return false
+	}
+	s, _ := r.m.status.Get()
+	return r.made.NotRunning && s.Image != "" && !sameImage(s.Image, want)
+}
+
+// sameImage reports whether a and b name one image, as acme/web:1 and docker.io/acme/web:1 do.
+func sameImage(a, b string) bool {
+	x, errA := reference.ParseDockerRef(a)
+	y, errB := reference.ParseDockerRef(b)
+	if errA != nil || errB != nil {
+		return a == b
+	}
+	return x.String() == y.String()
 }
 
 // step is the change being made: the first one not done, or len(Changes) while waiting for health. The caller follows it.

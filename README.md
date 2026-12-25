@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  Deploy a container image to Kubernetes, Fly.io, Railway or a plain Docker server, and see every change before it is made. A Go library, a command line tool, a desktop app, and a panel to embed in your own <a href="https://github.com/nsgo-dev/nsgo">NSGo</a> app.
+  Deploy a container image to Kubernetes, directly or through Argo CD, to Fly.io, Railway or a plain Docker server, and see every change before it is made. A Go library, a command line tool, a desktop app, and a panel to embed in your own <a href="https://github.com/nsgo-dev/nsgo">NSGo</a> app.
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@
 - **One plan for every platform:** a deploy, a rollback and a removal are each a plan first: the resources, the old and new values, and warnings. Nothing changes until you apply it.
 - **No state file:** what was deployed is recorded on the platform itself, so any machine can plan the next deploy, and planning again is how to recover from a failed one.
 - **Refuses to guess:** if someone deployed the app or changed its settings after the plan was made, applying stops. It does not take over an app it did not create.
-- **No server, no agent:** it talks to each platform's own API, and to a Docker server over SSH.
+- **No server, no agent:** it talks to each platform's own API, and to a Docker server over SSH. For Argo CD it uses your own `git`.
 - **Four ways to use it:** a command line tool for terminals and CI, a desktop app in English and Simplified Chinese, a Go library, and a view for your own app.
 
 ## Platforms
@@ -42,6 +42,7 @@
 | | Creates | Rolls back | Needs |
 | --- | --- | --- | --- |
 | **Kubernetes** | A Deployment, a Service if the app has a port, a Secret if it has secrets | The whole Pod template, from the ReplicaSets | A kubeconfig and an existing namespace |
+| **Argo CD** | Nothing. It commits the new image to the Git repository Argo CD reads, or opens a pull request | The image only | An Application that deploys Kustomize files or plain manifests, a kubeconfig, and `git` with access to the repository |
 | **Fly.io** | One app with a Machine per replica, in one region; public addresses if asked | The whole Machine config, from the Machines' versions | A login or a token |
 | **Railway** | One service in an existing project and environment; a Railway domain if asked | The image only | A login or a token |
 | **Docker server** | Containers behind a shared [kamal-proxy](https://github.com/basecamp/kamal-proxy), with Let's Encrypt certificates for the domains you list | Image, variables, port and health path, for up to five earlier releases | Linux with Docker 25 or newer, SSH as root or a user who may use Docker, an SSH server that allows forwarding (`AllowTcpForwarding yes` or `local`; Alpine Linux turns it off), and ports 80 and 443 free |
@@ -100,7 +101,15 @@ nsgo-deploy rollback production  # to the healthy release before this one, or na
 
 `status`, `releases`, `destroy`, `targets` and `version` are the other commands. In CI, where nobody can answer, `apply` needs `-yes`, and `-image` deploys the image that was just built. [Project File](docs/public/en/project-file.md) lists every setting, and [Command Line & CI](docs/public/en/command-line.md) every command and flag.
 
-Each platform's page says how to sign in and lists its settings: [Kubernetes](docs/public/en/kubernetes.md), [Fly.io](docs/public/en/fly.md), [Railway](docs/public/en/railway.md) and [Docker server](docs/public/en/docker-server.md). The [desktop app](docs/public/en/desktop-app.md) opens the same project files, or makes a new one from a form.
+An app that Argo CD already deploys keeps its manifests. Name the repository they are in, and a deploy changes the image there and follows the rollout:
+
+```yaml
+targets:
+  cluster:
+    argocd: {repository: git@github.com:acme/deploy.git, context: prod}
+```
+
+Each platform's page says how to sign in and lists its settings: [Kubernetes](docs/public/en/kubernetes.md), [Argo CD](docs/public/en/argo-cd.md), [Fly.io](docs/public/en/fly.md), [Railway](docs/public/en/railway.md) and [Docker server](docs/public/en/docker-server.md). The [desktop app](docs/public/en/desktop-app.md) opens the same project files, or makes a new one from a form.
 
 All the documentation starts at the [introduction](docs/public/en/index.md).
 
@@ -131,7 +140,7 @@ for _, c := range plan.Changes {
 return plan.Apply(ctx, func(e deployer.Event) { fmt.Println(e.Message) })
 ```
 
-The targets of `platform/k8s`, `platform/railway` and `platform/dockerhost` implement the same `deployer.Target` interface, which also has `Status`, `Releases`, `Logs`, `PlanRollback` and `PlanDestroy`. Your program links only the platforms it imports, and no UI. Package `project` reads `nsgo-deployer.yaml` and opens its targets. [Go Library](docs/public/en/library.md) has whole programs, rollback and errors.
+The targets of `platform/k8s`, `platform/argocd`, `platform/railway` and `platform/dockerhost` implement the same `deployer.Target` interface, which also has `Status`, `Releases`, `Logs`, `PlanRollback` and `PlanDestroy`. Your program links only the platforms it imports, and no UI. Package `project` reads `nsgo-deployer.yaml` and opens its targets. [Go Library](docs/public/en/library.md) has whole programs, rollback and errors.
 
 ## Embedding in your own app
 
@@ -169,6 +178,6 @@ go run ./apps/deployer                      # run the app
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE). The project is not made or endorsed by Fly.io, Railway, Docker or the Kubernetes project; their names and marks are their own.
+Licensed under the [Apache License, Version 2.0](LICENSE). The project is not made or endorsed by Fly.io, Railway, Docker, or the Kubernetes and Argo projects; their names and marks are their own.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the project by you, as defined in the Apache-2.0 license, shall be licensed under Apache-2.0, without any additional terms or conditions.

@@ -2,7 +2,7 @@
 title: Fly.io
 description: Deploy to Fly.io as one app with a Machine per replica in one region, with a public address if you want one.
 group: Platforms
-order: 9
+order: 10
 ---
 
 ```yaml

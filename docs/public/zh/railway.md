@@ -2,7 +2,7 @@
 title: Railway
 description: 部署到 Railway：在你已有的项目和环境里建一个服务，需要时有 Railway 域名。
 group: 平台
-order: 10
+order: 11
 ---
 
 ```yaml

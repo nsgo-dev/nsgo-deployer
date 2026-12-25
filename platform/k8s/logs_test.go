@@ -341,31 +341,24 @@ func TestSecretsForbidden(t *testing.T) {
 	}
 }
 
-func TestKubeconfigHelper(t *testing.T) {
+// TestKubeconfig only checks that New passes its settings on; package kube tests what they do.
+func TestKubeconfig(t *testing.T) {
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "none"))
 	path := filepath.Join(t.TempDir(), "config")
-	ran := filepath.Join(t.TempDir(), "ran")
-	config := `{"apiVersion": "v1", "kind": "Config", "current-context": "c",
+	config := `{"apiVersion": "v1", "kind": "Config",
 		"clusters": [{"name": "c", "cluster": {"server": "https://127.0.0.1:1"}}],
-		"contexts": [{"name": "c", "context": {"cluster": "c", "user": "u", "namespace": "shop"}}],
-		"users": [{"name": "u", "user": {"exec": {"apiVersion": "client.authentication.k8s.io/v1", "interactiveMode": "Never", "command": "touch", "args": ["` + ran + `"]}}}]}`
+		"contexts": [{"name": "c", "context": {"cluster": "c", "user": "u"}}],
+		"users": [{"name": "u", "user": {"exec": {"apiVersion": "client.authentication.k8s.io/v1", "interactiveMode": "Never", "command": "touch"}}}]}`
 	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "none"))
-	if _, err := New(Config{Kubeconfig: path}); err == nil || !strings.Contains(err.Error(), "touch") || !strings.Contains(err.Error(), "AllowExec") {
+	cfg := Config{Kubeconfig: path, Context: "c", Namespace: "shop"}
+	if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), "AllowExec") {
 		t.Errorf("a helper in another file: %v", err)
 	}
-	if target, err := New(Config{Kubeconfig: path, AllowExec: true}); err != nil || target.namespace != "shop" {
-		t.Errorf("AllowExec: %v", err)
-	}
-	t.Setenv("KUBECONFIG", path)
-	for _, cfg := range []Config{{}, {Kubeconfig: path}} {
-		if _, err := New(cfg); err != nil {
-			t.Errorf("the standard kubeconfig: %v", err)
-		}
-	}
-	if _, err := os.Stat(ran); err == nil {
-		t.Error("New ran the helper")
+	cfg.AllowExec = true
+	if target, err := New(cfg); err != nil || target.Destination() != "Kubernetes context c at https://127.0.0.1:1, namespace shop" {
+		t.Errorf("got %v, %v", target, err)
 	}
 }
 
@@ -439,36 +432,6 @@ func TestPatch(t *testing.T) {
 		err := target.build(&want{app: app.Name, replicas: app.Replicas}, l, template, app.Port, []byte(patch))
 		if path == "" && err != nil || path != "" && (err == nil || !strings.Contains(err.Error(), path) || strings.Contains(err.Error(), marker)) {
 			t.Errorf("%s: %v", patch, err)
-		}
-	}
-}
-
-func TestDiagnose(t *testing.T) {
-	t.Parallel()
-	exited := func(code, restarts int32) corev1.ContainerStatus {
-		return corev1.ContainerStatus{RestartCount: restarts, State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: code, Reason: "Why"}}}
-	}
-	waiting := func(reason string, restarts int32) corev1.ContainerStatus {
-		return corev1.ContainerStatus{RestartCount: restarts, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason}}}
-	}
-	for name, tc := range map[string]struct {
-		init, main     corev1.ContainerStatus
-		text           string
-		failing, final bool
-	}{
-		"starting":           {main: waiting("ContainerCreating", 0)},
-		"init done":          {init: exited(0, 0), main: waiting("PodInitializing", 0)},
-		"init failed twice":  {init: exited(1, 1), main: waiting("PodInitializing", 0), text: "code 1", failing: true},
-		"one crash":          {main: exited(1, 0), text: "code 1"},
-		"two crashes":        {main: exited(1, 1), text: "code 1", failing: true},
-		"ends without error": {main: exited(0, 1), text: "code 0", failing: true},
-		"crash loop":         {main: waiting("CrashLoopBackOff", 1), text: "CrashLoopBackOff", failing: true},
-		"pull error":         {main: waiting("ErrImagePull", 0), text: "ErrImagePull", failing: true},
-		"bad name":           {main: waiting("InvalidImageName", 0), text: "InvalidImageName", failing: true, final: true},
-	} {
-		p := &corev1.Pod{Status: corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{tc.init}, ContainerStatuses: []corev1.ContainerStatus{tc.main}}}
-		if got := diagnose(p); got.failing != tc.failing || got.final != tc.final || (got.text == "") != (tc.text == "") || !strings.Contains(got.text, tc.text) {
-			t.Errorf("%s: %+v", name, got)
 		}
 	}
 }

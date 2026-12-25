@@ -2,7 +2,7 @@
 title: Go 库
 description: 在你自己的 Go 程序里生成计划、部署和回滚，平台与安全保证和命令行工具相同。
 group: Go 库
-order: 12
+order: 13
 ---
 
 ```sh
@@ -71,11 +71,12 @@ func main() {
 | 包 | `Config` 里的必填项 |
 | --- | --- |
 | `platform/k8s` | 没有；它使用默认的 kubeconfig |
+| `platform/argocd` | `Repository` |
 | `platform/fly` | `Token`、`Org`、`Region` |
 | `platform/railway` | `Token` 或 `TokenSource`、`Project`、`Environment` |
 | `platform/dockerhost` | `Host`、`User`，以及 `PrivateKey` 或 `Password` |
 
-其余字段就是各平台页面里的设置：[Kubernetes](kubernetes.md#设置)、[Fly.io](fly.md#设置)、[Railway](railway.md#设置)、[Docker 服务器](docker-server.md#设置)。
+其余字段就是各平台页面里的设置：[Kubernetes](kubernetes.md#设置)、[Argo CD](argo-cd.md#设置)、[Fly.io](fly.md#设置)、[Railway](railway.md#设置)、[Docker 服务器](docker-server.md#设置)。
 
 ## 状态、日志和回滚
 
@@ -112,7 +113,9 @@ func rollBack(ctx context.Context, target deployer.Target) error {
 }
 ```
 
-`PlanDestroy` 以同样的方式生成删除应用的计划。
+`PlanDestroy` 以同样的方式生成删除应用的计划。使用 Argo CD 时，它返回的错误是 `errors.ErrUnsupported`。
+
+使用 Argo CD 时，只有当前版本才可能标为 `Healthy`，因为较早的版本没有这项记录。请让人来选择版本。同步失败之后 `Status.NewerFailed` 为 true，这时要回到的就是当前版本。
 
 ## 处理失败的部署
 
@@ -127,6 +130,8 @@ case errors.Is(err, deployer.ErrStale):
 	// 计划生成后有变化：重新生成计划并显示。
 case errors.Is(err, deployer.ErrUnhealthy):
 	// 版本没有变健康：回滚，或修好应用再部署。
+case errors.Is(err, deployer.ErrPending):
+	// 不是失败：变更已经做了，在等别的事情，例如合并拉取请求。只用于 Argo CD。
 }
 ```
 
@@ -136,7 +141,7 @@ case errors.Is(err, deployer.ErrUnhealthy):
 
 ## 读取项目文件
 
-`project` 包读取 [`nsgo-deployer.yaml`](project-file.md) 并打开其中的目标。它会链接全部四种平台。
+`project` 包读取 [`nsgo-deployer.yaml`](project-file.md) 并打开其中的目标。它会链接所有平台。
 
 ```go
 file, err := project.Load(project.FileName)
@@ -182,9 +187,9 @@ if tokens, ok, err := login.RailwayTool(); err != nil {
 
 | 字段 | 包 | 含义 |
 | --- | --- | --- |
-| `Adopt` | 全部 | 接管由别的工具创建的应用 |
-| `Kubeconfig`、`AllowExec` | `k8s` | 另一个 kubeconfig，以及是否允许它运行登录程序 |
-| `REST` | `k8s` | 你自己的集群连接 |
+| `Adopt` | 除 `argocd` 外的全部 | 接管由别的工具创建的应用 |
+| `Kubeconfig`、`AllowExec` | `k8s`、`argocd` | 另一个 kubeconfig，以及是否允许它运行登录程序 |
+| `REST` | `k8s`、`argocd` | 你自己的集群连接 |
 | `ProjectToken` | `railway` | 说明 `Token` 是项目令牌 |
 | `TokenSource` | `railway` | 每次请求前给出账户令牌，用于会过期的令牌 |
 | `Transport` | `fly`、`railway` | 你自己的 `http.RoundTripper` |

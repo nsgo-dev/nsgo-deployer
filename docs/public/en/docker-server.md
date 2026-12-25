@@ -2,7 +2,7 @@
 title: Docker Server
 description: Deploy over SSH to a Linux server with Docker, without downtime and with Let's Encrypt certificates for your domains.
 group: Platforms
-order: 11
+order: 12
 ---
 
 ```yaml

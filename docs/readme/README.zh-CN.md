@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  把容器镜像部署到 Kubernetes、Fly.io、Railway 或一台普通的 Docker 服务器，每一处变更都先看清楚再执行。它是一个 Go 库、一个命令行工具、一个桌面应用，也是可以嵌进你自己的 <a href="https://github.com/nsgo-dev/nsgo">NSGo</a> 应用的面板。
+  把容器镜像部署到 Kubernetes（直接部署或通过 Argo CD）、Fly.io、Railway 或一台普通的 Docker 服务器，每一处变更都先看清楚再执行。它是一个 Go 库、一个命令行工具、一个桌面应用，也是可以嵌进你自己的 <a href="https://github.com/nsgo-dev/nsgo">NSGo</a> 应用的面板。
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@
 - **所有平台同一套计划**：部署、回滚、删除都先给出计划：涉及哪些资源、新旧值和警告。你确认之前什么都不会改。
 - **没有状态文件**：部署过什么都记录在平台上，换一台机器也能接着部署；部署失败后，重新生成计划就能继续。
 - **不猜**：计划生成后，如果有人部署过这个应用或改过它的设置，执行会停下来。不是它创建的应用，它不会接管。
-- **不需要服务端，也不用装 agent**：它直接调用各平台自己的 API，Docker 服务器则通过 SSH 连接。
+- **不需要服务端，也不用装 agent**：它直接调用各平台自己的 API，Docker 服务器则通过 SSH 连接。对 Argo CD，它使用你自己的 `git`。
 - **四种用法**：在终端和 CI 里用的命令行工具，有英文和简体中文界面的桌面应用，Go 库，以及可以放进你自己应用的视图。
 
 ## 支持的平台
@@ -42,6 +42,7 @@
 | | 会创建 | 回滚恢复 | 需要 |
 | --- | --- | --- | --- |
 | **Kubernetes** | 一个 Deployment；有端口时加一个 Service，有密钥时加一个 Secret | 整份 Pod 模板，来自 ReplicaSet | kubeconfig 和已有的命名空间 |
+| **Argo CD** | 什么都不创建。它把新镜像提交到 Argo CD 读取的 Git 仓库，或者打开一个拉取请求 | 只有镜像 | 一个部署 Kustomize 文件或普通清单的 Application、kubeconfig，以及能访问仓库的 `git` |
 | **Fly.io** | 一个应用，每个副本一台 Machine，都在同一个区域；需要时分配公网地址 | 整份 Machine 配置，来自 Machine 的历史版本 | 登录或令牌 |
 | **Railway** | 在已有的项目和环境里建一个服务；需要时生成 Railway 域名 | 只有镜像 | 登录或令牌 |
 | **Docker 服务器** | 若干容器，前面是共用的 [kamal-proxy](https://github.com/basecamp/kamal-proxy)，为你列出的域名申请 Let's Encrypt 证书 | 镜像、变量、端口和健康检查路径，最多往前五个版本 | 装有 Docker 25 或更新版本的 Linux；以 root 或有权使用 Docker 的用户通过 SSH 登录；SSH 服务器允许转发（`AllowTcpForwarding` 为 `yes` 或 `local`，Alpine Linux 默认关闭）；80 和 443 端口空闲 |
@@ -100,7 +101,15 @@ nsgo-deploy rollback production  # 回到当前版本之前的健康版本，也
 
 其余命令是 `status`、`releases`、`destroy`、`targets` 和 `version`。CI 里没有人确认，`apply` 要加 `-yes`；`-image` 可以指定刚构建好的镜像。全部设置见[项目文件](../public/zh/project-file.md)，全部命令和参数见[命令行与 CI](../public/zh/command-line.md)。
 
-各平台的登录方式和设置在它们自己的页面：[Kubernetes](../public/zh/kubernetes.md)、[Fly.io](../public/zh/fly.md)、[Railway](../public/zh/railway.md)、[Docker 服务器](../public/zh/docker-server.md)。[桌面应用](../public/zh/desktop-app.md)打开的是同样的项目文件，也可以用表单新建一个。
+已经由 Argo CD 部署的应用保留它的清单。写上清单所在的仓库，部署时就会修改那里的镜像，并跟踪发布的过程：
+
+```yaml
+targets:
+  cluster:
+    argocd: {repository: git@github.com:acme/deploy.git, context: prod}
+```
+
+各平台的登录方式和设置在它们自己的页面：[Kubernetes](../public/zh/kubernetes.md)、[Argo CD](../public/zh/argo-cd.md)、[Fly.io](../public/zh/fly.md)、[Railway](../public/zh/railway.md)、[Docker 服务器](../public/zh/docker-server.md)。[桌面应用](../public/zh/desktop-app.md)打开的是同样的项目文件，也可以用表单新建一个。
 
 全部文档从[介绍](../public/zh/index.md)开始。
 
@@ -131,7 +140,7 @@ for _, c := range plan.Changes {
 return plan.Apply(ctx, func(e deployer.Event) { fmt.Println(e.Message) })
 ```
 
-`platform/k8s`、`platform/railway` 和 `platform/dockerhost` 的目标都实现了同一个 `deployer.Target` 接口，它还有 `Status`、`Releases`、`Logs`、`PlanRollback` 和 `PlanDestroy`。你的程序只会链接它导入的平台，不会带上界面。`project` 包负责读取 `nsgo-deployer.yaml` 并打开其中的目标。完整的程序、回滚和错误处理见 [Go 库](../public/zh/library.md)。
+`platform/k8s`、`platform/argocd`、`platform/railway` 和 `platform/dockerhost` 的目标都实现了同一个 `deployer.Target` 接口，它还有 `Status`、`Releases`、`Logs`、`PlanRollback` 和 `PlanDestroy`。你的程序只会链接它导入的平台，不会带上界面。`project` 包负责读取 `nsgo-deployer.yaml` 并打开其中的目标。完整的程序、回滚和错误处理见 [Go 库](../public/zh/library.md)。
 
 ## 嵌进你自己的应用
 
@@ -169,6 +178,6 @@ go run ./apps/deployer                      # 运行桌面应用
 
 ## 许可证
 
-采用 [Apache License 2.0](../../LICENSE) 许可。本项目不是 Fly.io、Railway、Docker 或 Kubernetes 项目制作或认可的，它们的名称和标志归各自所有。
+采用 [Apache License 2.0](../../LICENSE) 许可。本项目不是 Fly.io、Railway、Docker、Kubernetes 项目或 Argo 项目制作或认可的，它们的名称和标志归各自所有。
 
 除非你明确声明，否则按 Apache-2.0 许可证的定义，你有意提交并希望收入本项目的任何贡献，都以 Apache-2.0 授权，不附加其他条款或条件。
