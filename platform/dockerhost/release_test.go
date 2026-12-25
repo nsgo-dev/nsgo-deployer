@@ -2,8 +2,11 @@ package dockerhost
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nsgo-dev/nsgo-deployer"
 )
 
 // An image that no registry has can still change under the same tag.
@@ -46,6 +49,35 @@ func TestRebuiltLocalImage(t *testing.T) {
 	if p := planned(t, target, worker("c", 1)); !p.Empty() {
 		t.Errorf("without the registry it plans %s", resources(p))
 	}
+}
+
+func TestStatusAfterAnInterruptedDeploy(t *testing.T) {
+	t.Parallel()
+	f, target := newFake(t)
+	f.push("a", "b")
+	status := func(state deployer.State, image string, problems ...string) {
+		t.Helper()
+		s, err := target.Status(t.Context(), "app")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.State != state || s.Image != image || !slices.Equal(s.Problems, problems) {
+			t.Errorf("got %+v, want %s of %s with problems %q", s, state, image, problems)
+		}
+	}
+	interrupted(t, target, worker("a", 1))
+	status(deployer.Updating, "app:a")
+	f.crash(t, "app.1.1")
+	status(deployer.Failing, "app:a", "app.1.1: crashed (exit code 1)")
+
+	deployed(t, target, worker("a", 1))
+	interrupted(t, target, worker("b", 1))
+	status(deployer.Updating, "app:a")
+	f.crash(t, "app.3.1")
+	left := "app.3.1: crashed (exit code 1); left behind by a deploy that broke off"
+	status(deployer.Running, "app:a", left)
+	f.crash(t, "app.2.1")
+	status(deployer.Failing, "app:a", "app.2.1: crashed (exit code 1)", left)
 }
 
 func TestImageOfAnInterruptedDeploy(t *testing.T) {
