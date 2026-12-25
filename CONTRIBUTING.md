@@ -12,6 +12,7 @@ Bug reports and pull requests are welcome. For a new platform or a change to `de
 | `deployview/` | The NSGo view other apps embed |
 | `apps/deployer/`, `cmd/nsgo-deploy/` | The desktop app and the command line tool |
 | `internal/` | Signing in, masking, comparing, and a platform in memory |
+| `docs/public/` | The documentation [nsgo.dev](https://nsgo.dev) shows, with the same pages in English and Simplified Chinese |
 
 `deps_test.go` keeps the parts apart: a program links only the platforms it imports, and only the view, the app and the example link NSGo.
 

@@ -1,0 +1,81 @@
+---
+title: Kubernetes
+description: 用你已有的 kubeconfig 部署到集群的一个命名空间：一个 Deployment、一个 Service 和一个 Secret。
+group: 平台
+order: 8
+---
+
+```yaml
+targets:
+  staging:
+    k8s: {context: staging, namespace: web}
+```
+
+命名空间必须已经存在。应用会成为一个与它同名的 Deployment；有 `port` 时加一个同名的 Service，有 `secrets` 时加一个 Secret。
+
+## 登录
+
+`nsgo-deploy` 使用 `KUBECONFIG` 里的文件，没有设置时用默认的 kubeconfig。两者都没有时，用它所在的集群，前提是目标没写 `context`。
+
+用户或服务账户在命名空间里需要这些权限：
+
+| 资源 | 权限 |
+| --- | --- |
+| Deployment、Service、Secret | 读和写 |
+| ReplicaSet | 读和 patch |
+| Pod 及其日志、Event | 读 |
+
+## 设置
+
+| 键 | 含义 |
+| --- | --- |
+| `context` | kubeconfig 的上下文；不写时用当前的 |
+| `namespace` | 必须已经存在；不写时用上下文的 |
+| `cpu` | CPU 请求，例如 `250m`。不设上限 |
+| `memory` | 内存的请求和上限，例如 `256Mi` |
+| `pullSecret` | 已有的镜像拉取 Secret，用于私有镜像 |
+| `deploymentPatch` | 对 Deployment 的 strategic merge patch，用于[其他所有设置](#修改其他设置) |
+
+如果副本数由自动扩缩器决定，项目文件里就不要写 `replicas`，这样会保持当前数量。
+
+## 访问应用
+
+在集群内部，Service 在应用的 `port` 上响应。在你的电脑上可以转发端口：
+
+```sh
+kubectl port-forward -n web service/web 8080:8080
+```
+
+需要公网地址时，请自己为这个 Service 加上 Ingress 或 Gateway 路由。
+
+## 修改其他设置
+
+`deploymentPatch` 会合并进 Deployment。容器按名字对应，应用的容器与应用同名：
+
+```yaml
+k8s:
+  namespace: web
+  deploymentPatch:
+    spec:
+      revisionHistoryLimit: 20
+      template:
+        spec:
+          serviceAccountName: web
+          containers:
+            - name: web
+              livenessProbe: {httpGet: {path: /healthz, port: 8080}}
+```
+
+它不能修改镜像、应用的变量或副本数。计划里，由它设置的值显示为 `[secret]`。
+
+## 回滚
+
+回滚会恢复较早版本的整份 Pod 模板：镜像、变量、端口、健康检查和其余设置。密钥用当前的值，副本数不变。
+
+版本来自 Deployment 的 ReplicaSet。Kubernetes 保留十个旧的，除非用 `deploymentPatch` 设置了 `revisionHistoryLimit`。如果某个版本需要的密钥后来被你去掉了，它就不能恢复。
+
+## 它不会动的内容
+
+- 别人在同一对象上设置的字段会保留，例如用 `kubectl` 加上的注解。
+- 由别的工具创建的同名 Deployment 或 Service 会被拒绝，由 Argo CD 或 Flux 管理的也一样。
+- `destroy` 删除 Deployment、Service 和应用的 Secret，命名空间会保留。

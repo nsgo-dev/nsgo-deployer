@@ -46,25 +46,25 @@
 | **Railway** | One service in an existing project and environment; a Railway domain if asked | The image only | A login or a token |
 | **Docker server** | Containers behind a shared [kamal-proxy](https://github.com/basecamp/kamal-proxy), with Let's Encrypt certificates for the domains you list | Image, variables, port and health path, for up to five earlier releases | Linux with Docker 25 or newer, SSH as root or a user who may use Docker, and ports 80 and 443 free |
 
-A rollback never brings back an old secret value: it uses today's. Removing an app from Fly.io or Railway removes all of it, with the secrets, variables and domains others added.
+A rollback never brings back an old secret value: it uses today's. Removing an app from Fly.io or Railway removes all of it, with the secrets and variables others added, and on Railway its domains.
 
 ## Install
 
-Download the app or the command line tool from the [latest release](https://github.com/nsgo-dev/nsgo-deployer/releases/latest). In the names below `<arch>` is `arm64` or `amd64`, and `SHA256SUMS.txt` lists the checksums.
-
-| Platform | App | Command line |
-| --- | --- | --- |
-| macOS | Disk image (arm64, x64) | `nsgo-deploy_darwin_<arch>.tar.gz` |
-| Windows | Setup (x64, arm64) | `nsgo-deploy_windows_<arch>.zip` |
-| Linux | AppImage, Debian and Arch packages (x64, arm64) | `nsgo-deploy_linux_<arch>.tar.gz` |
-
-The Windows setup is not signed yet, so SmartScreen warns about it. On Linux the app needs GTK 4.14 or newer, Pango and Cairo.
-
-With Go, install the command line tool directly:
+No version is released yet. With Go 1.27.5 or later, install the command line tool from the main branch:
 
 ```sh
 go install github.com/nsgo-dev/nsgo-deployer/cmd/nsgo-deploy@latest
 ```
+
+Or run the desktop app from source:
+
+```sh
+git clone https://github.com/nsgo-dev/nsgo-deployer
+cd nsgo-deployer
+go run ./apps/deployer
+```
+
+[Install](docs/public/en/install.md) lists what the app needs on Linux and the packages of the first release.
 
 ## Getting started
 
@@ -98,26 +98,11 @@ nsgo-deploy logs production -follow
 nsgo-deploy rollback production  # to the healthy release before this one, or name one
 ```
 
-`status`, `releases`, `destroy`, `targets` and `version` are the other commands. In CI, where nobody can answer, `apply` needs `-yes`, and `-image` deploys the image that was just built. [Every setting of the file](docs/project-file.md) is listed separately.
+`status`, `releases`, `destroy`, `targets` and `version` are the other commands. In CI, where nobody can answer, `apply` needs `-yes`, and `-image` deploys the image that was just built. [Project File](docs/public/en/project-file.md) lists every setting, and [Command Line & CI](docs/public/en/command-line.md) every command and flag.
 
-### Signing in
+Each platform's page says how to sign in and lists its settings: [Kubernetes](docs/public/en/kubernetes.md), [Fly.io](docs/public/en/fly.md), [Railway](docs/public/en/railway.md) and [Docker server](docs/public/en/docker-server.md). The [desktop app](docs/public/en/desktop-app.md) opens the same project files, or makes a new one from a form.
 
-| Target | Credentials, in the order they are tried |
-| --- | --- |
-| Kubernetes | `KUBECONFIG`, or the default kubeconfig when that is not set. Without either, the cluster it runs in, for a target without `context` |
-| Fly.io | `FLY_API_TOKEN`, then the login of the `fly` command line tool |
-| Railway | `RAILWAY_TOKEN` (one project), `RAILWAY_API_TOKEN` (an account), then the login of the `railway` command line tool |
-| Docker server | `DEPLOY_SSH_KEY_FILE`, with `DEPLOY_SSH_KEY_PASSPHRASE` if it is encrypted, then `DEPLOY_SSH_PASSWORD`, with the target's `host` in `DEPLOY_SSH_HOST`. The SSH agent and `~/.ssh` are not used |
-
-Until the file has a Docker server's key, connecting stops and prints the fingerprint and the key. Check the fingerprint, then add the key to the target's `dockerhost` as `hostKey`.
-
-A private image needs [a registry login](docs/project-file.md#private-images).
-
-### In the desktop app
-
-It opens the same project files, or makes a new one from a form. Sign in to Fly.io and Railway in the browser, with the login their command line tools already have, or with a token. Those credentials stay in the system's secret store. The app does not read the environment: type the values of the app's own `secrets` under Connection before the first deploy. They are forgotten when you quit.
-
-To look around without an account, clone the repository, run `go run -tags demo ./apps/deployer`, and make a project in an empty folder. Whatever you enter, it shows made-up targets and deploys to memory.
+All the documentation starts at the [introduction](docs/public/en/index.md).
 
 ## Library
 
@@ -146,7 +131,7 @@ for _, c := range plan.Changes {
 return plan.Apply(ctx, func(e deployer.Event) { fmt.Println(e.Message) })
 ```
 
-The targets of `platform/k8s`, `platform/railway` and `platform/dockerhost` implement the same `deployer.Target` interface, which also has `Status`, `Releases`, `Logs`, `PlanRollback` and `PlanDestroy`. Your program links only the platforms it imports, and no UI. Package `project` reads `nsgo-deployer.yaml` and opens its targets.
+The targets of `platform/k8s`, `platform/railway` and `platform/dockerhost` implement the same `deployer.Target` interface, which also has `Status`, `Releases`, `Logs`, `PlanRollback` and `PlanDestroy`. Your program links only the platforms it imports, and no UI. Package `project` reads `nsgo-deployer.yaml` and opens its targets. [Go Library](docs/public/en/library.md) has whole programs, rollback and errors.
 
 ## Embedding in your own app
 
@@ -159,16 +144,11 @@ model.Destination = "Fly.io organization acme, region nrt" // shown beside the b
 deployview.Panel{Model: model}
 ```
 
-[`examples/embed`](examples/embed/main.go) is a whole app around it: `go run ./examples/embed`. Its target is in memory and internal to this module; yours comes from a platform package.
+[`examples/embed`](examples/embed/main.go) is a whole app around it: `go run ./examples/embed`. Its target is in memory and internal to this module; yours comes from a platform package. [Embed deployview](docs/public/en/embedding.md) has the rest.
 
-## What it does not do
+## Limits
 
-- It does not build images. Push one first, and name it by digest if you can: except on a Docker server, a tag that moved is not seen as a change.
-- It does not roll back by itself. A release that does not become healthy is reported as failed. On a Docker server it is removed and the old one keeps serving. Elsewhere it stays until you plan a rollback or deploy again, and an app with a single Fly.io Machine is down until then.
-- On Kubernetes it makes no Ingress and no certificate.
-- On Fly.io it takes no registry login, so it cannot deploy a private image from another registry.
-- It creates no volumes, so files written in a container are gone with the next release.
-- On Railway it uses an API that Railway marks as experimental.
+It does not build images, does not roll back by itself and creates no volumes. [Limits](docs/public/en/limits.md) has the rest, and what keeps running when a release fails.
 
 ## Development
 

@@ -1,0 +1,58 @@
+---
+title: Railway
+description: Deploy to Railway as one service in a project and environment you already have, with a Railway domain if you want one.
+group: Platforms
+order: 10
+---
+
+```yaml
+targets:
+  production:
+    railway: {project: 1b4e28ba-2fa1-11d2-883f-0016d3cca427, environment: production, public: true}
+```
+
+The project and the environment must exist. The app becomes one service with the app's name, in that environment only.
+
+## Sign in
+
+`nsgo-deploy` tries these in order:
+
+1. `RAILWAY_TOKEN`, a token for one project and environment
+2. `RAILWAY_API_TOKEN`, a token for an account
+3. The login of the `railway` command line tool, from `railway login`
+
+A project token for another project or environment than the target's is refused.
+
+## Settings
+
+| Key | Meaning |
+| --- | --- |
+| `project` | Required. The project's ID |
+| `environment` | Required. The environment's name or ID |
+| `region` | Such as `us-west2`; keeps the current one, or Railway's default |
+| `public` | Give the app a Railway domain. Needs `port`. Turning it off later leaves the domain, which you remove on Railway |
+| `registryUser` | The registry user for a [private image](project-file.md#private-images) |
+
+## Roll back
+
+Only the image goes back. Variables, secrets and settings stay as they are today.
+
+A release with the image that is set now cannot be chosen, because nothing would change. Nor can one from another registry, if the service has a registry login.
+
+## Staged changes
+
+If changes made in the dashboard are waiting to be deployed in the environment, a deploy is refused, because Railway could ship them together with yours. Deploy or discard them there first.
+
+## What it leaves alone
+
+- A service that something else created, or that another Railway configuration owns, is refused.
+- A service that takes its settings from a file in a repository is refused until you remove that setting.
+- Variables that others set stay on a deploy.
+- `destroy` deletes the whole service, with those variables and all its domains. It refuses a service with a volume.
+
+## Limits
+
+- `replicas: 0` is an error: a Railway service runs at least one.
+- It uses an API that Railway marks as experimental.
+- Railway replaces `${{…}}` in a variable or secret with another variable's value. A plan warns about a secret that has it.
+- Anyone with access to the variables can read the secrets there.
