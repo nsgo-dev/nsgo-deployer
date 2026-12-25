@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"slices"
@@ -139,6 +141,12 @@ func (t *Target) Destination() string {
 	}
 	return fmt.Sprintf("Kubernetes context %s at %s, namespace %s", t.context, server, t.namespace)
 }
+
+// Format implements fmt.Formatter for every verb, because the fields hold credentials.
+func (t *Target) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, t.Destination()) }
+
+// LogValue implements slog.LogValuer.
+func (t *Target) LogValue() slog.Value { return slog.StringValue(t.Destination()) }
 
 // connect also returns the name of the context, which is empty for a caller's own connection and inside a cluster.
 func connect(cfg Config) (conn *rest.Config, context, namespace string, err error) {

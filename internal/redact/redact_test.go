@@ -3,9 +3,14 @@ package redact
 import (
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
+
+type pathError struct{ path string }
+
+func (e *pathError) Error() string { return "cannot read " + e.path }
 
 func TestRedact(t *testing.T) {
 	r := New("p@ss/word 1", "p@ss", `quo"te`, "1", "-----BEGIN KEY-----\nabcdefghijkl\n-----END KEY-----")
@@ -19,6 +24,17 @@ func TestRedact(t *testing.T) {
 	cause := errors.New("bad p@ss")
 	if err := r.Error(cause); strings.Contains(err.Error(), "p@ss") || !errors.Is(err, cause) {
 		t.Errorf("got %v", err)
+	}
+	// Behind another error, as a target returns it. What is found by type is the original, but no step of unwrapping gives its text.
+	typed := &pathError{"p@ss"}
+	err := fmt.Errorf("applying: %w", r.Error(fmt.Errorf("open: %w", typed)))
+	if found, ok := errors.AsType[*pathError](err); !ok || found != typed || !errors.Is(err, typed) {
+		t.Errorf("the original is not found in %v", err)
+	}
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if strings.Contains(e.Error(), "p@ss") {
+			t.Errorf("unwrapping leads to %q", e)
+		}
 	}
 	var none *Redactor
 	if none.String("x") != "x" || New().String("x") != "x" || none.Error(nil) != nil {

@@ -113,7 +113,7 @@ func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, er
 	}
 	if app.Replicas != nil && *app.Replicas == 0 {
 		// Source: "A service runs at least one" in the CLI's src/iac/compiler.rs, and minimum 1 in environment.schema.json.
-		return nil, errors.New("railway: unsupported: a Railway service runs at least one replica; destroy the app to remove it")
+		return nil, fmt.Errorf("railway: %w: a Railway service runs at least one replica; destroy the app to remove it", errors.ErrUnsupported)
 	}
 	if t.cfg.Public && app.Port == 0 {
 		return nil, errors.New("railway: a public app needs a port")
@@ -346,7 +346,7 @@ func (t *Target) compareReplicas(e *edits, app deployer.App, d deployConfig, cre
 	case region != "":
 		e.deploy["multiRegionConfig"] = map[string]any{region: size}
 	case len(regions) > 1:
-		return fmt.Errorf("railway: unsupported: %s runs in %d regions, and replicas does not say where they go; set region, or leave replicas out", app.Name, len(regions))
+		return fmt.Errorf("railway: %w: %s runs in %d regions, and replicas does not say where they go; set region, or leave replicas out", errors.ErrUnsupported, app.Name, len(regions))
 	default:
 		e.deploy["numReplicas"] = want
 	}

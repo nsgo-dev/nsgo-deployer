@@ -291,6 +291,11 @@ func (c command) apply(ctx context.Context, plan *deployer.Plan, err error, dest
 		}
 	}
 	err = plan.Apply(ctx, func(e deployer.Event) {
+		if e.Message == "" && e.Undone && e.Change >= 0 && e.Change < len(plan.Changes) {
+			// The line that said it was done is still on the screen.
+			change := plan.Changes[e.Change]
+			e.Message = "undone: " + string(change.Action) + " " + change.Resource
+		}
 		if e.Message != "" {
 			c.println(e.Message)
 		}

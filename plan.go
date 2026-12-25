@@ -19,7 +19,7 @@ type Plan struct {
 	used atomic.Bool
 }
 
-// NewPlan is for Target implementations. run makes the changes in order, emits an Event with Done set after each one, and then waits until the app is healthy.
+// NewPlan is for Target implementations. run makes the changes in order, emits an Event with Done set after each one, and then waits until the app is healthy. If it takes a change back because the release failed, it emits an Event with Undone set.
 func NewPlan(changes []Change, warnings []string, run func(ctx context.Context, emit func(Event)) error) *Plan {
 	return &Plan{Changes: changes, Warnings: warnings, run: run}
 }
@@ -27,9 +27,11 @@ func NewPlan(changes []Change, warnings []string, run func(ctx context.Context, 
 // Empty reports whether the platform already matches.
 func (p *Plan) Empty() bool { return len(p.Changes) == 0 }
 
-// Apply makes the changes and waits for the release to be healthy. With an empty plan it only waits, which is how to re-attach to a running deploy. Cancelling ctx stops the wait and leaves a started rollout running. emit may be nil; it is never called concurrently.
+// Apply makes the changes and waits for the release to be healthy. With an empty plan it only waits. emit may be nil; it is never called concurrently.
 //
-// If anything fails, the error is an [*ApplyError] listing the changes already made.
+// Cancelling ctx stops Apply where it is and undoes nothing. On Kubernetes and Railway a rollout that the platform has already started goes on by itself. On Fly.io and on a Docker server each step is made from here, so the rest is not made: the other Machines keep the old release, and the traffic is not switched to the new containers. In every case, plan and apply again to complete the deploy and to wait for it. That plan may have changes.
+//
+// If anything fails, the error is an [*ApplyError] listing the changes that were made and not undone.
 func (p *Plan) Apply(ctx context.Context, emit func(Event)) error {
 	if !p.used.CompareAndSwap(false, true) {
 		return ErrPlanUsed
@@ -41,8 +43,8 @@ func (p *Plan) Apply(ctx context.Context, emit func(Event)) error {
 	err := p.run(ctx, func(e Event) {
 		mu.Lock()
 		defer mu.Unlock()
-		if e.Done && e.Change >= 0 && e.Change < len(done) {
-			done[e.Change] = true
+		if (e.Done || e.Undone) && e.Change >= 0 && e.Change < len(done) {
+			done[e.Change] = !e.Undone
 		}
 		if e.Time.IsZero() {
 			e.Time = time.Now()
@@ -93,10 +95,11 @@ type Event struct {
 	Time    time.Time
 	Change  int // index into Plan.Changes, or -1 while waiting for health
 	Done    bool
+	Undone  bool // the change was done and has been taken back, because the release failed
 	Message string
 }
 
-// ApplyError wraps the cause of a failed Apply and lists the changes already made.
+// ApplyError wraps the cause of a failed Apply and lists the changes that were made and not undone.
 type ApplyError struct {
 	Done []Change
 	Err  error

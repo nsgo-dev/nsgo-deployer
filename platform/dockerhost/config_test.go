@@ -3,6 +3,8 @@ package dockerhost
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"reflect"
 	"strings"
 	"testing"
@@ -61,6 +63,21 @@ func TestConfigFile(t *testing.T) {
 	}
 }
 
+// TestPrintingATarget logs a target the ways a program may do it. The target knows credentials.
+func TestPrintingATarget(t *testing.T) {
+	t.Parallel()
+	target, err := New(Config{Host: "example.com", User: "root", Password: deployer.NewSecret("MARKER-password"), Registry: &Registry{Password: deployer.NewSecret("MARKER-registry")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	slog.New(slog.NewTextHandler(&out, nil)).Info("deploying", "target", target)
+	fmt.Fprintf(&out, "%v|%+v|%#v|%s|%x", target, target, target, target, target)
+	if got, want := out.String(), "Docker on root@example.com:22"; strings.Contains(got, "MARKER") || strings.Count(got, want) != 6 {
+		t.Errorf("got  %s\nwant %s 6 times and nothing else", got, want)
+	}
+}
+
 func TestNew(t *testing.T) {
 	ok := Config{Host: "example.com", User: "root", Password: deployer.NewSecret("MARKER-password")}
 	if _, err := New(ok); err != nil {
@@ -82,6 +99,21 @@ func TestNew(t *testing.T) {
 		edit(&c)
 		if _, err := New(c); err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "MARKER") {
 			t.Errorf("want an error containing %q, got %v", want, err)
+		}
+	}
+}
+
+// TestHealthPathWithoutQuery checks that a path the proxy cannot ask for is refused before anything is contacted.
+func TestHealthPathWithoutQuery(t *testing.T) {
+	t.Parallel()
+	target, err := New(Config{Host: "127.0.0.1", Port: 1, User: "root", Password: deployer.NewSecret("MARKER-password")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, refused := range map[string]bool{"/health?ready=1": true, "/health#top": true, "/health": false} {
+		_, err := target.Plan(t.Context(), deployer.App{Name: "web", Image: "web", Port: 80, HealthPath: path})
+		if err == nil || strings.Contains(err.Error(), "cannot send a query") != refused {
+			t.Errorf("%s: %v", path, err)
 		}
 	}
 }

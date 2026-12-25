@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os/exec"
 	"slices"
@@ -1379,7 +1380,53 @@ func TestLogs(t *testing.T) {
 		if _, err := read(ctx, deployer.LogOptions{Follow: true}, 0); !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("cancelled follow ended with %v", err)
 		}
+
+		// Without an app there are no lines, and that is no error, also when it goes away while someone reads.
+		time.AfterFunc(time.Minute, func() {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			delete(f.apps, "web")
+		})
+		if _, err := read(t.Context(), deployer.LogOptions{Follow: true}, 0); err != nil {
+			t.Errorf("following an app that is destroyed ended with %v", err)
+		}
+		if lines, err := read(t.Context(), deployer.LogOptions{}, 0); len(lines) != 0 || err != nil {
+			t.Errorf("an app that does not exist has %d lines, %v", len(lines), err)
+		}
 	})
+}
+
+// chain returns the text of err and of every error that unwrapping leads to, which is what an error reporter sends.
+func chain(err error) string {
+	if err == nil {
+		return ""
+	}
+	text := fmt.Sprintf("%v\n%+v\n", err, err)
+	switch e := err.(type) {
+	case interface{ Unwrap() error }:
+		text += chain(e.Unwrap())
+	case interface{ Unwrap() []error }:
+		for _, next := range e.Unwrap() {
+			text += chain(next)
+		}
+	}
+	return text
+}
+
+// TestPrintingATarget logs a target the ways a program may do it. The target knows credentials.
+func TestPrintingATarget(t *testing.T) {
+	t.Parallel()
+	target, err := New(Config{Token: deployer.NewSecret("FlyV1 fm2_MARKER"), Org: "acme", Region: "nrt", MachinePatch: json.RawMessage(`{"env": {"KEY": "MARKER"}}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.hide("app-secret-MARKER")
+	var out strings.Builder
+	slog.New(slog.NewTextHandler(&out, nil)).Info("deploying", "target", target)
+	fmt.Fprintf(&out, "%v|%+v|%#v|%s|%x", target, target, target, target, target)
+	if got, want := out.String(), "Fly.io organization acme, region nrt"; strings.Contains(got, "MARKER") || strings.Count(got, want) != 6 {
+		t.Errorf("got  %s\nwant %s 6 times and nothing else", got, want)
+	}
 }
 
 // TestNoLeaks puts a marker into everything that may be secret and searches all output for it.
@@ -1389,7 +1436,7 @@ func TestNoLeaks(t *testing.T) {
 		var out []string
 		see := func(v any, err error) {
 			b, _ := json.Marshal(v)
-			out = append(out, string(b), fmt.Sprintf("%+v", v), fmt.Sprint(err))
+			out = append(out, string(b), fmt.Sprintf("%+v", v), chain(err))
 		}
 		f.push("example/web:bad", "crash")
 		f.push("example/web:sick", "sick")

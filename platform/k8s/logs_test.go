@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -121,6 +122,18 @@ func TestLogs(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 
+	// The cluster takes whole seconds, so it also returns the line from earlier in the same one.
+	got = nil
+	for l, err := range target.Logs(t.Context(), "web", deployer.LogOptions{Since: time.Date(2026, 1, 1, 0, 0, 3, 550_000_000, time.UTC)}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, l.Instance+": "+l.Text)
+	}
+	if !slices.Equal(got, []string{"b: b2 no newline"}) {
+		t.Errorf("since the middle of a second there are %q", got)
+	}
+
 	// Following ends when the caller stops reading, although the logs stay open.
 	seen := map[string]bool{}
 	for l, err := range target.Logs(t.Context(), "web", deployer.LogOptions{Follow: true}) {
@@ -139,6 +152,43 @@ func TestLogs(t *testing.T) {
 	}
 	if !errors.Is(last, context.DeadlineExceeded) {
 		t.Errorf("a cancelled follow ends with %v", last)
+	}
+}
+
+// TestLogsNotDeployed destroys the app while its logs are followed, and then asks for them again.
+func TestLogsNotDeployed(t *testing.T) {
+	t.Parallel()
+	var gone atomic.Bool
+	cfg := rest.CopyConfig(fakeLogs(t, true).cfg.REST)
+	cfg.Wrap(func(next http.RoundTripper) http.RoundTripper {
+		return tripper(func(req *http.Request) (*http.Response, error) {
+			if !gone.Load() || !strings.HasSuffix(req.URL.Path, "/deployments/web") {
+				return next.RoundTrip(req)
+			}
+			body, err := json.Marshal(metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Failure", Code: 404, Reason: metav1.StatusReasonNotFound})
+			return &http.Response{StatusCode: 404, Header: http.Header{"Content-Type": {"application/json"}}, Request: req, Body: io.NopCloser(bytes.NewReader(body))}, err
+		})
+	})
+	target, err := New(Config{REST: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.poll = 20 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for _, err := range target.Logs(ctx, "web", deployer.LogOptions{Follow: true}) {
+		if err != nil {
+			t.Errorf("following an app that is destroyed ended with %v", err)
+		}
+		gone.Store(true)
+	}
+	if !gone.Load() {
+		t.Error("there were no lines to begin with")
+	}
+	for _, follow := range []bool{false, true} {
+		for line, err := range target.Logs(ctx, "web", deployer.LogOptions{Follow: follow}) {
+			t.Errorf("an app that is not deployed has %+v, %v", line, err)
+		}
 	}
 }
 
@@ -316,6 +366,38 @@ func TestKubeconfigHelper(t *testing.T) {
 	}
 	if _, err := os.Stat(ran); err == nil {
 		t.Error("New ran the helper")
+	}
+}
+
+// chain returns the text of err and of every error that unwrapping leads to, which is what an error reporter sends.
+func chain(err error) string {
+	if err == nil {
+		return ""
+	}
+	text := fmt.Sprintf("%v\n%+v\n", err, err)
+	switch e := err.(type) {
+	case interface{ Unwrap() error }:
+		text += chain(e.Unwrap())
+	case interface{ Unwrap() []error }:
+		for _, next := range e.Unwrap() {
+			text += chain(next)
+		}
+	}
+	return text
+}
+
+// TestPrintingATarget logs a target the ways a program may do it. The target knows credentials.
+func TestPrintingATarget(t *testing.T) {
+	t.Parallel()
+	target, err := New(Config{REST: &rest.Config{Host: "https://me:" + marker + "@cluster.test", BearerToken: marker}, DeploymentPatch: json.RawMessage(`{"spec":{"template":{"spec":{"containers":[{"name":"web","env":[{"name":"A","value":"` + marker + `"}]}]}}}}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	slog.New(slog.NewTextHandler(&out, nil)).Info("deploying", "target", target)
+	fmt.Fprintf(&out, "%v|%+v|%#v|%s|%x", target, target, target, target, target)
+	if got, want := out.String(), "Kubernetes at https://cluster.test, namespace default"; strings.Contains(got, marker) || strings.Count(got, want) != 6 {
+		t.Errorf("got  %s\nwant %s 6 times and nothing else", got, want)
 	}
 }
 

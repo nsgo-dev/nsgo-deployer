@@ -335,7 +335,7 @@ func (x *tester) seen(p *deployer.Plan) *deployer.Plan {
 
 func (x *tester) apply(p *deployer.Plan) error {
 	err := p.Apply(x.Context(), func(e deployer.Event) { x.record(e) })
-	x.record(err)
+	x.record(chain(err))
 	return err
 }
 

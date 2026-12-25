@@ -19,6 +19,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"sync"
 
@@ -52,6 +54,16 @@ type Target struct {
 }
 
 var _ deployer.Target = (*Target)(nil)
+
+func (t *Target) destination() string {
+	return "Railway project " + t.cfg.Project + ", environment " + t.cfg.Environment
+}
+
+// Format implements fmt.Formatter for every verb, because the fields hold the token.
+func (t *Target) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, t.destination()) }
+
+// LogValue implements slog.LogValuer.
+func (t *Target) LogValue() slog.Value { return slog.StringValue(t.destination()) }
 
 // New returns a Target. It sends nothing.
 func New(cfg Config) (*Target, error) {

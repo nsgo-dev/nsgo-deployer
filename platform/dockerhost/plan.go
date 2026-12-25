@@ -24,13 +24,17 @@ import (
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
 
-// Plan implements deployer.Target. It asks the registry what a tag points to, so a tag that has moved is a change.
+// Plan implements deployer.Target. It asks the registry what a tag points to, so a tag that has moved is a change. The health path cannot have a query, because kamal-proxy does not send one.
 func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, error) {
 	if err := app.Validate(); err != nil {
 		return nil, err
 	}
 	if _, err := reference.ParseDockerRef(app.Image); err != nil {
 		return nil, fmt.Errorf("image %q: %w", app.Image, err)
+	}
+	if strings.ContainsAny(app.HealthPath, "?#") {
+		// The proxy takes all of it as the path and asks for /health%3Fready=1.
+		return nil, fmt.Errorf("health path %q: kamal-proxy cannot send a query, so use a path without one", app.HealthPath)
 	}
 	return t.withLive(ctx, app, func(ctx context.Context, h *host, l *live) (*deployer.Plan, error) {
 		return t.plan(ctx, h, l, app, nil)

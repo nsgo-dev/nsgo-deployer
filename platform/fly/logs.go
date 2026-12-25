@@ -64,6 +64,10 @@ func (t *Target) Logs(ctx context.Context, app string, opts deployer.LogOptions)
 		}
 		for e, err := range t.c.entries(ctx, app, "", since, opts.Follow) {
 			if err != nil {
+				// The Machines API is what says for sure that there is no such app, or not any more.
+				if _, missing := t.c.flaps.GetApp(ctx, app); status(missing) == http.StatusNotFound {
+					return
+				}
 				yield(deployer.LogLine{}, t.redactor().Error(err))
 				return
 			}

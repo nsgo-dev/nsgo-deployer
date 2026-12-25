@@ -27,7 +27,7 @@ type Target interface {
 	Status(ctx context.Context, app string) (Status, error)
 	// Releases lists the releases the platform still knows, newest first.
 	Releases(ctx context.Context, app string) ([]Release, error)
-	// Logs yields log lines. An error ends the sequence.
+	// Logs yields log lines. An error ends the sequence. An app that is not deployed has no lines, which is not an error, and following ends when the app is destroyed.
 	Logs(ctx context.Context, app string, opts LogOptions) iter.Seq2[LogLine, error]
 }
 
@@ -39,7 +39,7 @@ type App struct {
 	Secrets    map[string]Secret `json:"-"`                    // a zero Secret keeps the value already on the platform
 	Port       int               `json:"port,omitempty"`       // 0 is a worker without a port; otherwise PORT is set too
 	HealthPath string            `json:"healthPath,omitempty"` // the platform's HTTP check on this path must pass; needs Port
-	Replicas   *int              `json:"replicas,omitempty"`   // nil keeps the current count, or 1 on the first deploy; 0 stops the app
+	Replicas   *int              `json:"replicas,omitempty"`   // nil keeps the current count, or 1 on the first deploy; 0 stops the app, except on Railway, whose Plan then returns an error that is errors.ErrUnsupported
 }
 
 var (

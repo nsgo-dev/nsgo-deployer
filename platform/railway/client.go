@@ -92,13 +92,8 @@ func (c client) withSecrets(values []string) client {
 	return c
 }
 
-// clean removes secrets from an error made of text that came from outside. The original is dropped with them, so that unwrapping cannot bring them back.
-func (c client) clean(err error) error {
-	if text := c.red.String(err.Error()); text != err.Error() {
-		return errors.New(text)
-	}
-	return err
-}
+// clean removes secrets from an error made of text that came from outside. Unwrapping cannot bring them back.
+func (c client) clean(err error) error { return c.red.Error(err) }
 
 // apiError is an answer from Railway saying no. Its text is already redacted.
 type apiError struct{ msg string }

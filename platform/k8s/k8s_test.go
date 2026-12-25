@@ -958,7 +958,7 @@ func TestNoSecretInOutput(t *testing.T) {
 			v = []any{p.Changes, p.Warnings}
 		}
 		b, _ := json.Marshal(v)
-		fmt.Fprintf(&out, "%+v\n%s\n%v\n%+v\n", v, b, err, err)
+		fmt.Fprintf(&out, "%+v\n%s\n%s\n", v, b, chain(err))
 	}
 	target := c.target(func(cfg *Config) {
 		cfg.DeploymentPatch = json.RawMessage(`{"metadata":{"annotations":{"x":"` + marker + `"}},"spec":{"template":{"spec":{"containers":[{"name":"web","args":["--key=` + marker + `"],"env":[{"name":"PATCHED","value":"` + marker + `"}]}]}}}}`)
@@ -1029,7 +1029,7 @@ func TestOtherSecretsAreHidden(t *testing.T) {
 		if !errors.Is(err, deployer.ErrUnhealthy) {
 			c.Errorf("Apply: %v", err)
 		}
-		for what, text := range map[string]string{"the events": out.String(), "the error": err.Error()} {
+		for what, text := range map[string]string{"the events": out.String(), "the error": chain(err)} {
 			if strings.Contains(text, marker) || !strings.Contains(text, "token=[secret]") {
 				c.Errorf("%s: %s", what, text)
 			}
@@ -1077,7 +1077,7 @@ func TestOtherSecretsAreHidden(t *testing.T) {
 				put("the-value-after")
 			}
 		})
-		if !errors.Is(err, deployer.ErrUnhealthy) || strings.Contains(err.Error(), marker) || !strings.Contains(err.Error(), "token=[secret]") {
+		if !errors.Is(err, deployer.ErrUnhealthy) || strings.Contains(chain(err), marker) || !strings.Contains(err.Error(), "token=[secret]") {
 			t.Errorf("Apply: %v", err)
 		}
 	})

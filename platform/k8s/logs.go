@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"iter"
 	"slices"
@@ -109,6 +108,9 @@ func (t *Target) Logs(ctx context.Context, app string, opts deployer.LogOptions)
 			fail(err)
 			return
 		}
+		if d == nil {
+			return
+		}
 		show := func(l deployer.LogLine) bool {
 			l.Text = m.red.String(l.Text)
 			return yield(l, nil)
@@ -158,13 +160,11 @@ func (m *logMask) covers(p *corev1.Pod) bool {
 // errStopped means the caller asked for no more lines, so it must not be called again.
 var errStopped = errors.New("stopped by the caller")
 
+// deployment returns nil if the app is not deployed.
 func (t *Target) deployment(ctx context.Context, app string) (*appsv1.Deployment, error) {
 	u, err := t.get(ctx, deployments, app)
-	if err != nil {
+	if err != nil || u == nil {
 		return nil, err
-	}
-	if u == nil {
-		return nil, fmt.Errorf("%s is not deployed in namespace %s", app, t.namespace)
 	}
 	d := &appsv1.Deployment{}
 	return d, decode(u, d)
@@ -201,12 +201,19 @@ func (t *Target) recorded(ctx context.Context, m *logMask, d *appsv1.Deployment,
 		}
 	}()
 	advance := func(s *source) (bool, error) {
-		var err error
-		s.line, err = s.next()
-		if err == io.EOF {
-			return false, nil
+		for {
+			line, err := s.next()
+			if err == io.EOF {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			// sinceTime counts whole seconds, so lines from before since can come first.
+			if s.line = line; line.Time.IsZero() || !line.Time.Before(since) {
+				return true, nil
+			}
 		}
-		return err == nil, err
 	}
 	for i := range all {
 		if !m.covers(&all[i]) {
@@ -262,7 +269,7 @@ func (t *Target) recorded(ctx context.Context, m *logMask, d *appsv1.Deployment,
 	return nil
 }
 
-// follow yields lines as they are written, from every pod that exists or appears, until ctx ends. Lines of different pods come in the order they arrive.
+// follow yields lines as they are written, from every pod that exists or appears, until ctx ends or the app is destroyed. Lines of different pods come in the order they arrive.
 func (t *Target) follow(ctx context.Context, m *logMask, since time.Time, yield func(deployer.LogLine) bool) error {
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
@@ -286,7 +293,7 @@ func (t *Target) follow(ctx context.Context, m *logMask, since time.Time, yield 
 	defer poll.Stop()
 	for {
 		d, err := t.deployment(ctx, m.app)
-		if err != nil {
+		if err != nil || d == nil {
 			return err
 		}
 		all, err := t.pods(ctx, d)

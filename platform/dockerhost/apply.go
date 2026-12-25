@@ -69,6 +69,7 @@ func (b *builder) apply(parent context.Context, emit func(deployer.Event)) error
 	for _, c := range l.replicas {
 		r.ids[c.name] = c.id
 	}
+	done := map[string]int{} // container ID to the finished change that created or started it
 	for _, s := range b.steps {
 		doing = s.doing
 		r.alive()
@@ -81,27 +82,42 @@ func (b *builder) apply(parent context.Context, emit func(deployer.Event)) error
 			// Only a release that failed is taken down. After a cancelled wait or a lost connection it may still succeed by itself, and planning again cleans up.
 			if errors.Is(err, deployer.ErrUnhealthy) || errors.Is(err, deployer.ErrStale) {
 				r.alive()
-				err = errors.Join(err, r.undo(ctx))
+				err = errors.Join(err, r.undo(ctx, func(id string) {
+					if i, ok := done[id]; ok {
+						c := b.changes[i]
+						emit(deployer.Event{Change: i, Undone: true, Message: "undone: " + string(c.Action) + " " + c.Resource})
+					}
+				}))
 			}
 			return explain(err)
 		}
 		if s.change >= 0 {
 			c := b.changes[s.change]
 			emit(deployer.Event{Change: s.change, Done: true, Message: string(c.Action) + " " + c.Resource})
+			for _, id := range slices.Concat(r.created, r.revived) {
+				if _, earlier := done[id]; !earlier {
+					done[id] = s.change
+				}
+			}
 		}
 	}
 	return nil
 }
 
-// undo removes what this run started. The old release was never touched.
-func (r *run) undo(ctx context.Context) error {
+// undo removes what this run started, and calls undone with the ID of each container it is finished with. The old release was never touched.
+func (r *run) undo(ctx context.Context, undone func(id string)) error {
 	var errs []error
-	for _, id := range r.created {
-		errs = append(errs, r.h.remove(ctx, id))
+	back := func(ids []string, how func(context.Context, string) error) {
+		for _, id := range ids {
+			if err := how(ctx, id); err != nil {
+				errs = append(errs, err)
+			} else {
+				undone(id)
+			}
+		}
 	}
-	for _, id := range r.revived {
-		errs = append(errs, r.h.park(ctx, id))
-	}
+	back(r.created, r.h.remove)
+	back(r.revived, r.h.park)
 	if r.pulled != "" {
 		errs = append(errs, r.h.removeImage(ctx, r.pulled))
 	}

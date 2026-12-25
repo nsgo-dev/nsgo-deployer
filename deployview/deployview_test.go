@@ -302,6 +302,26 @@ func TestProgressAndStop(t *testing.T) {
 	}
 }
 
+// TestUndoneChange has a target that removes what it made when the release fails.
+func TestUndoneChange(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.apply = func(_ context.Context, emit func(deployer.Event)) error {
+		emit(deployer.Event{Change: 0, Done: true})
+		emit(deployer.Event{Change: 1, Done: true})
+		emit(deployer.Event{Change: 1, Undone: true, Message: "undone: update Deployment/web"})
+		return deployer.ErrUnhealthy
+	}
+	app := start(t, f)
+	openPlan(t, app)
+	app.Press("id:apply")
+	app.WaitFor("role:button Plan again", wait)
+	mustShow(t, app, "undone: update Deployment/web")
+	if n := len(app.Query("id:steps >> label:Done")); n != 1 {
+		t.Errorf("%d steps are done, want the one that was not undone", n)
+	}
+}
+
 func TestStalePlanOffersANewOne(t *testing.T) {
 	t.Parallel()
 	f := newFake()

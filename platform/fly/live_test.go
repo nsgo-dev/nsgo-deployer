@@ -962,11 +962,8 @@ func TestLiveLogs(t *testing.T) {
 	if all, none := count(time.Time{}), count(time.Now().Add(time.Hour)); all < 100 || none != 0 {
 		t.Errorf("%d lines in all, %d from the future", all, none)
 	}
-	for _, err := range x.Logs(t.Context(), x.name+"-x", deployer.LogOptions{}) {
-		t.Logf("the log of an app that does not exist: %v", err)
-		if err == nil {
-			t.Error("a line of an app that does not exist")
-		}
+	for line, err := range x.Logs(t.Context(), x.name+"-x", deployer.LogOptions{}) {
+		t.Errorf("the log of an app that does not exist: %+v, %v", line, err)
 	}
 }
 

@@ -23,6 +23,7 @@ type fakeTarget struct {
 	applied  bool
 	fail     error
 	empty    bool
+	events   []deployer.Event
 	releases []deployer.Release
 	state    deployer.State
 }
@@ -39,6 +40,9 @@ func (f *fakeTarget) plan() *deployer.Plan {
 	return deployer.NewPlan(changes, []string{"careful"}, func(_ context.Context, emit func(deployer.Event)) error {
 		f.applied = true
 		emit(deployer.Event{Change: -1, Message: "waiting"})
+		for _, e := range f.events {
+			emit(e)
+		}
 		return f.fail
 	})
 }
@@ -127,6 +131,14 @@ func TestEmptyPlanStillWaits(t *testing.T) {
 	f := &fakeTarget{empty: true}
 	if _, err := runWith(t, f, false, "", "apply", "prod"); err != nil || !f.applied {
 		t.Errorf("applied %v, error %v", f.applied, err)
+	}
+}
+
+func TestUndoneChangeIsShown(t *testing.T) {
+	f := &fakeTarget{fail: deployer.ErrUnhealthy, events: []deployer.Event{{Change: 0, Done: true, Message: "update Thing/web"}, {Change: 0, Undone: true}}}
+	out, err := runWith(t, f, false, "", "apply", "-yes", "prod")
+	if !errors.Is(err, deployer.ErrUnhealthy) || strings.Contains(err.Error(), "already done") || !strings.Contains(out, "\nupdate Thing/web\nundone: update Thing/web\n") {
+		t.Errorf("output %q, error %v", out, err)
 	}
 }
 
