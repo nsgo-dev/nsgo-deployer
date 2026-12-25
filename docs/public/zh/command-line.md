@@ -89,6 +89,6 @@ nsgo-deploy apply production -yes -image "ghcr.io/acme/web@$DIGEST"
 | 发生了什么 | 怎么办 |
 | --- | --- |
 | 计划生成后，线上状态变了 | 再运行一次，查看新的计划 |
-| 你中断了 `apply` 或 `destroy` | 再运行一次。已做的变更不会撤销，已经开始的发布会继续进行 |
+| 你中断了 `apply` 或 `destroy` | 再运行一次。已做的变更不会撤销。在 Kubernetes 和 Railway 上，已经开始的发布会自己继续；在 Fly.io 和 Docker 服务器上，剩下的步骤要等再次运行时才会执行 |
 | 你中断了 `rollback` | 写上版本的名字再运行一次，提示信息里有这个名字 |
 | 新版本没有变健康 | 看提示信息里的原因，然后修好应用再执行，或者回滚。在那之前运行的是什么，见[限制](limits.md#失败的版本) |

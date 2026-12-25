@@ -163,7 +163,7 @@ func (c command) run(ctx context.Context, args []string) error {
 		return nil
 	case "apply":
 		plan, err := target.Plan(ctx, app)
-		return c.apply(ctx, plan, err, destination, *yes, "A rollout that already started keeps running; run the same command again to wait for it")
+		return c.apply(ctx, plan, err, destination, *yes, "Changes already made stay, and the platform may go on with the rollout; run the same command again to complete it")
 	case "rollback":
 		release := ""
 		if len(pos) == 2 {
@@ -173,7 +173,7 @@ func (c command) run(ctx context.Context, args []string) error {
 		}
 		plan, err := target.PlanRollback(ctx, app.Name, release)
 		// Without a name, the next rollback could go back one release further.
-		return c.apply(ctx, plan, err, destination, *yes, "A rollout that already started keeps running; run rollback again and name release "+release+" to wait for it")
+		return c.apply(ctx, plan, err, destination, *yes, "Changes already made stay, and the platform may go on with the rollout; run rollback again and name release "+release+" to complete it")
 	case "destroy":
 		plan, err := target.PlanDestroy(ctx, app.Name)
 		return c.apply(ctx, plan, err, destination, *yes, "Part of it may be gone already; run the same command again to remove the rest")

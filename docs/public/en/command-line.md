@@ -89,6 +89,6 @@ To review changes before they ship, run `nsgo-deploy plan production` in the pul
 | What happened | What to do |
 | --- | --- |
 | The live state changed since the plan was made | Run the command again to see the new plan |
-| You interrupted `apply` or `destroy` | Run it again. Nothing is undone, and a rollout that started keeps running |
+| You interrupted `apply` or `destroy` | Run it again. Nothing is undone. On Kubernetes and Railway a rollout that started goes on by itself; on Fly.io and a Docker server the remaining steps wait for the next run |
 | You interrupted `rollback` | Run it again with the release's name, which the message prints |
 | The new release did not become healthy | Read the reason in the message, then fix the app and apply, or roll back. [Limits](limits.md#a-release-that-fails) says what runs until then |
