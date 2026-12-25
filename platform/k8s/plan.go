@@ -130,17 +130,26 @@ func secretRef(e corev1.EnvVar) *corev1.SecretKeySelector {
 	return e.ValueFrom.SecretKeyRef
 }
 
-// escape writes the value of a plain variable so that the container gets it unchanged: Kubernetes replaces $(NAME) and turns $$ into $. It leaves the value of a secret alone. A single $ before anything else means itself and stays, so an app that has one does not change.
+// escape writes the value of a plain variable so that the container gets it unchanged: Kubernetes replaces $(NAME) and turns $$ into $. It leaves the value of a secret alone. Before 1.36 it also breaks the letter after a $ if that is not ASCII. A single $ before anything else means itself and stays, so an app that has one does not change.
 func escape(v string) string {
 	return special.ReplaceAllStringFunc(v, func(s string) string { return strings.ReplaceAll(s, "$", "$$") })
 }
 
-var special = regexp.MustCompile(`\$\$+|\$\(`)
+var special = regexp.MustCompile(`\$\$+|\$\(|\$[^\x00-\x7F]`)
 
 // literal returns what the container gets for the value of a plain variable. ok is false if that depends on other variables.
 func literal(v string) (out string, ok bool) {
-	parts := strings.Split(v, "$$")
-	return strings.Join(parts, "$"), !slices.ContainsFunc(parts, func(p string) bool { return strings.Contains(p, "$(") })
+	ok = true
+	var b strings.Builder
+	for i := 0; i < len(v); i++ {
+		b.WriteByte(v[i])
+		if rest := v[i:]; strings.HasPrefix(rest, "$$") {
+			i++
+		} else if strings.HasPrefix(rest, "$(") && strings.Contains(rest, ")") {
+			ok = false
+		}
+	}
+	return b.String(), ok
 }
 
 // plainEnv returns the variables in a record that came from an App, not from a patch.

@@ -276,6 +276,23 @@ func TestEnvNamesAreText(t *testing.T) {
 	}
 }
 
+// Like the name of a variable, the name of a secret must not arrive changed: N as false, 1.10 as 1.1.
+func TestSecretNamesAreText(t *testing.T) {
+	file := func(name string) []byte {
+		return []byte("app: {name: web, image: example.com/web, secrets: [" + name + "]}\ntargets: {a: {k8s: {context: c}}}\n")
+	}
+	for _, name := range []string{"N", "ON", "true", "1.10"} {
+		if _, err := Parse(file(name)); err == nil || !strings.Contains(err.Error(), "app: secrets has a name that YAML reads as") {
+			t.Errorf("secrets: [%s]: %v", name, err)
+		}
+	}
+	for _, name := range []string{"TOKEN", `"N"`} {
+		if _, err := Parse(file(name)); err != nil {
+			t.Errorf("secrets: [%s]: %v", name, err)
+		}
+	}
+}
+
 // One shell serves all targets of a file, so a registry password that a Railway target has no use for must not stop it.
 func TestUnusedRegistryPassword(t *testing.T) {
 	f, err := Parse([]byte("app: {name: web, image: nginx}\ntargets: {t: {railway: {project: p, environment: e}}}"))
