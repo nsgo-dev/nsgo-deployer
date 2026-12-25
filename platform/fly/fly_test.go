@@ -1380,6 +1380,19 @@ func TestLogs(t *testing.T) {
 		if _, err := read(ctx, deployer.LogOptions{Follow: true}, 0); !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("cancelled follow ended with %v", err)
 		}
+
+		// Without an app there are no lines, and that is no error, also when it goes away while someone reads.
+		time.AfterFunc(time.Minute, func() {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			delete(f.apps, "web")
+		})
+		if _, err := read(t.Context(), deployer.LogOptions{Follow: true}, 0); err != nil {
+			t.Errorf("following an app that is destroyed ended with %v", err)
+		}
+		if lines, err := read(t.Context(), deployer.LogOptions{}, 0); len(lines) != 0 || err != nil {
+			t.Errorf("an app that does not exist has %d lines, %v", len(lines), err)
+		}
 	})
 }
 

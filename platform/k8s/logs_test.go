@@ -143,6 +143,43 @@ func TestLogs(t *testing.T) {
 	}
 }
 
+// TestLogsNotDeployed destroys the app while its logs are followed, and then asks for them again.
+func TestLogsNotDeployed(t *testing.T) {
+	t.Parallel()
+	var gone atomic.Bool
+	cfg := rest.CopyConfig(fakeLogs(t, true).cfg.REST)
+	cfg.Wrap(func(next http.RoundTripper) http.RoundTripper {
+		return tripper(func(req *http.Request) (*http.Response, error) {
+			if !gone.Load() || !strings.HasSuffix(req.URL.Path, "/deployments/web") {
+				return next.RoundTrip(req)
+			}
+			body, err := json.Marshal(metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Failure", Code: 404, Reason: metav1.StatusReasonNotFound})
+			return &http.Response{StatusCode: 404, Header: http.Header{"Content-Type": {"application/json"}}, Request: req, Body: io.NopCloser(bytes.NewReader(body))}, err
+		})
+	})
+	target, err := New(Config{REST: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.poll = 20 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for _, err := range target.Logs(ctx, "web", deployer.LogOptions{Follow: true}) {
+		if err != nil {
+			t.Errorf("following an app that is destroyed ended with %v", err)
+		}
+		gone.Store(true)
+	}
+	if !gone.Load() {
+		t.Error("there were no lines to begin with")
+	}
+	for _, follow := range []bool{false, true} {
+		for line, err := range target.Logs(ctx, "web", deployer.LogOptions{Follow: follow}) {
+			t.Errorf("an app that is not deployed has %+v, %v", line, err)
+		}
+	}
+}
+
 // During a rollout there are pods that see other Secrets than those the Deployment names.
 func TestLogsOfAnotherRelease(t *testing.T) {
 	t.Parallel()

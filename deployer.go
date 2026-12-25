@@ -27,7 +27,7 @@ type Target interface {
 	Status(ctx context.Context, app string) (Status, error)
 	// Releases lists the releases the platform still knows, newest first.
 	Releases(ctx context.Context, app string) ([]Release, error)
-	// Logs yields log lines. An error ends the sequence.
+	// Logs yields log lines. An error ends the sequence. An app that is not deployed has no lines, which is not an error, and following ends when the app is destroyed.
 	Logs(ctx context.Context, app string, opts LogOptions) iter.Seq2[LogLine, error]
 }
 
