@@ -243,15 +243,15 @@ func TestASecretStoreThatComesLate(t *testing.T) {
 	store := &lateStore{values: map[string]string{}}
 	v := &vault{secretStore: store, held: map[string]string{}}
 	for _, value := range []string{"first", "second"} {
-		if err := v.keep(railwayLogin, value); err != nil {
+		if err := v.keep("login", value); err != nil {
 			t.Fatal(err)
 		}
-		if got, ok, err := v.Get(railwayLogin); got != value || !ok || err != nil {
+		if got, ok, err := v.Get("login"); got != value || !ok || err != nil {
 			t.Errorf("got %q, %t, %v, want the %s login", got, ok, err, value)
 		}
 		store.there = true
 	}
-	if store.values[railwayLogin] != "second" {
+	if store.values["login"] != "second" {
 		t.Error("the login is not in the store")
 	}
 }
