@@ -75,6 +75,22 @@ func TestRuntimeEnv(t *testing.T) {
 	}
 }
 
+// TestApplyReportsWhatIsLeft takes one of two finished changes back, as a target does that cleans up after a failed release.
+func TestApplyReportsWhatIsLeft(t *testing.T) {
+	p := NewPlan([]Change{{Action: Create, Resource: "A/x"}, {Action: Create, Resource: "B/x"}}, nil,
+		func(_ context.Context, emit func(Event)) error {
+			emit(Event{Change: 0, Done: true})
+			emit(Event{Change: 1, Done: true})
+			emit(Event{Change: 1, Undone: true})
+			return ErrUnhealthy
+		})
+	err := p.Apply(t.Context(), nil)
+	var failed *ApplyError
+	if !errors.As(err, &failed) || len(failed.Done) != 1 || failed.Done[0].Resource != "A/x" || strings.Contains(err.Error(), "B/x") {
+		t.Errorf("got %v", err)
+	}
+}
+
 func TestApplyReportsWhatWasDone(t *testing.T) {
 	p := NewPlan([]Change{{Action: Create, Resource: "A/x"}, {Action: Update, Resource: "B/x"}}, nil,
 		func(_ context.Context, emit func(Event)) error {

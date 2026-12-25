@@ -220,9 +220,9 @@ func (r *review) apply() {
 }
 
 func (r *review) progress(e deployer.Event) {
-	if done := r.done.GetUntracked(); e.Done && e.Change >= 0 && e.Change < len(done) {
+	if done := r.done.GetUntracked(); (e.Done || e.Undone) && e.Change >= 0 && e.Change < len(done) {
 		done = slices.Clone(done)
-		done[e.Change] = true
+		done[e.Change] = !e.Undone
 		r.done.Set(done)
 	}
 	if e.Message = printable.Text(e.Message, "\t"); e.Message != "" {
