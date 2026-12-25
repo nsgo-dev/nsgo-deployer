@@ -10,7 +10,7 @@ require (
 	github.com/google/go-containerregistry v0.22.1
 	github.com/moby/moby/api v1.57.1
 	github.com/moby/moby/client v0.6.4
-	github.com/nsgo-dev/nsgo v0.7.1-nightly.20261224.0.20261225000029-df247d468ed7
+	github.com/nsgo-dev/nsgo v0.7.1-nightly.20261224.0.20261225015505-f62a63c89018
 	github.com/superfly/fly-go v0.12.24
 	golang.org/x/crypto v0.62.0
 	golang.org/x/oauth2 v0.38.0

@@ -29,14 +29,6 @@ func newLoginFake(appSecrets ...string) *fake {
 	return f
 }
 
-// needsBrowser skips a test that opens a page. In a real window nsgotest hands the page to the system's browser and does not ask App.OpenURL, until https://github.com/nsgo-dev/nsgo/issues/5995 is fixed.
-func needsBrowser(t *testing.T) {
-	t.Helper()
-	if nsgotest.Target() != "" {
-		t.Skip("a real window opens the page in the user's browser")
-	}
-}
-
 func items(app *nsgotest.App) []string {
 	var out []string
 	for item := range app.Secrets.Items() {
@@ -48,7 +40,6 @@ func items(app *nsgotest.App) []string {
 
 func TestSignsInWithTheBrowser(t *testing.T) {
 	t.Parallel()
-	needsBrowser(t)
 	f := newLoginFake()
 	app := start(t, f)
 	open(t, app, projectFile(t, "shop"))
@@ -80,7 +71,6 @@ func TestSignsInWithTheBrowser(t *testing.T) {
 
 func TestALoginCanBeCancelledOrFail(t *testing.T) {
 	t.Parallel()
-	needsBrowser(t)
 	f := newLoginFake()
 	ended := make(chan error, 1)
 	f.login = func(ctx context.Context, open func(string)) (string, error) {
@@ -112,7 +102,6 @@ func TestALoginCanBeCancelledOrFail(t *testing.T) {
 
 func TestNoBrowser(t *testing.T) {
 	t.Parallel()
-	needsBrowser(t)
 	f := newLoginFake()
 	ended := make(chan struct{})
 	f.login = func(ctx context.Context, open func(string)) (string, error) {
@@ -175,7 +164,6 @@ func TestSaysThatTheToolsLoginExpired(t *testing.T) {
 // TestATokenTypedLaterWins signs in with the browser first. The last thing the user did decides, and the login stays for other targets.
 func TestATokenTypedLaterWins(t *testing.T) {
 	t.Parallel()
-	needsBrowser(t)
 	f := newLoginFake("API_KEY")
 	app := start(t, f)
 	open(t, app, projectFile(t, "shop"))
@@ -210,7 +198,6 @@ func TestATokenTypedLaterWins(t *testing.T) {
 
 func TestALoginWithoutASecretStore(t *testing.T) {
 	t.Parallel()
-	needsBrowser(t)
 	f := newLoginFake()
 	app := launch(t, f, func(*core.Scope) secretStore { return core.Secrets{} })
 	open(t, app, projectFile(t, "shop"))
