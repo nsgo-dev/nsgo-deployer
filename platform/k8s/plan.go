@@ -139,8 +139,17 @@ var special = regexp.MustCompile(`\$\$+|\$\(|\$[^\x00-\x7F]`)
 
 // literal returns what the container gets for the value of a plain variable. ok is false if that depends on other variables.
 func literal(v string) (out string, ok bool) {
-	parts := strings.Split(v, "$$")
-	return strings.Join(parts, "$"), !slices.ContainsFunc(parts, func(p string) bool { return strings.Contains(p, "$(") })
+	ok = true
+	var b strings.Builder
+	for i := 0; i < len(v); i++ {
+		b.WriteByte(v[i])
+		if rest := v[i:]; strings.HasPrefix(rest, "$$") {
+			i++
+		} else if strings.HasPrefix(rest, "$(") && strings.Contains(rest, ")") {
+			ok = false
+		}
+	}
+	return b.String(), ok
 }
 
 // plainEnv returns the variables in a record that came from an App, not from a patch.

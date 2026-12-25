@@ -120,13 +120,16 @@ func Parse(b []byte) (*File, error) {
 	return &f, f.validate()
 }
 
-// envIsText refuses a variable whose name or value YAML does not read as text. Decoded into a string it would arrive changed: 1.10 as 1.1, 0022 as 18, NO as false.
+// envIsText refuses a variable or a secret whose name or value YAML does not read as text. Decoded into a string it would arrive changed: 1.10 as 1.1, 0022 as 18, NO as false.
 func envIsText(b []byte) error {
 	type part struct {
 		Env map[string]any `json:"env"`
 	}
 	var file struct {
-		App     part            `json:"app"`
+		App struct {
+			part
+			Secrets []any `json:"secrets"`
+		} `json:"app"`
 		Targets map[string]part `json:"targets"`
 	}
 	if err := yaml.Unmarshal(b, &file); err != nil {
@@ -144,6 +147,11 @@ func envIsText(b []byte) error {
 		}
 	}
 	check("app", file.App.Env)
+	for _, name := range file.App.Secrets {
+		if _, ok := name.(string); !ok {
+			errs = append(errs, fmt.Errorf("app: secrets has a name that YAML reads as %v: put the name in quotes", name))
+		}
+	}
 	for _, name := range slices.Sorted(maps.Keys(file.Targets)) {
 		check("target "+name, file.Targets[name].Env)
 	}

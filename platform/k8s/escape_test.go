@@ -67,8 +67,16 @@ func TestEscape(t *testing.T) {
 			t.Errorf("%q needs no change and becomes %q", v, got)
 		}
 	}
-	if _, ok := literal("postgres://$(PGUSER)@db"); ok {
-		t.Error("a reference counts as a literal value")
+	for _, v := range []string{"postgres://$(PGUSER)@db", "$$$(PGUSER)", "$(a$$b)"} {
+		if _, ok := literal(v); ok {
+			t.Errorf("the reference in %q counts as a literal value", v)
+		}
+	}
+	// Without the closing parenthesis it is no reference.
+	for v, want := range map[string]string{"x$(y": "x$(y", "a) $(y": "a) $(y", "$$(y)": "$(y)", "$": "$"} {
+		if got, ok := literal(v); got != want || !ok {
+			t.Errorf("%q is read as %q, %v", v, got, ok)
+		}
 	}
 }
 
