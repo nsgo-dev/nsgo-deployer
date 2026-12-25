@@ -1,4 +1,9 @@
-<h1 align="center">NSGo Deployer</h1>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../.github/banner/zh-dark.webp">
+    <img src="../../.github/banner/zh-light.webp" alt="NSGo Deployer：一个容器镜像，四种平台，先看清每处变更再部署" width="100%">
+  </picture>
+</p>
 
 <p align="center">
   <a href="../../README.md">English</a> |
@@ -6,17 +11,31 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/nsgo-dev/nsgo-deployer/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/nsgo-dev/nsgo-deployer"></a>
+  <a href="https://pkg.go.dev/github.com/nsgo-dev/nsgo-deployer"><img alt="Go Reference" src="https://pkg.go.dev/badge/github.com/nsgo-dev/nsgo-deployer.svg"></a>
+  <a href="../../LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+</p>
+
+<p align="center">
+  <a href="https://nsgo.dev"><img alt="Website" src="https://img.shields.io/badge/Website-nsgo.dev-0969da"></a>
+  <a href="https://nsgo.dev/sponsors/"><img alt="Sponsors" src="https://img.shields.io/badge/Sponsors-nsgo.dev-ea4aaa?logo=githubsponsors&logoColor=white"></a>
+</p>
+
+<p align="center">
   把容器镜像部署到 Kubernetes、Fly.io、Railway 或一台普通的 Docker 服务器，每一处变更都先看清楚再执行。它是一个 Go 库、一个命令行工具、一个桌面应用，也是可以嵌进你自己的 <a href="https://github.com/nsgo-dev/nsgo">NSGo</a> 应用的面板。
 </p>
 
 <p align="center">
-  <img src="https://sugi.moe/3f41a6fad4094a65.png" width="860" alt="应用正在显示一次部署的计划：镜像、一个被外部改过的副本数，以及两个变量">
+  <img src="../../docs/images/screenshot-zh.png" alt="应用正在显示一次部署的计划：镜像、一个被外部改过的副本数，以及两个变量" width="860">
 </p>
 
-- **所有平台同一套计划。** 部署、回滚、删除都先给出计划：涉及哪些资源、新旧值和警告。你确认之前什么都不会改。
-- **没有状态文件。** 部署过什么都记录在平台上，换一台机器也能接着部署；部署失败后，重新生成计划就能继续。
-- **不猜。** 计划生成后，如果有人部署过这个应用或改过它的设置，执行会停下来。不是它创建的应用，它不会接管。
-- **不需要服务端，也不用装 agent。** 它直接调用各平台自己的 API，Docker 服务器则通过 SSH 连接。
+## 功能
+
+- **所有平台同一套计划**：部署、回滚、删除都先给出计划：涉及哪些资源、新旧值和警告。你确认之前什么都不会改。
+- **没有状态文件**：部署过什么都记录在平台上，换一台机器也能接着部署；部署失败后，重新生成计划就能继续。
+- **不猜**：计划生成后，如果有人部署过这个应用或改过它的设置，执行会停下来。不是它创建的应用，它不会接管。
+- **不需要服务端，也不用装 agent**：它直接调用各平台自己的 API，Docker 服务器则通过 SSH 连接。
+- **四种用法**：在终端和 CI 里用的命令行工具，有英文和简体中文界面的桌面应用，Go 库，以及可以放进你自己应用的视图。
 
 ## 支持的平台
 
@@ -29,13 +48,25 @@
 
 回滚不会恢复旧的密钥值，用的始终是当前的值。从 Fly.io 或 Railway 删除应用会删掉它的全部内容，包括别人加上的密钥、变量和域名。
 
-## 命令行
+## 安装
 
-从[最新版本](https://github.com/nsgo-dev/nsgo-deployer/releases/latest)下载，或者用 Go 安装：
+从[最新版本](https://github.com/nsgo-dev/nsgo-deployer/releases/latest)下载桌面应用或命令行工具，下面文件名里的 `<arch>` 是 `arm64` 或 `amd64`，校验和在 `SHA256SUMS.txt` 里。
+
+| 平台 | 桌面应用 | 命令行工具 |
+| --- | --- | --- |
+| macOS | 磁盘映像（arm64、x64） | `nsgo-deploy_darwin_<arch>.tar.gz` |
+| Windows | 安装程序（x64、arm64） | `nsgo-deploy_windows_<arch>.zip` |
+| Linux | AppImage、Debian 和 Arch 软件包（x64、arm64） | `nsgo-deploy_linux_<arch>.tar.gz` |
+
+Windows 安装程序还没有签名，SmartScreen 会弹出警告。在 Linux 上，桌面应用需要 GTK 4.14 或更新版本、Pango 和 Cairo。
+
+命令行工具也可以直接用 Go 安装：
 
 ```sh
 go install github.com/nsgo-dev/nsgo-deployer/cmd/nsgo-deploy@latest
 ```
+
+## 快速开始
 
 在 `nsgo-deployer.yaml` 里写明应用和部署目标，并把文件提交到仓库。文件里只有密钥的名字，没有值。
 
@@ -82,23 +113,11 @@ nsgo-deploy rollback production  # 回到当前版本之前的健康版本，也
 
 私有镜像还需要[镜像仓库的登录（英文）](../project-file.md#private-images)。
 
-## 桌面应用
-
-支持 macOS、Windows 和 Linux，界面有英文和简体中文。[最新版本](https://github.com/nsgo-dev/nsgo-deployer/releases/latest)里有磁盘映像、Windows 安装程序，以及 AppImage、Debian 和 Arch 软件包。Windows 安装程序还没有签名，SmartScreen 会弹出警告。
-
-从源码运行：
-
-```sh
-git clone https://github.com/nsgo-dev/nsgo-deployer
-cd nsgo-deployer
-go run ./apps/deployer
-```
-
-在 Linux 上需要 GTK 4.14 或更新版本、Pango 和 Cairo。
+### 使用桌面应用
 
 它打开的是同样的项目文件，也可以用表单新建一个。Fly.io 和 Railway 可以在浏览器里登录，可以直接用它们的命令行工具已有的登录，也可以用令牌。这些凭据保存在系统的密钥存储里。桌面应用不读环境变量：首次部署前，请在“连接”里填写应用自己的 `secrets` 的值，它们在退出后就会丢弃。
 
-没有账户也想看看的话，运行 `go run -tags demo ./apps/deployer`，再在一个空文件夹里新建项目。不管填什么，它都会显示虚构的目标，并部署到内存里。
+没有账户也想看看的话，先克隆仓库，运行 `go run -tags demo ./apps/deployer`，再在一个空文件夹里新建项目。不管填什么，它都会显示虚构的目标，并部署到内存里。
 
 ## 作为库使用
 
@@ -129,7 +148,7 @@ return plan.Apply(ctx, func(e deployer.Event) { fmt.Println(e.Message) })
 
 `platform/k8s`、`platform/railway` 和 `platform/dockerhost` 的目标都实现了同一个 `deployer.Target` 接口，它还有 `Status`、`Releases`、`Logs`、`PlanRollback` 和 `PlanDestroy`。你的程序只会链接它导入的平台，不会带上界面。`project` 包负责读取 `nsgo-deployer.yaml` 并打开其中的目标。
 
-## 嵌进你自己的 NSGo 应用
+## 嵌进你自己的应用
 
 `deployview` 就是桌面应用的主区域，可以当作一个视图来用：运行状态、计划、进度、历史版本和日志，样式跟随你的主题。
 
@@ -151,10 +170,25 @@ deployview.Panel{Model: model}
 - 不创建存储卷：写在容器里的文件，下次发布后就没有了。
 - 在 Railway 上用到了一个被 Railway 标为实验性的 API。
 
-## 参与贡献
+## 开发
 
-构建和测试的方法见 [CONTRIBUTING.md](../../CONTRIBUTING.md)（英文）。安全漏洞请按 [SECURITY.md](../../SECURITY.md)（英文）的说明报告。
+```sh
+git clone https://github.com/nsgo-dev/nsgo-deployer
+cd nsgo-deployer
+go vet ./...
+go test ./...
+go run ./apps/deployer                      # 运行桌面应用
+(cd apps/deployer && go tool nsgo build)    # 构建安装包，输出到 apps/deployer/dist/releases
+```
+
+代码结构和针对真实平台的测试见 [CONTRIBUTING.md](../../CONTRIBUTING.md)（英文）。问题请提到 [GitHub Issues](https://github.com/nsgo-dev/nsgo-deployer/issues)，安全漏洞请按 [SECURITY.md](../../SECURITY.md)（英文）的说明报告。
+
+## 赞助
+
+<a href="https://blacksmith.sh"><img src="../../.github/sponsors/blacksmith-powered-wob.png" alt="CI powered by Blacksmith" width="300"></a>
 
 ## 许可证
 
-[Apache-2.0](../../LICENSE)。本项目不是 Fly.io、Railway、Docker 或 Kubernetes 项目制作或认可的，它们的名称和标志归各自所有。
+采用 [Apache License 2.0](../../LICENSE) 许可。本项目不是 Fly.io、Railway、Docker 或 Kubernetes 项目制作或认可的，它们的名称和标志归各自所有。
+
+除非你明确声明，否则按 Apache-2.0 许可证的定义，你有意提交并希望收入本项目的任何贡献，都以 Apache-2.0 授权，不附加其他条款或条件。
