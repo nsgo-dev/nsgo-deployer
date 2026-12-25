@@ -62,6 +62,9 @@ When the scope you bind in ends, so does every call to the target, a running app
 | `Applying()` | Whether a plan is being applied, for example to ask before quitting |
 | `State()` | The app's state as last read, and false before the first answer |
 | `Refresh()` | Read the status and the releases again |
+| `Resume(kind, release, plan)` | Follow an apply that a server went on with while your app was closed |
+
+`Resume` is for a target of your own that hands its plans to a server. It shows `plan` as already confirmed and calls its `Apply` at once, so make it with `deployer.NewPlan` and let its function follow the running apply instead of starting one.
 
 ## Show the state in a list
 

@@ -93,7 +93,7 @@ type FieldChange struct {
 // Event is progress during Apply.
 type Event struct {
 	Time    time.Time
-	Change  int // index into Plan.Changes, or -1 while waiting for health
+	Change  int // index into Plan.Changes, or -1 for what belongs to no change, such as pulling the image or waiting for health
 	Done    bool
 	Undone  bool // the change was done and has been taken back, because the deploy failed
 	Message string
