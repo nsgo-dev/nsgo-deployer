@@ -1572,11 +1572,89 @@ func TestJobThatEnds(t *testing.T) {
 		if st := f.status(target); st.State != deployer.Idle || len(st.Problems) > 0 {
 			t.Errorf("status is %+v", st)
 		}
+		if releases, err := target.Releases(t.Context(), "web"); err != nil || len(releases) != 1 || !releases[0].Healthy {
+			t.Errorf("releases are %+v, %v", releases, err)
+		}
 		wantChanges(t, mustPlan(t, target, app))
 		time.Sleep(lag)
 		// Without the patch the same container is one that does not stay up.
 		target, _ = f.target(nil)
 		wantError(t, mustPlan(t, target, app).Apply(t.Context(), nil), deployer.ErrUnhealthy)
+	})
+}
+
+// TestIdleMachineProvesNothing updates Machines that Fly stops while nobody uses them. Fly leaves a stopped one stopped, and then nothing is known about the release.
+func TestIdleMachineProvesNothing(t *testing.T) {
+	inBoth(t, func(t *testing.T, f *fake) {
+		f.push("example/web:broken", "crash")
+		target, _ := f.target(func(c *Config) {
+			c.MachinePatch = json.RawMessage(`{"services": [{"protocol": "tcp", "internal_port": 8080, "autostart": true, "autostop": "stop", "ports": [{"port": 443, "handlers": ["tls", "http"]}]}]}`)
+		})
+		healthy := func(want ...bool) {
+			t.Helper()
+			releases, err := target.Releases(t.Context(), "web")
+			var got []bool
+			for _, r := range releases {
+				got = append(got, r.Healthy)
+			}
+			if err != nil || !slices.Equal(got, want) {
+				t.Errorf("releases are healthy: %v, want %v, %v", got, want, err)
+			}
+		}
+		deploy(t, target, web(nil))
+		healthy(true)
+		f.request(http.MethodPost, "/apps/web/machines/"+f.machines("web")[0].id+"/stop", nil)
+		time.Sleep(lag)
+		var said []string
+		p := mustPlan(t, target, web(func(a *deployer.App) { a.Image = "example/web:broken" }))
+		if err := p.Apply(t.Context(), func(e deployer.Event) { said = append(said, e.Message) }); err != nil {
+			t.Fatal(err)
+		}
+		f.wantMachines("web", "web-1 stopped")
+		healthy(false, true)
+		if !slices.ContainsFunc(said, func(s string) bool { return strings.Contains(s, "whether it works is not known yet") }) {
+			t.Errorf("no word about it in %q", said)
+		}
+
+		// It is known as soon as the Machine runs.
+		deploy(t, target, web(func(a *deployer.App) { a.Image = "example/web:v2" }))
+		healthy(false, false, true)
+		f.request(http.MethodPost, "/apps/web/machines/"+f.machines("web")[0].id+"/start", nil)
+		time.Sleep(maxStart)
+		healthy(true, false, true)
+	})
+}
+
+// slowFirstLook delays the first look at a Machine until Fly shows it stopped in the middle of its update.
+type slowFirstLook struct {
+	http.RoundTripper
+	armed *atomic.Bool
+}
+
+func (s slowFirstLook) RoundTrip(r *http.Request) (*http.Response, error) {
+	if path := strings.Split(r.URL.Path, "/"); r.Method == http.MethodGet && len(path) == 6 && path[4] == "machines" && s.armed.Swap(false) {
+		time.Sleep(1500 * time.Millisecond)
+	}
+	return s.RoundTripper.RoundTrip(r)
+}
+
+// TestStoppedDuringTheUpdate has a running Machine that may stop by itself. Being stopped for a moment while it is updated does not mean that the new release may rest.
+func TestStoppedDuringTheUpdate(t *testing.T) {
+	inBoth(t, func(t *testing.T, f *fake) {
+		f.push("example/web:broken", "crash")
+		look := slowFirstLook{armed: &atomic.Bool{}}
+		target, _ := f.target(func(c *Config) {
+			c.MachinePatch = json.RawMessage(`{"restart": {"policy": "on-failure"}}`)
+			look.RoundTripper = c.Transport
+			c.Transport = look
+		})
+		deploy(t, target, web(nil))
+		p := mustPlan(t, target, web(func(a *deployer.App) { a.Image = "example/web:broken" }))
+		look.armed.Store(true)
+		wantError(t, p.Apply(t.Context(), nil), deployer.ErrUnhealthy, "exited with code 1")
+		if look.armed.Load() {
+			t.Error("the Machine was never looked at")
+		}
 	})
 }
 

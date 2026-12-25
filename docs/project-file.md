@@ -16,6 +16,8 @@ One app, and the places it is deployed to. An unknown key is an error, so a typo
 
 Without `healthPath`, healthy means that the app stayed up for a while; on a Docker server an app with a port must also answer `GET /` with a status from 200 to 299.
 
+A Fly.io Machine that `machinePatch` lets stop by itself, for example with `autostop` or a `schedule`, is not started for a deploy if it is stopped at that time. The deploy then succeeds without knowing whether the release works, and `releases` does not call it healthy as long as that is unknown.
+
 ## targets
 
 A map from a name of your choice to one of `k8s`, `fly`, `railway` or `dockerhost`. A target may also have `env`, which is added to the app's and wins over it, and `replicas`, which replaces the app's.
