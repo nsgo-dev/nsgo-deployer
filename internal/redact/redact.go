@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"slices"
 	"strings"
@@ -56,7 +57,7 @@ func (r *Redactor) String(s string) string {
 	return r.r.Replace(s)
 }
 
-// Error returns err with its message redacted. errors.Is and errors.As still see the original.
+// Error returns err with its message redacted. errors.Is and errors.As still see the original, but unwrapping does not lead to it: an error reporter sends the text of every error in the chain.
 func (r *Redactor) Error(err error) error {
 	if err == nil {
 		return nil
@@ -74,4 +75,6 @@ type redacted struct {
 }
 
 func (e *redacted) Error() string { return e.msg }
-func (e *redacted) Unwrap() error { return e.err }
+
+func (e *redacted) Is(target error) bool { return errors.Is(e.err, target) }
+func (e *redacted) As(target any) bool   { return errors.As(e.err, target) }

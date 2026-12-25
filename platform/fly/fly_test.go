@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os/exec"
 	"slices"
@@ -1382,6 +1383,39 @@ func TestLogs(t *testing.T) {
 	})
 }
 
+// chain returns the text of err and of every error that unwrapping leads to, which is what an error reporter sends.
+func chain(err error) string {
+	if err == nil {
+		return ""
+	}
+	text := fmt.Sprintf("%v\n%+v\n", err, err)
+	switch e := err.(type) {
+	case interface{ Unwrap() error }:
+		text += chain(e.Unwrap())
+	case interface{ Unwrap() []error }:
+		for _, next := range e.Unwrap() {
+			text += chain(next)
+		}
+	}
+	return text
+}
+
+// TestPrintingATarget logs a target the ways a program may do it. The target knows credentials.
+func TestPrintingATarget(t *testing.T) {
+	t.Parallel()
+	target, err := New(Config{Token: deployer.NewSecret("FlyV1 fm2_MARKER"), Org: "acme", Region: "nrt", MachinePatch: json.RawMessage(`{"env": {"KEY": "MARKER"}}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.hide("app-secret-MARKER")
+	var out strings.Builder
+	slog.New(slog.NewTextHandler(&out, nil)).Info("deploying", "target", target)
+	fmt.Fprintf(&out, "%v|%+v|%#v|%s|%x", target, target, target, target, target)
+	if got, want := out.String(), "Fly.io organization acme, region nrt"; strings.Contains(got, "MARKER") || strings.Count(got, want) != 6 {
+		t.Errorf("got  %s\nwant %s 6 times and nothing else", got, want)
+	}
+}
+
 // TestNoLeaks puts a marker into everything that may be secret and searches all output for it.
 func TestNoLeaks(t *testing.T) {
 	inBoth(t, func(t *testing.T, f *fake) {
@@ -1389,7 +1423,7 @@ func TestNoLeaks(t *testing.T) {
 		var out []string
 		see := func(v any, err error) {
 			b, _ := json.Marshal(v)
-			out = append(out, string(b), fmt.Sprintf("%+v", v), fmt.Sprint(err))
+			out = append(out, string(b), fmt.Sprintf("%+v", v), chain(err))
 		}
 		f.push("example/web:bad", "crash")
 		f.push("example/web:sick", "sick")

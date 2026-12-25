@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -316,6 +317,38 @@ func TestKubeconfigHelper(t *testing.T) {
 	}
 	if _, err := os.Stat(ran); err == nil {
 		t.Error("New ran the helper")
+	}
+}
+
+// chain returns the text of err and of every error that unwrapping leads to, which is what an error reporter sends.
+func chain(err error) string {
+	if err == nil {
+		return ""
+	}
+	text := fmt.Sprintf("%v\n%+v\n", err, err)
+	switch e := err.(type) {
+	case interface{ Unwrap() error }:
+		text += chain(e.Unwrap())
+	case interface{ Unwrap() []error }:
+		for _, next := range e.Unwrap() {
+			text += chain(next)
+		}
+	}
+	return text
+}
+
+// TestPrintingATarget logs a target the ways a program may do it. The target knows credentials.
+func TestPrintingATarget(t *testing.T) {
+	t.Parallel()
+	target, err := New(Config{REST: &rest.Config{Host: "https://me:" + marker + "@cluster.test", BearerToken: marker}, DeploymentPatch: json.RawMessage(`{"spec":{"template":{"spec":{"containers":[{"name":"web","env":[{"name":"A","value":"` + marker + `"}]}]}}}}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	slog.New(slog.NewTextHandler(&out, nil)).Info("deploying", "target", target)
+	fmt.Fprintf(&out, "%v|%+v|%#v|%s|%x", target, target, target, target, target)
+	if got, want := out.String(), "Kubernetes at https://cluster.test, namespace default"; strings.Contains(got, marker) || strings.Count(got, want) != 6 {
+		t.Errorf("got  %s\nwant %s 6 times and nothing else", got, want)
 	}
 }
 

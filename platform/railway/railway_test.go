@@ -835,6 +835,19 @@ func TestReplacedWhileWaiting(t *testing.T) {
 	}
 }
 
+// TestCancelledRequest hides a value that is also in the address of the API, such as the name of Railway's default database. The error that names the address is still a cancelled call.
+func TestCancelledRequest(t *testing.T) {
+	t.Parallel()
+	c := newFake(t).target().api.withSecrets([]string{"railway"})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := c.do(ctx, opEnvironments, map[string]any{"project": projectID}, nil)
+	wantError(t, err, context.Canceled, "[secret]")
+	if strings.Contains(chain(err), "backboard.railway.com") {
+		t.Errorf("the value is still in %q", chain(err))
+	}
+}
+
 func TestCancelWhileWaiting(t *testing.T) {
 	t.Parallel()
 	f := newFake(t)

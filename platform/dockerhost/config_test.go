@@ -3,6 +3,8 @@ package dockerhost
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"reflect"
 	"strings"
 	"testing"
@@ -58,6 +60,21 @@ func TestConfigFile(t *testing.T) {
 		if err := dec.Decode(new(Config)); err == nil {
 			t.Errorf("%s is accepted from a file", name)
 		}
+	}
+}
+
+// TestPrintingATarget logs a target the ways a program may do it. The target knows credentials.
+func TestPrintingATarget(t *testing.T) {
+	t.Parallel()
+	target, err := New(Config{Host: "example.com", User: "root", Password: deployer.NewSecret("MARKER-password"), Registry: &Registry{Password: deployer.NewSecret("MARKER-registry")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	slog.New(slog.NewTextHandler(&out, nil)).Info("deploying", "target", target)
+	fmt.Fprintf(&out, "%v|%+v|%#v|%s|%x", target, target, target, target, target)
+	if got, want := out.String(), "Docker on root@example.com:22"; strings.Contains(got, "MARKER") || strings.Count(got, want) != 6 {
+		t.Errorf("got  %s\nwant %s 6 times and nothing else", got, want)
 	}
 }
 

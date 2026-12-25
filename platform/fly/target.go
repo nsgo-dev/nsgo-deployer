@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
@@ -65,6 +67,16 @@ func (t *Target) redactor() *redact.Redactor {
 }
 
 var _ deployer.Target = (*Target)(nil)
+
+func (t *Target) destination() string {
+	return "Fly.io organization " + t.cfg.Org + ", region " + t.cfg.Region
+}
+
+// Format implements fmt.Formatter for every verb, because the fields hold the token and secret values.
+func (t *Target) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, t.destination()) }
+
+// LogValue implements slog.LogValuer.
+func (t *Target) LogValue() slog.Value { return slog.StringValue(t.destination()) }
 
 var regionCode = regexp.MustCompile(`^[a-z]{3}$`)
 

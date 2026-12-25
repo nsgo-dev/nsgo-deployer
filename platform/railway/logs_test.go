@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"testing"
@@ -244,6 +245,39 @@ func TestSeenLines(t *testing.T) {
 	}
 }
 
+// chain returns the text of err and of every error that unwrapping leads to, which is what an error reporter sends.
+func chain(err error) string {
+	if err == nil {
+		return ""
+	}
+	text := fmt.Sprintf("%v %+v %#v\n", err, err, err)
+	switch e := err.(type) {
+	case interface{ Unwrap() error }:
+		text += chain(e.Unwrap())
+	case interface{ Unwrap() []error }:
+		for _, next := range e.Unwrap() {
+			text += chain(next)
+		}
+	}
+	return text
+}
+
+// TestPrintingATarget logs a target the ways a program may do it. The target knows credentials.
+func TestPrintingATarget(t *testing.T) {
+	t.Parallel()
+	target, err := New(Config{Token: secret("token-MARKER"), Project: "p1", Environment: "production"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.api = target.api.withSecrets([]string{"key-1-MARKER"})
+	var out strings.Builder
+	slog.New(slog.NewTextHandler(&out, nil)).Info("deploying", "target", target)
+	fmt.Fprintf(&out, "%v|%+v|%#v|%s|%x", target, target, target, target, target)
+	if got, want := out.String(), "Railway project p1, environment production"; strings.Contains(got, "MARKER") || strings.Count(got, want) != 6 {
+		t.Errorf("got  %s\nwant %s 6 times and nothing else", got, want)
+	}
+}
+
 // TestNoSecretEscapes puts MARKER into every secret there is, makes Railway repeat all of them wherever it can, and searches everything the package says.
 func TestNoSecretEscapes(t *testing.T) {
 	t.Parallel()
@@ -262,21 +296,7 @@ func TestNoSecretEscapes(t *testing.T) {
 			return
 		}
 		// Every error behind it too: unwrapping must not bring a value back.
-		var walk func(error)
-		walk = func(err error) {
-			said = append(said, fmt.Sprintf("%s: %v %+v %#v", what, err, err, err))
-			switch e := err.(type) {
-			case interface{ Unwrap() error }:
-				if next := e.Unwrap(); next != nil {
-					walk(next)
-				}
-			case interface{ Unwrap() []error }:
-				for _, next := range e.Unwrap() {
-					walk(next)
-				}
-			}
-		}
-		walk(err)
+		said = append(said, what+": "+chain(err))
 	}
 	try := func(what string, app deployer.App, fails bool) {
 		t.Helper()

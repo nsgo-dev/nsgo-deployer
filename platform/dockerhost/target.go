@@ -14,8 +14,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"net"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -86,6 +90,16 @@ type Target struct {
 }
 
 var _ deployer.Target = (*Target)(nil)
+
+func (t *Target) destination() string {
+	return fmt.Sprintf("Docker on %s@%s", t.cfg.User, net.JoinHostPort(t.cfg.Host, strconv.Itoa(t.cfg.Port)))
+}
+
+// Format implements fmt.Formatter for every verb, because the fields hold the credentials.
+func (t *Target) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, t.destination()) }
+
+// LogValue implements slog.LogValuer.
+func (t *Target) LogValue() slog.Value { return slog.StringValue(t.destination()) }
 
 var domainName = regexp.MustCompile(`^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
 
