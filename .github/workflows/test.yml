@@ -47,9 +47,9 @@ jobs:
             GOOS=$os CGO_ENABLED=0 go build -o /dev/null ./cmd/nsgo-deploy
           done
 
-  # Only when started by hand, such as before a release: these start servers in containers and pull images.
+  # Only when started by hand, such as before a release: these start servers in containers, pull images and open windows.
   integration:
-    name: Integration (Kubernetes and Docker)
+    name: Integration (Kubernetes, Docker and windows)
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -77,3 +77,9 @@ jobs:
       - name: Docker server with the older image store
         if: always()
         run: NSD_DOCKERHOST_TEST=graphdriver go test -count=1 -timeout 20m ./platform/dockerhost
+      - name: App in real windows
+        if: always()
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb libgtk-4-1
+          xvfb-run -a -s '-screen 0 1280x900x24' go tool nsgo test -target linux ./apps/deployer

@@ -34,7 +34,7 @@ After editing a `locales/*.yaml`, run `go generate ./...`.
 
 ### Tests against the real thing
 
-They skip themselves unless you switch them on. The Kubernetes and Docker ones also run on GitHub when you start the Test workflow by hand, with `gh workflow run test.yml --ref <branch>`.
+They skip themselves unless you switch them on. The Kubernetes and Docker ones, and the app in real Linux windows, also run on GitHub when you start the Test workflow by hand, with `gh workflow run test.yml --ref <branch>`.
 
 | Tests | Switch on with | What they do |
 | --- | --- | --- |
