@@ -30,7 +30,7 @@ type Model struct {
 	review   *core.Signal[*review]
 }
 
-// Bind follows app on target for as long as cx lives, and cancels every call to the target when cx goes. That includes an apply: it makes no further change and leaves a started rollout running, so a host that lets the user move between apps binds in a scope that outlives the Panel.
+// Bind follows app on target for as long as cx lives, and cancels every call to the target when cx goes. That includes an apply: it makes no further change and undoes nothing, which can leave a deploy half made, so a host that lets the user move between apps binds in a scope that outlives the Panel.
 func Bind(cx *core.Scope, target deployer.Target, app deployer.App) *Model {
 	m := &Model{cx: cx, target: target, app: app}
 	// Run, as a host may bind from a handler, whose own scope ends long before cx.

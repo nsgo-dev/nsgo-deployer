@@ -27,9 +27,11 @@ func NewPlan(changes []Change, warnings []string, run func(ctx context.Context, 
 // Empty reports whether the platform already matches.
 func (p *Plan) Empty() bool { return len(p.Changes) == 0 }
 
-// Apply makes the changes and waits for the release to be healthy. With an empty plan it only waits, which is how to re-attach to a running deploy. Cancelling ctx stops the wait and leaves a started rollout running. emit may be nil; it is never called concurrently.
+// Apply makes the changes and waits for the release to be healthy. With an empty plan it only waits. emit may be nil; it is never called concurrently.
 //
-// If anything fails, the error is an [*ApplyError] listing the changes already made.
+// Cancelling ctx stops Apply where it is and undoes nothing. On Kubernetes and Railway a rollout that the platform has already started goes on by itself. On Fly.io and on a Docker server each step is made from here, so the rest is not made: the other Machines keep the old release, and the traffic is not switched to the new containers. In every case, plan and apply again to complete the deploy and to wait for it. That plan may have changes.
+//
+// If anything fails, the error is an [*ApplyError] listing the changes that were made and not undone.
 func (p *Plan) Apply(ctx context.Context, emit func(Event)) error {
 	if !p.used.CompareAndSwap(false, true) {
 		return ErrPlanUsed
