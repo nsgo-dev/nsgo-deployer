@@ -1,0 +1,48 @@
+name: Test
+
+# Vets and tests every package without a window or an account, and builds the command line tool for the systems it ships on.
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    # A draft starts no job: its skipped checks count as passed, and marking it ready for review starts them.
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  workflow_dispatch:
+
+concurrency:
+  group: test-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Vet and test (Linux)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Check formatting
+        run: test -z "$(gofmt -l . | tee /dev/stderr)"
+      - name: Vet
+        run: |
+          go vet ./...
+          go vet -tags demo ./apps/deployer
+      - name: Test
+        run: go test -race ./...
+      - name: Build the command line tool
+        run: |
+          for os in linux darwin windows; do
+            GOOS=$os CGO_ENABLED=0 go build -o /dev/null ./cmd/nsgo-deploy
+          done
