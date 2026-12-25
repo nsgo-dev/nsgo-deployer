@@ -23,7 +23,7 @@ import (
 
 // Config says where on Fly to deploy and how.
 type Config struct {
-	Token    deployer.Secret `json:"-"`
+	Token    deployer.Secret `json:"-"`                  // a deploy token, or what a login gave; a login's short-lived part is renewed as it is used
 	Org      string          `json:"org"`                // organization slug; "personal" is your own
 	Region   string          `json:"region"`             // one region code, such as "nrt"
 	CPUs     int             `json:"cpus,omitempty"`     // 0 keeps the current number, or 1 on the first deploy
@@ -33,7 +33,7 @@ type Config struct {
 	MachinePatch json.RawMessage `json:"machinePatch,omitempty"`
 	// Adopt takes over an app whose Machines this library did not create. Volumes and certificates still stop a destroy.
 	Adopt bool `json:"-"`
-	// Transport replaces http.DefaultTransport for every request, including the registry lookups a rollback makes.
+	// Transport replaces http.DefaultTransport for every request, including the registry lookups a rollback makes, but not the ones that renew a login.
 	Transport http.RoundTripper `json:"-"`
 }
 
@@ -101,11 +101,12 @@ func New(cfg Config) (*Target, error) {
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
-	c, err := newClient(token, cfg.Transport)
+	t := &Target{cfg: cfg}
+	c, err := newClient(token, cfg.Transport, t.hide)
 	if err != nil {
 		return nil, err
 	}
-	t := &Target{cfg: cfg, c: c}
+	t.c = c
 	t.hide(append(patchSecrets(cfg.MachinePatch), token, c.tokens.All())...)
 	t.hide(strings.Split(c.tokens.All(), ",")...)
 	return t, nil

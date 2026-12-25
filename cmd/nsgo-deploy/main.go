@@ -2,6 +2,8 @@
 //
 // Credentials come from the environment and never from the project file: FLY_API_TOKEN for Fly.io, RAILWAY_TOKEN (one project) or RAILWAY_API_TOKEN (an account) for Railway, the normal kubeconfig for Kubernetes, and DEPLOY_SSH_KEY_FILE (with DEPLOY_SSH_KEY_PASSPHRASE if it is encrypted) or DEPLOY_SSH_PASSWORD for a Docker host. REGISTRY_PASSWORD goes with the registry user named in the file.
 //
+// Without those variables for Fly.io and Railway, the login of the fly or railway command line tool on this machine is used.
+//
 // A project file names the servers, so a password must say where it belongs: DEPLOY_SSH_HOST is the server for DEPLOY_SSH_PASSWORD, and REGISTRY_SERVER the registry for REGISTRY_PASSWORD, with Docker Hub as the default. A registry password for a Docker host passes through that server and needs both.
 //
 // The app's own secrets are read from environment variables of the same name; one that is not set keeps the value already on the platform.
@@ -19,6 +21,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/dockerhost"
+	"github.com/nsgo-dev/nsgo-deployer/internal/login"
 	"github.com/nsgo-dev/nsgo-deployer/internal/printable"
 	"github.com/nsgo-dev/nsgo-deployer/project"
 )
@@ -59,15 +62,47 @@ func (f file) Destination(name string, opened deployer.Target) string {
 }
 
 func (f file) Open(name string) (deployer.Target, deployer.App, error) {
+	t := f.File.Targets[name]
 	creds := project.Credentials{Secret: os.LookupEnv, SSHHost: os.Getenv("DEPLOY_SSH_HOST"), RegistryServer: os.Getenv("REGISTRY_SERVER")}
 	if v, ok := os.LookupEnv("FLY_API_TOKEN"); ok {
 		creds.FlyToken = deployer.NewSecret(v)
+	} else if t.Fly != nil {
+		token, ok, err := login.FlyTool()
+		if err != nil {
+			return nil, deployer.App{}, err
+		}
+		if !ok {
+			return nil, deployer.App{}, errors.New("not signed in to Fly: run fly auth login, or set FLY_API_TOKEN")
+		}
+		fmt.Fprintln(os.Stderr, "Using the login of the fly command line tool.")
+		creds.FlyToken = token
 	}
 	// The names are those of Railway's own CLI. The narrower token wins.
 	if v, ok := os.LookupEnv("RAILWAY_TOKEN"); ok {
 		creds.RailwayToken, creds.RailwayProjectToken = deployer.NewSecret(v), true
 	} else if v, ok := os.LookupEnv("RAILWAY_API_TOKEN"); ok {
 		creds.RailwayToken = deployer.NewSecret(v)
+	} else if t.Railway != nil {
+		tokens, ok, err := login.RailwayTool()
+		if err != nil {
+			return nil, deployer.App{}, err
+		}
+		if !ok {
+			return nil, deployer.App{}, errors.New("not signed in to Railway: run railway login, or set RAILWAY_TOKEN or RAILWAY_API_TOKEN")
+		}
+		// Railway says "Not Authorized" both to an old login and to one without access to the project, so the first is found out here.
+		token, err := tokens(context.Background())
+		if err == nil {
+			_, err = login.RailwayUser(context.Background(), token)
+		}
+		if errors.Is(err, login.ErrExpired) {
+			return nil, deployer.App{}, errors.New("the login of the railway command line tool has expired: run railway login, or set RAILWAY_TOKEN or RAILWAY_API_TOKEN")
+		}
+		if err != nil {
+			return nil, deployer.App{}, err
+		}
+		fmt.Fprintln(os.Stderr, "Using the login of the railway command line tool.")
+		creds.RailwayTokenSource = tokens
 	}
 	if v, ok := os.LookupEnv("REGISTRY_PASSWORD"); ok {
 		creds.RegistryPassword = deployer.NewSecret(v)
@@ -78,7 +113,7 @@ func (f file) Open(name string) (deployer.Target, deployer.App, error) {
 	if v, ok := os.LookupEnv("DEPLOY_SSH_PASSWORD"); ok {
 		creds.SSHPassword = deployer.NewSecret(v)
 	}
-	if path, ok := os.LookupEnv("DEPLOY_SSH_KEY_FILE"); ok && f.File.Targets[name].DockerHost != nil {
+	if path, ok := os.LookupEnv("DEPLOY_SSH_KEY_FILE"); ok && t.DockerHost != nil {
 		key, err := os.ReadFile(path)
 		if err != nil {
 			return nil, deployer.App{}, fmt.Errorf("DEPLOY_SSH_KEY_FILE: %w", err)

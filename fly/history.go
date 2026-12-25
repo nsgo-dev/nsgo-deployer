@@ -266,6 +266,9 @@ func (t *Target) gone(ctx context.Context, image string) (bool, error) {
 	defer cancel()
 	opts := []remote.Option{remote.WithContext(ctx), remote.WithTransport(t.c.base), remote.WithUserAgent(userAgent)}
 	if ref.Context().RegistryStr() == "registry.fly.io" {
+		if err := t.c.renew.do(ctx); err != nil {
+			return false, err
+		}
 		// The same login flyctl uses: any name, with the token as the password.
 		opts = append(opts, remote.WithAuth(&authn.Basic{Username: "x", Password: t.c.tokens.Docker()}))
 	}

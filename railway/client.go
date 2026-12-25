@@ -16,6 +16,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
+	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
 
@@ -36,17 +37,20 @@ const (
 type client struct {
 	http   *http.Client
 	header http.Header
-	unit   time.Duration // one second, shorter in tests
-	hidden []string      // the token, and values that must not leave the package
+	source func(context.Context) (deployer.Secret, error) // Config.TokenSource
+	unit   time.Duration                                  // one second, shorter in tests
+	hidden []string                                       // the token, and values that must not leave the package
 	red    *redact.Redactor
 }
 
 func newClient(cfg Config, token string) client {
 	h := http.Header{"User-Agent": {"nsgo-deployer"}}
 	// The two token kinds use different headers. Source: docs.railway.com/integrations/api#choosing-a-token-type and new_authorized in the CLI's src/client.rs.
-	if cfg.ProjectToken {
+	switch {
+	case cfg.TokenSource != nil: // sign adds it to each request
+	case cfg.ProjectToken:
 		h.Set("Project-Access-Token", token)
-	} else {
+	default:
 		h.Set("Authorization", "Bearer "+token)
 	}
 	return client{
@@ -56,10 +60,29 @@ func newClient(cfg Config, token string) client {
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 		header: h,
+		source: cfg.TokenSource,
 		unit:   time.Second,
 		hidden: []string{token},
 		red:    redact.New(token),
 	}
+}
+
+// sign returns the header of one request, and c hiding the token in it.
+func (c client) sign(ctx context.Context) (http.Header, client, error) {
+	h := c.header.Clone()
+	if c.source == nil {
+		return h, c, nil
+	}
+	secret, err := c.source(ctx)
+	if err != nil {
+		return nil, c, err
+	}
+	token, _ := secret.Reveal()
+	if token == "" {
+		return nil, c, errors.New("the token source gave no token")
+	}
+	h.Set("Authorization", "Bearer "+token)
+	return h, c.withSecrets([]string{token}), nil
 }
 
 // withSecrets hides values, on top of those already hidden, in every error and message made from now on. Railway's own error text can repeat what it was sent.
@@ -148,11 +171,15 @@ func (c client) do(ctx context.Context, op operation, vars map[string]any, out a
 func (c client) once(ctx context.Context, body []byte, out any) error {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
+	header, c, err := c.sign(ctx)
+	if err != nil {
+		return err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
-	req.Header = c.header.Clone()
+	req.Header = header
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -246,10 +273,14 @@ var errStreamEnded = errors.New("the Railway stream ended")
 func (c client) subscribe(ctx context.Context, subs []subscription, ready func()) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	header, c, err := c.sign(ctx)
+	if err != nil {
+		return err
+	}
 	dialCtx, dialDone := context.WithTimeout(ctx, 30*time.Second)
 	conn, resp, err := websocket.Dial(dialCtx, "wss"+strings.TrimPrefix(endpoint, "https"), &websocket.DialOptions{
 		HTTPClient:   c.http,
-		HTTPHeader:   c.header.Clone(), // the CLI authenticates on the upgrade request, not in connection_init
+		HTTPHeader:   header, // the CLI authenticates on the upgrade request, not in connection_init
 		Subprotocols: []string{"graphql-transport-ws"},
 	})
 	dialDone()

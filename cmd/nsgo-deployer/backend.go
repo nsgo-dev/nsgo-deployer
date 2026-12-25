@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -23,6 +24,10 @@ type backend struct {
 	Open func(ctx context.Context, file, target string, with connection) (deployer.Target, deployer.App, error)
 	// Create writes a project file with one target. It fails with an error that wraps fs.ErrExist rather than replace a file.
 	Create func(file string, p newProject) error
+	// Login signs the user in through the browser, which open shows a page in, and returns what to keep under account, a needLogin's. before is what was kept there until now.
+	Login func(ctx context.Context, account, before string, open func(page string)) (kept string, err error)
+	// Tool says whose login a needTool stands for, "" where nobody is signed in. It fails with an error that wraps [login.ErrExpired] if the platform does not take it any more.
+	Tool func(ctx context.Context, account string) (who string, err error)
 }
 
 // target is one target as its project file describes it.
@@ -38,9 +43,11 @@ type target struct {
 type needKind uint8
 
 const (
-	needToken        needKind = iota
-	needProjectToken          // Railway's token for one project
-	needAccountToken          // Railway's token for everything the user has there
+	needLogin needKind = iota // a login through the browser
+	needTool                  // the login of the platform's own command line tool on this machine, which is read each time and never kept
+	needToken
+	needProjectToken // Railway's token for one project
+	needAccountToken // Railway's token for everything the user has there
 	needPassword
 	needKeyFile // the content of a private key file
 	needPassphrase
@@ -54,9 +61,14 @@ type need struct {
 	Kind needKind
 	// Account names the credential in the secret store by the place it is sent to, such as "ssh/deploy@192.0.2.10:22/password". A project file is untrusted, so one that names another server finds nothing under that server's name and the user is asked. For needAppSecret it is the secret's name, which never has a slash.
 	Account  string
-	For      string // needRegistry: the user and the registry, as "acme@ghcr.io"
+	For      string // needRegistry: the user and the registry, as "acme@ghcr.io"; needTool: the tool, as "fly"
 	Optional bool
 	Or       bool // one of the needs with Or is enough
+}
+
+// stored reports whether a value for n goes into the secret store.
+func (n need) stored() bool {
+	return n.Kind != needTool && n.Kind != needKubeconfig && n.Kind != needAppSecret
 }
 
 // lacks reports whether something is missing without which the target cannot be reached.
@@ -74,10 +86,36 @@ func lacks(needs []need, has func(need) bool) bool {
 	return or && !found
 }
 
+// signIn returns the account of the credential to use on a platform with several ways to sign in: the one chosen for the target, as long as it is there, or else the narrowest there is.
+func signIn(needs []need, chosen string, has map[string]bool) string {
+	var found, login, tool string
+	for _, n := range needs {
+		if !has[n.Account] {
+			continue
+		}
+		switch n.Kind {
+		case needToken, needProjectToken, needAccountToken:
+			found = cmp.Or(found, n.Account)
+		case needLogin:
+			login = n.Account
+		case needTool:
+			tool = n.Account
+		default:
+			continue
+		}
+		if n.Account == chosen {
+			return chosen
+		}
+	}
+	return cmp.Or(found, login, tool)
+}
+
 // connection is what the user supplied for one target.
 type connection struct {
 	Destination string                     // what Resolve said when the rest was collected; Open refuses any other
 	Secrets     map[string]deployer.Secret // by need.Account
+	SignIn      string                     // the account to sign in with, see signIn
+	Logins      *vault                     // where a login that is renewed goes back to
 	Kubeconfig  string                     // empty is kubectl's own choice
 	Helpers     map[string]bool            // the digests of the helper programs the user allowed
 	HostKeys    map[string]string          // the accepted key by server
