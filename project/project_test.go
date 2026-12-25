@@ -2,6 +2,7 @@ package project
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -216,6 +217,35 @@ func TestParseRefuses(t *testing.T) {
 	} {
 		if _, err := Parse([]byte(strings.Replace(sample, tc.edit, tc.with, 1))); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// YAML reads these as numbers, booleans or nothing. Turned back into text they would reach the app changed.
+func TestEnvValuesAreText(t *testing.T) {
+	const file = "app: {name: web, image: nginx, env: {%s}}\ntargets: {prod: {fly: {org: acme, region: nrt}, env: {%s}}}"
+	for _, value := range []string{"1.10", "0022", "NO", "yes", "1234567.89", "8080", ".inf", "null"} {
+		// NAME is also a field of the app.
+		for _, name := range []string{"VALUE", "NAME"} {
+			unquoted := name + ": " + value
+			for where, text := range map[string]string{"app": fmt.Sprintf(file, unquoted, ""), "target prod": fmt.Sprintf(file, "", unquoted)} {
+				if _, err := Parse([]byte(text)); err == nil || value != ".inf" && !strings.Contains(err.Error(), where+": env "+name+" is not text: put the value in quotes") {
+					t.Errorf("%s of %s: %v", unquoted, where, err)
+				}
+			}
+			quoted := name + `: "` + value + `"`
+			f, err := Parse([]byte(fmt.Sprintf(file, quoted, quoted)))
+			if err != nil {
+				t.Errorf("%s: %v", quoted, err)
+				continue
+			}
+			b, err := f.Marshal()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if f, err = Parse(b); err != nil || f.App.Env[name] != value || f.Targets["prod"].Env[name] != value {
+				t.Errorf("%s does not survive being written: %v\n%s", quoted, err, b)
+			}
 		}
 	}
 }
