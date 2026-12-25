@@ -66,11 +66,11 @@ func (v *view) leave(r *review) core.Node {
 func (v *view) title(r *review) core.Node {
 	name, title := v.m.app.Name, ""
 	switch r.kind {
-	case deploy:
+	case Deploy:
 		title = v.msgs.PlanDeploy(name)
-	case rollback:
+	case Rollback:
 		title = v.msgs.PlanRollback(name, printable.Text(r.release.ID, ""))
-	case destroy:
+	case Destroy:
 		title = v.msgs.PlanDestroy(name)
 	}
 	children := []core.Node{core.Text{Content: title, Role: core.RoleHeader, TestID: "review-title", Style: ui.TypeTitle.Merge(core.Style{FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)})}}
@@ -84,9 +84,7 @@ func (v *view) title(r *review) core.Node {
 func (v *view) phase(r *review, p phase) []core.Node {
 	switch p {
 	case planning:
-		return []core.Node{row(10, core.Symmetric(12, 0),
-			ui.Spinner{Size: 16, Tint: v.colors.Muted, Label: v.msgs.Planning()},
-			core.Text{Content: v.msgs.Planning(), Style: core.Style{FontSize: 13, FontWeight: ui.Regular, Color: core.ColorTextMuted}})}
+		return []core.Node{v.busy(v.msgs.Planning())}
 	case planFailed:
 		return []core.Node{v.banner(bad, v.msgs.PlanFailed(), v.m.errorText(r.err))}
 	case ready:
@@ -100,9 +98,9 @@ func (v *view) phase(r *review, p phase) []core.Node {
 	case p == applied:
 		done := v.msgs.Deployed()
 		switch r.kind {
-		case rollback:
+		case Rollback:
 			done = v.msgs.RolledBack()
-		case destroy:
+		case Destroy:
 			done = v.msgs.Destroyed()
 		}
 		result = v.banner(good, done, "")
@@ -121,6 +119,13 @@ func (v *view) phase(r *review, p phase) []core.Node {
 		result = v.banner(bad, v.msgs.ApplyFailed(), v.m.errorText(r.err))
 	}
 	return append([]core.Node{result}, v.progress(r)...)
+}
+
+// busy says what is going on before there is more to show of it.
+func (v *view) busy(what string) core.Node {
+	return row(10, core.Symmetric(12, 0),
+		ui.Spinner{Size: 16, Tint: v.colors.Muted, Label: what},
+		core.Text{Content: what, Style: core.Style{FontSize: 13, FontWeight: ui.Regular, Color: core.ColorTextMuted}})
 }
 
 // actions is what the user can do in p besides leaving. The trailing edge is kept for the button that changes the platform, so that one never appears under a pointer on its way to Cancel, and pressing it twice does not stop what it started.
@@ -147,7 +152,7 @@ func (v *view) confirm(r *review) []core.Node {
 			return ui.Button{Text: v.msgs.WaitHealthy(), OnPress: r.apply, TestID: "apply"}
 		}}}
 	}
-	if r.kind != destroy {
+	if r.kind != Destroy {
 		return []core.Node{gap, ui.Button{Text: v.msgs.Apply(len(r.made.Changes)), OnPress: r.apply, TestID: "apply"}}
 	}
 	ask := v.msgs.TypeName(v.m.app.Name)
@@ -162,7 +167,7 @@ func (v *view) confirm(r *review) []core.Node {
 func (v *view) plan(r *review) []core.Node {
 	var out []core.Node
 	warnings := r.made.Warnings
-	if r.kind == rollback && !r.release.Healthy {
+	if r.kind == Rollback && !r.release.Healthy {
 		warnings = append([]string{v.msgs.NeverHealthy()}, warnings...)
 	}
 	if len(warnings) > 0 {
@@ -304,7 +309,7 @@ func (v *view) progress(r *review) []core.Node {
 		word, _, _ := v.action(c.Action)
 		steps = append(steps, v.step(r, i, word, c.Resource))
 	}
-	if r.kind != destroy {
+	if r.kind != Destroy {
 		steps = append(steps, v.step(r, len(r.made.Changes), v.msgs.Waiting(), ""))
 	}
 	at := func(i int) deployer.Event {
@@ -314,6 +319,7 @@ func (v *view) progress(r *review) []core.Node {
 		return deployer.Event{}
 	}
 	return []core.Node{
+		core.Show{When: func() bool { return r.unknown.Get() && r.phase.Get() == applying }, Then: func(*core.Scope) core.Node { return v.busy(v.msgs.Applying()) }},
 		core.View{TestID: "steps", Style: core.Style{Padding: core.Symmetric(6, 0)}, StyleFunc: v.card, Children: steps},
 		core.Show{
 			When: func() bool { return len(r.events.Get()) > 0 },
@@ -352,6 +358,8 @@ func (v *view) step(r *review, i int, word, resource string) core.Node {
 			return core.Icon{SVG: icon(), Label: label, Style: core.Style{Width: core.Pt(16), Height: core.Pt(16), Color: tint}}
 		}
 		switch {
+		case r.unknown.Get():
+			return core.View{Style: core.Style{Width: core.Pt(16), Height: core.Pt(16)}}
 		case finished:
 			return glyph(lucide.CircleCheck, core.ColorSuccess, v.msgs.Done())
 		case current && phase == applying:
@@ -362,7 +370,7 @@ func (v *view) step(r *review, i int, word, resource string) core.Node {
 		return glyph(lucide.Circle, ui.ColorFaint, v.msgs.NotDone())
 	})
 	text := []core.Node{mark, core.Text{Content: word, Style: core.Style{FontSize: 13, FontWeight: ui.Regular}, StyleFunc: func() core.Style {
-		if r.step() == i && r.phase.Get() == applying || slices.Contains(r.done.Get(), true) && i < r.step() {
+		if r.step() == i && r.phase.Get() == applying && !r.unknown.Get() || slices.Contains(r.done.Get(), true) && i < r.step() {
 			return core.Style{Color: core.ColorText}
 		}
 		return core.Style{Color: core.ColorTextMuted}

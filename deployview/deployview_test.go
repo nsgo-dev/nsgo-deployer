@@ -485,6 +485,144 @@ func TestProgressAndStop(t *testing.T) {
 	}
 }
 
+// resume shows an app whose host was started again while run was going on, which it follows from the start.
+func resume(t *testing.T, f *fake, kind Kind, release string, run func(ctx context.Context, emit func(deployer.Event)) error) (*nsgotest.App, *Model) {
+	t.Helper()
+	var m *Model
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		m = Bind(cx, f, testApp())
+		m.Resume(kind, release, deployer.NewPlan(slices.Clone(f.changes), nil, run))
+		return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{Panel{Model: m}}}
+	}, nsgotest.Size(900, 700), nsgotest.Idiom(core.IdiomDesktop))
+	app.WaitUntil(wait, func() bool { return f.called("releases") > 0 })
+	return app, m
+}
+
+// TestResume follows an apply that a server went on with while the host was closed.
+func TestResume(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	events, end := make(chan deployer.Event), make(chan error)
+	app, m := resume(t, f, Deploy, "", func(ctx context.Context, emit func(deployer.Event)) error {
+		for {
+			select {
+			case e := <-events:
+				emit(e)
+			case err := <-end:
+				return err
+			}
+		}
+	})
+	mustShow(t, app, "Deploy web", "Secret/web", "Deployment/web")
+	if app.Exists("id:apply") || app.Exists("id:leave") || !app.Exists("id:stop") {
+		t.Error("a running apply asks to be confirmed, or cannot be stopped")
+	}
+	if !m.Applying() {
+		t.Error("the model does not say that it applies")
+	}
+	// Until something is heard, no change is said to be done, waiting or the one being made.
+	for _, label := range []string{"Done", "Not done", "Applying"} {
+		if app.Exists("id:steps >> label:" + label) {
+			t.Errorf("before the first event a step is shown as %q", label)
+		}
+	}
+	mustShow(t, app, "Applying")
+
+	events <- deployer.Event{Change: 1, Message: "updating Deployment/web"}
+	app.WaitFor("text:updating Deployment/web", wait)
+	if done, running := len(app.Query("id:steps >> label:Done")), len(app.Query("id:steps >> label:Applying")); done != 1 || running != 1 {
+		t.Errorf("%d steps are done and %d running, want the first done and the second running", done, running)
+	}
+
+	// Another plan does not take its place.
+	app.Post(func() {
+		m.Resume(Destroy, "", deployer.NewPlan(nil, nil, func(context.Context, func(deployer.Event)) error {
+			t.Error("a second plan was applied")
+			return nil
+		}))
+	})
+	app.Settle()
+	mustShow(t, app, "Deploy web")
+
+	before := f.called("releases")
+	events <- deployer.Event{Change: 1, Done: true}
+	end <- nil
+	app.WaitFor("text:Deployed and healthy", wait)
+	if n := len(app.Query("id:steps >> label:Done")); n != 3 {
+		t.Errorf("%d steps are done at the end, want 3", n)
+	}
+	app.WaitUntil(wait, func() bool { return f.called("releases") > before })
+	if m.Applying() || f.called("plan") != 0 {
+		t.Error("it still applies, or asked for a plan")
+	}
+}
+
+// TestResumeKnowsOnlyWhatItHears resumes at events that do not say how far the apply is: an image is pulled before the first change, and changes are not undone in reverse.
+func TestResumeKnowsOnlyWhatItHears(t *testing.T) {
+	t.Parallel()
+	events := make(chan deployer.Event)
+	app, _ := resume(t, newFake(), Rollback, "r1", func(ctx context.Context, emit func(deployer.Event)) error {
+		for {
+			select {
+			case e := <-events:
+				emit(e)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	})
+	mustShow(t, app, "Roll back web to r1")
+	marks := func(when string, done, running int) {
+		t.Helper()
+		if d, r := len(app.Query("id:steps >> label:Done")), len(app.Query("id:steps >> label:Applying")); d != done || r != running {
+			t.Errorf("%s: %d steps are done and %d running, want %d and %d", when, d, r, done, running)
+		}
+	}
+	events <- deployer.Event{Change: -1, Message: "pulling registry.test/web:v1"}
+	app.WaitFor("text:pulling registry.test/web:v1", wait)
+	marks("while pulling", 0, 0)
+	events <- deployer.Event{Change: 1, Undone: true, Message: "undone: update Deployment/web"}
+	app.WaitFor("text:undone: update Deployment/web", wait)
+	marks("after an undone change", 0, 0)
+	events <- deployer.Event{Change: 0, Message: "creating Secret/web"}
+	app.WaitFor("text:creating Secret/web", wait)
+	marks("at the first change", 0, 1)
+
+	app.Press("id:stop")
+	app.WaitFor("role:button Plan again", wait)
+	mustShow(t, app, "Changes already made stay")
+	app.Press("id:plan-again")
+	app.WaitFor("id:changes", wait)
+	if shows(app, "never seen healthy") {
+		t.Error("a release known to be healthy is called unhealthy, as only its ID was given")
+	}
+}
+
+// TestResumeAfterTheEnd has an apply that ended while the host was closed.
+func TestResumeAfterTheEnd(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	app, _ := resume(t, f, Rollback, "r2", func(context.Context, func(deployer.Event)) error { return nil })
+	app.WaitFor("id:leave", wait)
+	if n := len(app.Query("id:steps >> label:Done")); n != 3 {
+		t.Errorf("%d steps are done, want 3", n)
+	}
+
+	app, _ = resume(t, f, Rollback, "r2", func(context.Context, func(deployer.Event)) error {
+		return fmt.Errorf("%w: 0 of 3 ready", deployer.ErrUnhealthy)
+	})
+	app.WaitFor("role:button Plan again", wait)
+	mustShow(t, app, "0 of 3 ready", "Deployment/web")
+	if app.Exists("id:steps >> label:Done") || app.Exists("id:steps >> label:Not done") {
+		t.Error("it says how far an apply came that did not say so")
+	}
+	app.Press("id:plan-again")
+	app.WaitFor("id:changes", wait)
+	if f.called("rollback r2") != 1 {
+		t.Error("planning again did not ask for the same rollback")
+	}
+}
+
 // TestUndoneChange has a target that removes what it made when the release fails.
 func TestUndoneChange(t *testing.T) {
 	t.Parallel()

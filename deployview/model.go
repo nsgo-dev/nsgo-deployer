@@ -122,38 +122,50 @@ func (m *Model) lastHealthy() (deployer.Release, bool) {
 }
 
 func (m *Model) reviewDeploy() {
-	m.open(&review{kind: deploy, make: func(ctx context.Context) (*deployer.Plan, error) { return m.target.Plan(ctx, m.app) }})
+	m.open(m.newReview(Deploy, deployer.Release{}), (*review).plan)
 }
 
 func (m *Model) reviewRollback(to deployer.Release) {
-	m.open(&review{kind: rollback, release: to, make: func(ctx context.Context) (*deployer.Plan, error) {
-		return m.target.PlanRollback(ctx, m.app.Name, to.ID)
-	}})
+	m.open(m.newReview(Rollback, to), (*review).plan)
 }
 
 func (m *Model) reviewDestroy() {
-	m.open(&review{kind: destroy, make: func(ctx context.Context) (*deployer.Plan, error) {
-		return m.target.PlanDestroy(ctx, m.app.Name)
-	}})
+	m.open(m.newReview(Destroy, deployer.Release{}), (*review).plan)
 }
 
-// open puts r on screen in place of the review there, unless that one is being applied.
-func (m *Model) open(r *review) {
+// Resume shows plan as already confirmed and calls its Apply at once. It is for a target that hands its plans to a server, where an apply goes on while the host is closed: make plan with [deployer.NewPlan] from the changes of that apply, and let its run follow the apply instead of starting it. The events run no longer has may be missing: the first one that belongs to a change, and does not undo it, also says that the changes before that one are done. If the apply has already ended, run returns its outcome at once.
+//
+// kind is what the plan is for, and release the ID of the release a rollback goes back to. Resume takes the place of a plan on screen that nobody has confirmed, and does nothing while another one is being applied. Call it on the engine's goroutine, right after [Bind] for example.
+func (m *Model) Resume(kind Kind, release string, plan *deployer.Plan) {
+	m.open(m.newReview(kind, deployer.Release{ID: release}), func(r *review) {
+		r.made = plan
+		r.done.Set(make([]bool, len(plan.Changes)))
+		r.unknown.Set(!plan.Empty())
+		r.run()
+	})
+}
+
+func (m *Model) newReview(kind Kind, release deployer.Release) *review {
+	return &review{m: m, kind: kind, release: release}
+}
+
+// open puts r on screen in place of the review there, unless that one is being applied. start gives it its plan.
+func (m *Model) open(r *review, start func(*review)) {
 	old := m.review.GetUntracked()
 	if old != nil && old.phase.GetUntracked() == applying {
 		return
 	}
-	r.m = m
 	// The button that asked goes as the review shows, so the review's scope hangs from the model's.
 	m.cx.Run(func() { r.cx = m.cx.Child() })
 	r.cx.Run(func() {
 		r.phase = core.NewSignal(r.cx, planning)
 		r.stopping = core.NewSignal(r.cx, false)
+		r.unknown = core.NewSignal(r.cx, false)
 		r.done = core.NewSignalFunc[[]bool](r.cx, nil, nil)
 		r.events = core.NewSignalFunc[[]deployer.Event](r.cx, nil, nil)
 		r.typed = core.NewSignal(r.cx, "")
 	})
-	r.plan()
+	start(r)
 	m.review.Set(r)
 	old.dispose()
 }
@@ -165,12 +177,13 @@ func (m *Model) close() {
 	old.dispose()
 }
 
-type kind uint8
+// Kind is what a plan is for.
+type Kind uint8
 
 const (
-	deploy kind = iota
-	rollback
-	destroy
+	Deploy Kind = iota
+	Rollback
+	Destroy
 )
 
 type phase uint8
@@ -192,13 +205,13 @@ const maxEvents = 200
 type review struct {
 	m       *Model
 	cx      *core.Scope // ends with the review, and cancels what it started
-	kind    kind
-	release deployer.Release // what a rollback goes back to
-	make    func(context.Context) (*deployer.Plan, error)
+	kind    Kind
+	release deployer.Release   // what a rollback goes back to
 	cancel  context.CancelFunc // ends the apply that is running; see stop
 
 	phase    *core.Signal[phase]
 	stopping *core.Signal[bool] // the user stopped the apply and it has not returned yet
+	unknown  *core.Signal[bool] // the apply was already running and has not said yet how far it is
 	// made and err are set before the phase that shows them.
 	made   *deployer.Plan
 	err    error
@@ -219,10 +232,23 @@ func (r *review) context() (ctx context.Context) {
 	return ctx
 }
 
+// make asks the target for the plan.
+func (r *review) make(ctx context.Context) (*deployer.Plan, error) {
+	switch r.kind {
+	case Rollback:
+		return r.m.target.PlanRollback(ctx, r.m.app.Name, r.release.ID)
+	case Destroy:
+		return r.m.target.PlanDestroy(ctx, r.m.app.Name)
+	default:
+		return r.m.target.Plan(ctx, r.m.app)
+	}
+}
+
 // plan asks the target for the changes.
 func (r *review) plan() {
 	r.made, r.err = nil, nil
 	r.typed.Set("")
+	r.unknown.Set(false)
 	r.done.Set(nil)
 	r.events.Set(nil)
 	r.phase.Set(planning)
@@ -236,6 +262,11 @@ func (r *review) plan() {
 				return
 			}
 			r.made = p
+			// Only the ID is known of a release that Resume named.
+			releases, _ := r.m.releases.Get()
+			if i := slices.IndexFunc(releases, func(l deployer.Release) bool { return l.ID == r.release.ID }); i >= 0 {
+				r.release = releases[i]
+			}
 			r.done.Set(make([]bool, len(p.Changes)))
 			r.phase.Set(ready)
 		})
@@ -243,13 +274,17 @@ func (r *review) plan() {
 }
 
 // allowed reports whether the user has confirmed enough to apply; the caller follows it.
-func (r *review) allowed() bool { return r.kind != destroy || r.typed.Get() == r.m.app.Name }
+func (r *review) allowed() bool { return r.kind != Destroy || r.typed.Get() == r.m.app.Name }
 
 // apply makes the changes on screen.
 func (r *review) apply() {
-	if r.phase.GetUntracked() != ready || !core.Untracked(r.cx, r.allowed) {
-		return
+	if r.phase.GetUntracked() == ready && core.Untracked(r.cx, r.allowed) {
+		r.run()
 	}
+}
+
+// run applies the plan.
+func (r *review) run() {
 	ctx, cancel := context.WithCancel(r.context())
 	r.cancel = cancel
 	r.stopping.Set(false)
@@ -270,6 +305,10 @@ func (r *review) stop() {
 }
 
 func (r *review) progress(e deployer.Event) {
+	// Changes are made in order, but may be undone in another one. An event of no change can come at any time, such as while the image is pulled.
+	if r.unknown.GetUntracked() && !e.Undone && e.Change >= 0 && e.Change < len(r.made.Changes) {
+		r.madeBefore(e.Change)
+	}
 	if done := r.done.GetUntracked(); (e.Done || e.Undone) && e.Change >= 0 && e.Change < len(done) {
 		done = slices.Clone(done)
 		done[e.Change] = !e.Undone
@@ -281,11 +320,24 @@ func (r *review) progress(e deployer.Event) {
 	}
 }
 
+// madeBefore marks the changes before change i as done, which an apply that was already running did not say itself.
+func (r *review) madeBefore(i int) {
+	done := make([]bool, len(r.made.Changes))
+	for j := range done {
+		done[j] = j < i
+	}
+	r.done.Set(done)
+	r.unknown.Set(false)
+}
+
 // finish takes the outcome. A platform's client may word a cancelled call in its own way, so whether the user stopped it comes from the context and not from the error.
 func (r *review) finish(err error, wasStopped bool) {
 	r.err = err
 	switch {
 	case err == nil:
+		if r.unknown.GetUntracked() {
+			r.madeBefore(len(r.made.Changes))
+		}
 		r.phase.Set(applied)
 	case wasStopped:
 		r.phase.Set(stopped)
