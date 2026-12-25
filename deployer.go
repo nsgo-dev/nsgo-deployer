@@ -39,7 +39,7 @@ type App struct {
 	Secrets    map[string]Secret `json:"-"`                    // a zero Secret keeps the value already on the platform
 	Port       int               `json:"port,omitempty"`       // 0 is a worker without a port; otherwise PORT is set too
 	HealthPath string            `json:"healthPath,omitempty"` // the platform's HTTP check on this path must pass; needs Port
-	Replicas   *int              `json:"replicas,omitempty"`   // nil keeps the current count, or 1 on the first deploy; 0 stops the app
+	Replicas   *int              `json:"replicas,omitempty"`   // nil keeps the current count, or 1 on the first deploy; 0 stops the app, except on Railway, whose Plan then returns an error that is errors.ErrUnsupported
 }
 
 var (

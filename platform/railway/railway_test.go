@@ -678,7 +678,7 @@ func TestReplicas(t *testing.T) {
 	app := webApp()
 	app.Replicas = new(0)
 	_, err := target.Plan(testContext(t), app)
-	wantError(t, err, nil, "at least one replica")
+	wantError(t, err, errors.ErrUnsupported, "at least one replica")
 	if len(f.requests) != 0 {
 		t.Error("asked Railway about something it cannot do")
 	}
@@ -731,7 +731,7 @@ func TestRegions(t *testing.T) {
 	wantEmpty(t, f.target(), app) // two in total, as asked
 	app.Replicas = new(3)
 	_, err := f.target().Plan(testContext(t), app)
-	wantError(t, err, nil, "runs in 2 regions")
+	wantError(t, err, errors.ErrUnsupported, "runs in 2 regions")
 	deploy(t, in(f, "europe-west4"), app)
 	if got := regions(f); got != `{"europe-west4-drams3a":{"numReplicas":3}}` {
 		t.Errorf("runs in %s", got)
