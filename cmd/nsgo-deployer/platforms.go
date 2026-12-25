@@ -21,13 +21,14 @@ import (
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/dockerhost"
 	"github.com/nsgo-dev/nsgo-deployer/fly"
+	"github.com/nsgo-dev/nsgo-deployer/internal/login"
 	"github.com/nsgo-dev/nsgo-deployer/k8s"
 	projectfile "github.com/nsgo-dev/nsgo-deployer/project"
 	"github.com/nsgo-dev/nsgo-deployer/railway"
 )
 
 func platforms() backend {
-	return backend{Load: loadTargets, Resolve: resolveTarget, Open: openTarget, Create: createProject}
+	return backend{Load: loadTargets, Resolve: resolveTarget, Open: openTarget, Create: createProject, Login: browserLogin, Tool: toolLogin}
 }
 
 func loadTargets(file string) ([]target, error) {
@@ -61,6 +62,60 @@ func account(parts ...string) string {
 		parts[i] = url.PathEscape(p)
 	}
 	return strings.Join(parts, "/")
+}
+
+// The logins are for everything the user has on a platform, so all targets there share them.
+const (
+	flyLogin     = "login/fly"
+	railwayLogin = "login/railway"
+	flyTool      = "tool/fly"
+	railwayTool  = "tool/railway"
+)
+
+func browserLogin(ctx context.Context, account, before string, open func(string)) (string, error) {
+	if account == railwayLogin {
+		return login.Railway(ctx, before, open)
+	}
+	token, err := login.Fly(ctx, open)
+	value, _ := token.Reveal()
+	return value, err
+}
+
+func toolLogin(ctx context.Context, account string) (string, error) {
+	if account == railwayTool {
+		tokens, ok, err := login.RailwayTool()
+		if err != nil || !ok {
+			return "", err
+		}
+		token, err := tokens(ctx)
+		if err != nil {
+			return "", err
+		}
+		return login.RailwayUser(ctx, token)
+	}
+	token, ok, err := login.FlyTool()
+	if err != nil || !ok {
+		return "", err
+	}
+	return login.FlyUser(ctx, token)
+}
+
+// railwayTokens gives the tokens of a login, which change every hour.
+func railwayTokens(with connection) (func(context.Context) (deployer.Secret, error), error) {
+	if with.SignIn == railwayTool {
+		tokens, ok, err := login.RailwayTool()
+		if err == nil && !ok {
+			err = errors.New("nobody is signed in to the railway command line tool")
+		}
+		return tokens, err
+	}
+	return login.RailwayTokens(func() (string, error) {
+		value, ok, err := with.Logins.Get(railwayLogin)
+		if err == nil && !ok {
+			err = errors.New("signed out of Railway")
+		}
+		return value, err
+	}, func(value string) error { return with.Logins.keep(railwayLogin, value) }), nil
 }
 
 func flyAccount(c *fly.Config) string { return account("fly", c.Org) }
@@ -104,10 +159,11 @@ func needs(f *projectfile.File, t projectfile.Target) []need {
 	case t.K8s != nil:
 		out = append(out, need{Kind: needKubeconfig, Account: "kubeconfig", Optional: true})
 	case t.Fly != nil:
-		out = append(out, need{Kind: needToken, Account: flyAccount(t.Fly)})
+		out = append(out, need{Kind: needLogin, Account: flyLogin, Or: true}, need{Kind: needTool, Account: flyTool, For: "fly", Or: true}, need{Kind: needToken, Account: flyAccount(t.Fly), Or: true})
 	case t.Railway != nil:
 		project, user := railwayAccounts(t.Railway)
-		out = append(out, need{Kind: needProjectToken, Account: project, Or: true}, need{Kind: needAccountToken, Account: user, Or: true})
+		out = append(out, need{Kind: needLogin, Account: railwayLogin, Or: true}, need{Kind: needTool, Account: railwayTool, For: "railway", Or: true},
+			need{Kind: needProjectToken, Account: project, Or: true}, need{Kind: needAccountToken, Account: user, Or: true})
 	default:
 		out = append(out, need{Kind: needKeyFile, Account: sshAccount(t.DockerHost, "key"), Or: true},
 			need{Kind: needPassphrase, Account: sshAccount(t.DockerHost, "passphrase"), Optional: true},
@@ -164,6 +220,11 @@ func openTarget(ctx context.Context, file, name string, with connection) (deploy
 	if err != nil {
 		return fail(err)
 	}
+	has := map[string]bool{with.SignIn: with.SignIn == flyTool || with.SignIn == railwayTool}
+	for account := range with.Secrets {
+		has[account] = true
+	}
+	with.SignIn = signIn(needs(f, t), with.SignIn, has)
 	creds := projectfile.Credentials{Kubeconfig: with.Kubeconfig, Secret: func(name string) (string, bool) { return with.Secrets[name].Reveal() }}
 	if r, ok := registryOf(f, t); ok {
 		creds.RegistryPassword, creds.RegistryServer = with.Secrets[r.account], r.server
@@ -181,13 +242,24 @@ func openTarget(ctx context.Context, file, name string, with connection) (deploy
 			creds.AllowExec = true
 		}
 	case t.Fly != nil:
-		creds.FlyToken = with.Secrets[flyAccount(t.Fly)]
+		if creds.FlyToken = with.Secrets[with.SignIn]; with.SignIn == flyTool {
+			token, ok, err := login.FlyTool()
+			if err == nil && !ok {
+				err = errors.New("nobody is signed in to the fly command line tool")
+			}
+			if err != nil {
+				return fail(err)
+			}
+			creds.FlyToken = token
+		}
 	case t.Railway != nil:
-		project, user := railwayAccounts(t.Railway)
-		creds.RailwayToken = with.Secrets[user]
-		// The narrower token wins.
-		if token, ok := with.Secrets[project]; ok {
-			creds.RailwayToken, creds.RailwayProjectToken = token, true
+		project, _ := railwayAccounts(t.Railway)
+		if with.SignIn == railwayLogin || with.SignIn == railwayTool {
+			if creds.RailwayTokenSource, err = railwayTokens(with); err != nil {
+				return fail(err)
+			}
+		} else {
+			creds.RailwayToken, creds.RailwayProjectToken = with.Secrets[with.SignIn], with.SignIn == project
 		}
 	case t.DockerHost != nil:
 		if creds.SSHHostKey, err = hostKey(t.DockerHost, with); err != nil {

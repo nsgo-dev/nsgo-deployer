@@ -68,8 +68,8 @@ targets:
 	want := map[string][]string{
 		"docker":  {"ssh/deploy@server.test:22/key", "ssh/deploy@server.test:22/passphrase", "ssh/deploy@server.test:22/password", "ssh/deploy@server.test:22/registry/ghcr.io/acme", "API_KEY"},
 		"other":   {"ssh/deploy@server.test:2222/key", "ssh/deploy@server.test:2222/passphrase", "ssh/deploy@server.test:2222/password", "ssh/deploy@server.test:2222/registry/ghcr.io/acme", "API_KEY"},
-		"sly":     {"fly/acme%2F..%2Frailway%2Faccount", "API_KEY"},
-		"train":   {"railway/project/p1/production", "railway/account", "railway/registry/ghcr.io/acme", "API_KEY"},
+		"sly":     {"login/fly", "tool/fly", "fly/acme%2F..%2Frailway%2Faccount", "API_KEY"},
+		"train":   {"login/railway", "tool/railway", "railway/project/p1/production", "railway/account", "railway/registry/ghcr.io/acme", "API_KEY"},
 		"cluster": {"kubeconfig", "API_KEY"},
 	}
 	for _, target := range targets {
@@ -404,5 +404,49 @@ func TestCreatesFilesThatLoad(t *testing.T) {
 	}
 	if _, err := os.Stat(file); !errors.Is(err, fs.ErrNotExist) {
 		t.Error("an invalid project left a file")
+	}
+}
+
+// TestSignInOnTheRealPlatforms opens targets with each kind of credential; opening sends nothing.
+func TestSignInOnTheRealPlatforms(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("FLY_CONFIG_DIR", filepath.Join(dir, ".fly"))
+	file := written(t, "app: {name: web, image: ghcr.io/acme/web:v1}\ntargets:\n  fly: {fly: {org: acme, region: nrt}}\n  rail: {railway: {project: p, environment: e}}\n")
+	vault := &vault{held: map[string]string{railwayLogin: "{}"}}
+	try := func(name, use string, secrets ...string) error {
+		t.Helper()
+		with := connection{Destination: resolved(t, file, name, ""), SignIn: use, Logins: vault, Secrets: map[string]deployer.Secret{}}
+		for _, a := range secrets {
+			with.Secrets[a] = deployer.NewSecret(marker)
+		}
+		_, _, err := openTarget(t.Context(), file, name, with)
+		if err != nil && strings.Contains(err.Error(), marker) {
+			t.Errorf("the error shows a secret: %v", err)
+		}
+		return err
+	}
+	for _, c := range []struct{ name, use, secrets, fails string }{
+		{"fly", flyLogin, flyLogin, ""},
+		{"fly", "", "fly/acme", ""},
+		{"fly", "fly/other", "fly/other", "a Fly token is required"}, // the file named another organization when the user chose
+		{"fly", flyTool, "", "nobody is signed in to the fly"},
+		{"rail", railwayLogin, railwayLogin, ""},
+		{"rail", "", "railway/project/p/e", ""},
+		{"rail", railwayTool, "", "nobody is signed in to the railway"},
+	} {
+		err := try(c.name, c.use, strings.Fields(c.secrets)...)
+		if c.fails == "" && err != nil || c.fails != "" && (err == nil || !strings.Contains(err.Error(), c.fails)) {
+			t.Errorf("%s with %q: got %v, want %q", c.name, c.use, err, c.fails)
+		}
+	}
+	for name, content := range map[string]string{".fly/config.yml": "access_token: " + marker, ".railway/config.json": `{"user":{"token":"` + marker + `"}}`} {
+		if err := errors.Join(os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o700), os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(try("fly", flyTool), try("rail", railwayTool)); err != nil {
+		t.Errorf("with the tools signed in: %v", err)
 	}
 }
