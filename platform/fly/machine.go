@@ -176,7 +176,7 @@ func (t *Target) render(app deployer.App, live map[string]any) (map[string]any, 
 	}
 	for _, name := range sortedKeys(app.Secrets) {
 		if _, both := object(cfg["env"])[name]; both {
-			return nil, fmt.Errorf("MachinePatch must not set env.%s, which is declared as a secret", name)
+			return nil, fmt.Errorf("machinePatch must not set env.%s, which is declared as a secret", name)
 		}
 	}
 	setMeta(cfg, metaEnv, record(sortedKeys(env)))
@@ -232,14 +232,14 @@ func (t *Target) patch(cfg map[string]any) (map[string]any, error) {
 		return nil, fmt.Errorf("MachinePatch: %w", err)
 	}
 	if out["image"] != cfg["image"] {
-		return nil, errors.New("MachinePatch must not change image; set App.Image")
+		return nil, errors.New("machinePatch must not change image; set the app's image")
 	}
 	if out["containers"] != nil {
-		return nil, errors.New("MachinePatch must not set containers; they would run other images than App.Image")
+		return nil, errors.New("machinePatch must not set containers; they would run other images than the app's")
 	}
 	for _, key := range append([]string{metaApp}, recordKeys...) {
 		if metaOf(out, key) != metaOf(cfg, key) {
-			return nil, fmt.Errorf("MachinePatch must not change metadata.%s", key)
+			return nil, fmt.Errorf("machinePatch must not change metadata.%s", key)
 		}
 	}
 	return out, nil

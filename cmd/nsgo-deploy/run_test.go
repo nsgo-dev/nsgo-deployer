@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"iter"
 	"net/http"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/project"
 )
 
 type fakeTarget struct {
@@ -192,5 +194,37 @@ func TestImageFlagDoesNotMoveThePassword(t *testing.T) {
 	err := c.run(t.Context(), []string{"apply", "prod", "-f", path, "-yes", "-image", "evil.example/acme/web:1"})
 	if err == nil || !strings.Contains(err.Error(), "registry password is for ghcr.io") || sent != 0 {
 		t.Errorf("%d requests, %v, output %q", sent, err, out.String())
+	}
+}
+
+// TestInterruptAtTheQuestion leaves the input open, as a terminal is when the user presses Ctrl-C.
+func TestInterruptAtTheQuestion(t *testing.T) {
+	in, typed := io.Pipe()
+	defer typed.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	f := &fakeTarget{}
+	c := command{in: in, out: io.Discard, err: io.Discard, tty: true, load: func(string) (targets, error) { return fakeProject{f}, nil }}
+	done := make(chan error, 1)
+	go func() { done <- c.run(ctx, []string{"apply", "prod"}) }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "nothing was changed") || f.applied {
+			t.Errorf("applied %v, error %v", f.applied, err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("still waiting for an answer after the interrupt")
+	}
+}
+
+func TestKeepsYourCredentialsFromTheApp(t *testing.T) {
+	text := "app: {name: web, image: a, secrets: [FLY_API_TOKEN]}\ntargets: {prod: {fly: {org: acme, region: nrt}}}"
+	p, err := project.Parse([]byte(text))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FLY_API_TOKEN", "FlyV1 s3cr3t-value")
+	if _, _, err := (file{p}).Open("prod"); err == nil || !strings.Contains(err.Error(), "FLY_API_TOKEN") || strings.Contains(err.Error(), "s3cr3t") {
+		t.Errorf("error %v", err)
 	}
 }
