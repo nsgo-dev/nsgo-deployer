@@ -1,6 +1,6 @@
 # Security policy
 
-There is no release yet, so fixes land on `main`.
+Fixes land on `main` and in the next release. Only the latest release is supported.
 
 Report a vulnerability privately through [GitHub's advisory form](https://github.com/nsgo-dev/nsgo-deployer/security/advisories/new), never in a public issue. Include what it affects, the platform, and how to reproduce it.
 

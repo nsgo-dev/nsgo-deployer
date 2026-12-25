@@ -166,6 +166,9 @@ func TestOtherCommands(t *testing.T) {
 	if out, err := runWith(t, &fakeTarget{}, false, "", "logs", "prod"); err == nil || !strings.Contains(out, "web-1 hello") || strings.Contains(out, "s3cr3t") {
 		t.Errorf("logs: %q, %v", out, err)
 	}
+	if out, err := runWith(t, &fakeTarget{}, false, "", "version"); err != nil || !strings.HasPrefix(out, "nsgo-deploy ") || out == "nsgo-deploy \n" {
+		t.Errorf("version: %q, %v", out, err)
+	}
 	for _, args := range [][]string{nil, {"deploy"}, {"plan"}, {"plan", "a", "b"}, {"rollback", "a", "b", "c"}, {"plan", "-nope", "prod"}} {
 		if _, err := runWith(t, &fakeTarget{}, false, "", args...); !errors.Is(err, errUsage) {
 			t.Errorf("%v: %v", args, err)
