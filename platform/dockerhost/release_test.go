@@ -9,6 +9,38 @@ import (
 	"github.com/nsgo-dev/nsgo-deployer"
 )
 
+// A release with 0 replicas has never shown that it works, so a rollback must not pick it by itself.
+func TestStoppedReleaseIsNotHealthy(t *testing.T) {
+	t.Parallel()
+	f, target := newFake(t)
+	f.push("a", "b", "c")
+	healthy := func(want ...string) {
+		t.Helper()
+		list, err := target.Releases(t.Context(), "app")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, r := range list {
+			got = append(got, fmt.Sprintf("%s %v", r.Image, r.Healthy))
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+	}
+	deployed(t, target, worker("a", 1))
+	deployed(t, target, worker("a", 0))
+	healthy("app:a true") // it ran before it was stopped
+	deployed(t, target, worker("b", 0))
+	healthy("app:b false", "app:a true")
+	deployed(t, target, worker("c", 0))
+	healthy("app:c false", "app:b false", "app:a true")
+	deployed(t, target, worker("c", 1))
+	healthy("app:c true", "app:b false", "app:a true")
+	deployed(t, target, worker("a", 1))
+	healthy("app:a true", "app:c true", "app:b false", "app:a true")
+}
+
 // An image that no registry has can still change under the same tag.
 func TestRebuiltLocalImage(t *testing.T) {
 	t.Parallel()

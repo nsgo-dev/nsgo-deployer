@@ -106,7 +106,7 @@ func (t *Target) urls() []string {
 	return out
 }
 
-// Releases implements deployer.Target. The history is the current release and up to five before it, and holds only releases that became healthy.
+// Releases implements deployer.Target. The history is the current release and up to five before it, and holds only releases that became healthy, or that were deployed with 0 replicas.
 func (t *Target) Releases(ctx context.Context, name string) ([]deployer.Release, error) {
 	if err := deployer.ValidateName(name); err != nil {
 		return nil, err
@@ -124,7 +124,7 @@ func (t *Target) Releases(ctx context.Context, name string) ([]deployer.Release,
 	}
 	var out []deployer.Release
 	for i, rel := range l.releases() {
-		r := deployer.Release{ID: rel.ID, Image: rel.Image, Time: rel.Time, Current: i == 0, Healthy: true}
+		r := deployer.Release{ID: rel.ID, Image: rel.Image, Time: rel.Time, Current: i == 0, Healthy: !rel.NeverRan}
 		if rel.Digest == "" {
 			if ok, err := h.hasImage(ctx, rel.ImageID); err != nil {
 				return nil, h.red.Error(err)
