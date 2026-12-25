@@ -18,6 +18,12 @@ func (r releases) Render(cx *core.Scope) core.Node {
 	list := core.NewMemoFunc(cx, func() []deployer.Release { l, _ := r.m.releases.Get(); return l },
 		func(a, b []deployer.Release) bool { return reflect.DeepEqual(a, b) })
 	last := core.NewMemo(cx, func() string { l, _ := r.m.lastHealthy(); return l.ID })
+	// Where a newer release failed and the current one still serves, going back to the current one takes the newer one away.
+	failed := core.NewMemo(cx, func() bool {
+		l, _ := r.m.releases.Get()
+		s, _ := r.m.status.Get()
+		return s.NewerFailed && !outdated(l, s)
+	})
 	return core.List{TestID: "releases", Style: ui.FillRest, EstimatedSize: 60,
 		Count: func() int { return len(list.Get()) },
 		Key:   func(i int) any { return list.Get()[i].ID },
@@ -43,14 +49,14 @@ func (r releases) Render(cx *core.Scope) core.Node {
 		Row: func(_ *core.Scope, row core.ListRow) core.Node {
 			return core.Dynamic(func(*core.Scope) core.Node {
 				if l := list.Get(); row.Index() < len(l) {
-					return r.release(l[row.Index()], last.Get())
+					return r.release(l[row.Index()], last.Get(), failed.Get())
 				}
 				return core.View{}
 			})
 		}}
 }
 
-func (r releases) release(rel deployer.Release, last string) core.Node {
+func (r releases) release(rel deployer.Release, last string, newerFailed bool) core.Node {
 	icon, tint, health := lucide.Circle, ui.ColorFaint, r.msgs.Unverified()
 	if rel.Healthy {
 		icon, tint, health = lucide.CircleCheck, core.ColorSuccess, r.msgs.Healthy()
@@ -73,7 +79,7 @@ func (r releases) release(rel deployer.Release, last string) core.Node {
 		}},
 	}
 	switch {
-	case rel.Current:
+	case rel.Current && !newerFailed:
 	case rel.NoRollback != "":
 		children = append(children, core.Text{Content: printable.Text(rel.NoRollback, ""), MaxLines: 2, Style: ui.TypeCaption.Merge(core.Style{MaxWidth: core.Pt(220), TextAlign: core.TextAlignEnd, Color: core.ColorTextMuted})})
 	default:

@@ -14,9 +14,11 @@ import (
 	"strings"
 
 	"github.com/distribution/reference"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/yaml"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/platform/argocd"
 	"github.com/nsgo-dev/nsgo-deployer/platform/dockerhost"
 	"github.com/nsgo-dev/nsgo-deployer/platform/fly"
 	"github.com/nsgo-dev/nsgo-deployer/platform/k8s"
@@ -44,7 +46,9 @@ type Target struct {
 	Fly        *fly.Config        `json:"fly,omitempty"`
 	Railway    *railway.Config    `json:"railway,omitempty"`
 	DockerHost *dockerhost.Config `json:"dockerhost,omitempty"`
+	ArgoCD     *argocd.Config     `json:"argocd,omitempty"`
 
+	// The manifests in Git say both of these for Argo CD, so they are refused there.
 	Env      map[string]string `json:"env,omitempty"`      // added to the app's env, and wins over it
 	Replicas *int              `json:"replicas,omitempty"` // replaces the app's replicas
 }
@@ -60,6 +64,8 @@ func (t Target) Platform() string {
 		return "railway"
 	case t.DockerHost != nil:
 		return "dockerhost"
+	case t.ArgoCD != nil:
+		return "argocd"
 	}
 	return ""
 }
@@ -173,20 +179,37 @@ func (f *File) validate() error {
 	var errs []error
 	for _, name := range f.TargetNames() {
 		t, set := f.Targets[name], 0
-		for _, ok := range []bool{t.K8s != nil, t.Fly != nil, t.Railway != nil, t.DockerHost != nil} {
+		for _, ok := range []bool{t.K8s != nil, t.Fly != nil, t.Railway != nil, t.DockerHost != nil, t.ArgoCD != nil} {
 			if ok {
 				set++
 			}
 		}
 		if set != 1 {
-			errs = append(errs, fmt.Errorf("target %s: set exactly one of k8s, fly, railway and dockerhost, found %d", name, set))
+			errs = append(errs, fmt.Errorf("target %s: set exactly one of k8s, fly, railway, dockerhost and argocd, found %d", name, set))
 			continue
 		}
 		if err := f.app(t, Credentials{}).Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("target %s: %w", name, err))
 		}
+		if err := t.checkArgoCD(); err != nil {
+			errs = append(errs, fmt.Errorf("target %s: %w", name, err))
+		}
 	}
 	return errors.Join(errs...)
+}
+
+func (t Target) checkArgoCD() error {
+	if t.ArgoCD == nil {
+		return nil
+	}
+	if len(t.Env) > 0 || t.Replicas != nil {
+		return errors.New("env and replicas cannot be set for argocd: change them in the manifests in Git")
+	}
+	// The address of a repository can hold a token, which must not get into a file that is committed. With a connection given, New reads no kubeconfig and checks only the settings.
+	cfg := *t.ArgoCD
+	cfg.REST = &rest.Config{}
+	_, err := argocd.New(cfg)
+	return err
 }
 
 // TargetNames returns the targets in alphabetical order.
@@ -198,34 +221,40 @@ func (f *File) Open(name string, creds Credentials) (deployer.Target, deployer.A
 	if !ok {
 		return nil, deployer.App{}, fmt.Errorf("no target %q; there is %v", name, f.TargetNames())
 	}
-	target, err := t.open(creds, f.App.Image)
+	target, err := t.open(creds, f.App.App)
 	if err != nil {
 		return nil, deployer.App{}, fmt.Errorf("target %s: %w", name, err)
 	}
 	return target, f.app(t, creds), nil
 }
 
-// Destination says in words where opened, which Open returned for this target, deploys to. It is for a person to check before confirming a plan. A Kubernetes target answers for itself, because the file may leave the cluster to whatever context is current. With a nil opened the text says only what the file says, which is not enough to confirm a plan for Kubernetes.
+// Destination says in words where opened, which Open returned for this target, deploys to. It is for a person to check before confirming a plan. A target on Kubernetes or Argo CD answers for itself, because the file may leave the cluster to whatever context is current. With a nil opened the text says only what the file says, which is not enough to confirm a plan for these two.
 func (t Target) Destination(opened deployer.Target) string {
-	if k, ok := opened.(*k8s.Target); ok {
-		return k.Destination()
+	if d, ok := opened.(interface{ Destination() string }); ok {
+		return d.Destination()
+	}
+	cluster := func(context string) string {
+		if context == "" {
+			return "the current Kubernetes context"
+		}
+		return "Kubernetes context " + context
 	}
 	switch {
 	case t.K8s != nil:
-		context, namespace := "the current Kubernetes context", "its default namespace"
-		if t.K8s.Context != "" {
-			context = "Kubernetes context " + t.K8s.Context
-		}
+		namespace := "its default namespace"
 		if t.K8s.Namespace != "" {
 			namespace = "namespace " + t.K8s.Namespace
 		}
-		return context + ", " + namespace
+		return cluster(t.K8s.Context) + ", " + namespace
 	case t.Fly != nil:
 		return "Fly.io organization " + t.Fly.Org + ", region " + t.Fly.Region
 	case t.Railway != nil:
 		return "Railway project " + t.Railway.Project + ", environment " + t.Railway.Environment
 	case t.DockerHost != nil:
 		return fmt.Sprintf("Docker on %s@%s", t.DockerHost.User, net.JoinHostPort(t.DockerHost.Host, strconv.Itoa(cmp.Or(t.DockerHost.Port, 22))))
+	case t.ArgoCD != nil:
+		application := cmp.Or(t.ArgoCD.Application, "with the name of the app")
+		return "Argo CD application " + application + ", " + cluster(t.ArgoCD.Context)
 	}
 	return ""
 }
@@ -274,12 +303,12 @@ func registryName(server string) string {
 }
 
 // open returns an untyped nil on error: a nil *k8s.Target inside the interface would not compare equal to nil.
-func (t Target) open(creds Credentials, image string) (deployer.Target, error) {
+func (t Target) open(creds Credentials, app deployer.App) (deployer.Target, error) {
 	var (
 		target deployer.Target
 		err    error
 	)
-	if err := t.mayReceive(creds, image); err != nil {
+	if err := t.mayReceive(creds, app.Image); err != nil {
 		return nil, err
 	}
 	switch {
@@ -299,7 +328,7 @@ func (t Target) open(creds Credentials, image string) (deployer.Target, error) {
 			cfg.RegistryPass, cfg.RegistryServer = creds.RegistryPassword, registryName(creds.RegistryServer)
 		}
 		target, err = railway.New(cfg)
-	default:
+	case t.DockerHost != nil:
 		cfg := *t.DockerHost
 		cfg.PrivateKey, cfg.Passphrase, cfg.Password = creds.SSHKey, creds.SSHPassphrase, creds.SSHPassword
 		// The committed key wins, so one person's click cannot replace what the team agreed on.
@@ -312,6 +341,14 @@ func (t Target) open(creds Credentials, image string) (deployer.Target, error) {
 			cfg.Registry = &registry
 		}
 		target, err = dockerhost.New(cfg)
+	case t.ArgoCD != nil:
+		cfg := *t.ArgoCD
+		// Named here, so that Destination can say which one it is.
+		cfg.Application = cmp.Or(cfg.Application, app.Name)
+		cfg.Kubeconfig, cfg.AllowExec = creds.Kubeconfig, creds.AllowExec
+		target, err = argocd.New(cfg)
+	default:
+		err = errors.New("no platform is set")
 	}
 	if err != nil {
 		return nil, err

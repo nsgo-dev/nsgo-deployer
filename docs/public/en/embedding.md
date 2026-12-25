@@ -2,7 +2,7 @@
 title: Embed deployview
 description: Show an app's status, plans, releases and logs in your own NSGo app with one model and one panel.
 group: Go library
-order: 13
+order: 14
 ---
 
 `deployview` is the main area of the [desktop app](desktop-app.md) as an NSGo view: what runs, the plan, its progress, the releases and the logs. Bind a model to a target and an app, then place the panel:
@@ -60,6 +60,7 @@ When the scope you bind in ends, so does every call to the target, a running app
 | Method of `Model` | Use |
 | --- | --- |
 | `Applying()` | Whether a plan is being applied, for example to ask before quitting |
+| `Stop()` | Cancels the plan being made or applied. Its channel closes once that has ended, or at once when there is none; wait for it before your program ends, because a target may have files to delete |
 | `State()` | The app's state as last read, and false before the first answer |
 | `Refresh()` | Read the status and the releases again |
 | `Resume(kind, release, plan)` | Follow an apply that a server went on with while your app was closed |

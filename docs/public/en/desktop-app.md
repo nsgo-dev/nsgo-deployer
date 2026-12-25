@@ -23,6 +23,7 @@ Select a target. The app connects, or asks first if it has no credentials for it
 | Platform | What you give |
 | --- | --- |
 | Kubernetes | Nothing, or another kubeconfig than kubectl's default |
+| Argo CD | The same as for Kubernetes. The repository is reached with your own [`git`](argo-cd.md#sign-in) |
 | Fly.io | A login in the browser, the `fly` tool's login, or an access token |
 | Railway | A login in the browser, the `railway` tool's login, a project token, or an account token |
 | Docker server | A private key and its passphrase, or a password |
@@ -46,8 +47,8 @@ To deploy another image, change it in the project file; the app has no field for
 
 ## Roll back or remove
 
-- Press **Roll back** beside a release, or choose **Roll back to the last healthy release** in the menu.
-- Choose **Destroy…** in the menu, and type the app's name to confirm.
+- Press **Roll back** beside a release, or choose **Roll back to the last healthy release** in the menu. With Argo CD the menu item works only [after a failed sync](argo-cd.md#roll-back), because nobody knows which earlier release was healthy; choose one from the list.
+- Choose **Destroy…** in the menu, and type the app's name to confirm. This is not possible with Argo CD.
 
 Both show a plan first.
 

@@ -52,7 +52,7 @@ jobs:
     name: Integration (Kubernetes, Docker and windows)
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -71,6 +71,9 @@ jobs:
       - name: Kubernetes, whole cluster
         if: always()
         run: NSD_K3S=1 go test -count=1 -v -run '^TestEndToEnd$' ./platform/k8s
+      - name: Argo CD
+        if: always()
+        run: NSD_ARGOCD=1 go test -count=1 -timeout 35m -v -run '^TestRealArgoCD$' ./platform/argocd
       - name: Docker server
         if: always()
         run: NSD_DOCKERHOST_TEST=1 go test -count=1 -timeout 20m ./platform/dockerhost

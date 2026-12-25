@@ -2,7 +2,7 @@
 title: Go Library
 description: Plan, apply and roll back deploys from your own Go program, with the same platforms and safety as the tool.
 group: Go library
-order: 12
+order: 13
 ---
 
 ```sh
@@ -71,11 +71,12 @@ Every package has a `Config`, a `New` that contacts nothing, and a target that i
 | Package | Required in `Config` |
 | --- | --- |
 | `platform/k8s` | Nothing; it uses the default kubeconfig |
+| `platform/argocd` | `Repository` |
 | `platform/fly` | `Token`, `Org`, `Region` |
 | `platform/railway` | `Token` or `TokenSource`, `Project`, `Environment` |
 | `platform/dockerhost` | `Host`, `User`, and `PrivateKey` or `Password` |
 
-The other fields are the settings of the platform's page: [Kubernetes](kubernetes.md#settings), [Fly.io](fly.md#settings), [Railway](railway.md#settings), [Docker server](docker-server.md#settings).
+The other fields are the settings of the platform's page: [Kubernetes](kubernetes.md#settings), [Argo CD](argo-cd.md#settings), [Fly.io](fly.md#settings), [Railway](railway.md#settings), [Docker server](docker-server.md#settings).
 
 ## Status, logs and rollback
 
@@ -112,7 +113,9 @@ func rollBack(ctx context.Context, target deployer.Target) error {
 }
 ```
 
-`PlanDestroy` plans the removal of the app in the same way.
+`PlanDestroy` plans the removal of the app in the same way. With Argo CD it fails with an error that is `errors.ErrUnsupported`.
+
+With Argo CD `Healthy` is only ever set for the current release, because nobody records it for earlier ones. Let a person choose there. After a failed sync `Status.NewerFailed` is true, and the current release is the one to go back to.
 
 ## Handle a failed deploy
 
@@ -127,6 +130,8 @@ case errors.Is(err, deployer.ErrStale):
 	// Something changed since the plan was made: plan again and show the new plan.
 case errors.Is(err, deployer.ErrUnhealthy):
 	// The release did not become healthy: roll back, or fix the app and deploy again.
+case errors.Is(err, deployer.ErrPending):
+	// No failure: the change is made and waits for something else, such as a pull request to be merged. Only with Argo CD.
 }
 ```
 
@@ -136,7 +141,7 @@ Cancelling the context stops `Apply` where it is and undoes nothing. To continue
 
 ## Read a project file
 
-Package `project` reads [`nsgo-deployer.yaml`](project-file.md) and opens its targets. It links all four platforms.
+Package `project` reads [`nsgo-deployer.yaml`](project-file.md) and opens its targets. It links every platform.
 
 ```go
 file, err := project.Load(project.FileName)
@@ -182,9 +187,9 @@ A project file cannot set these fields of a `Config`:
 
 | Field | Package | Meaning |
 | --- | --- | --- |
-| `Adopt` | All | Take over an app that something else created |
-| `Kubeconfig`, `AllowExec` | `k8s` | Another kubeconfig, and whether it may run its sign-in program |
-| `REST` | `k8s` | Your own connection to the cluster |
+| `Adopt` | All but `argocd` | Take over an app that something else created |
+| `Kubeconfig`, `AllowExec` | `k8s`, `argocd` | Another kubeconfig, and whether it may run its sign-in program |
+| `REST` | `k8s`, `argocd` | Your own connection to the cluster |
 | `ProjectToken` | `railway` | Says that `Token` is a project token |
 | `TokenSource` | `railway` | Gives an account token before every request, for one that does not last |
 | `Transport` | `fly`, `railway` | Your own `http.RoundTripper` |

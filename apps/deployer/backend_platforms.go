@@ -20,6 +20,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/login"
+	"github.com/nsgo-dev/nsgo-deployer/platform/argocd"
 	"github.com/nsgo-dev/nsgo-deployer/platform/dockerhost"
 	"github.com/nsgo-dev/nsgo-deployer/platform/fly"
 	"github.com/nsgo-dev/nsgo-deployer/platform/k8s"
@@ -56,8 +57,12 @@ func platformTitle(t projectfile.Target) string {
 		return "Fly"
 	case t.Railway != nil:
 		return "Railway"
+	case t.DockerHost != nil:
+		return "Docker"
+	case t.ArgoCD != nil:
+		return "Argo CD"
 	}
-	return "Docker"
+	return ""
 }
 
 // account names a credential by the place it is sent to. Each part is escaped, so no text in a project file can spell the name of another place.
@@ -160,7 +165,7 @@ func registryOf(f *projectfile.File, t projectfile.Target) (r registry, ok bool)
 func needs(f *projectfile.File, t projectfile.Target) []need {
 	var out []need
 	switch {
-	case t.K8s != nil:
+	case t.K8s != nil, t.ArgoCD != nil:
 		out = append(out, need{Kind: needKubeconfig, Account: "kubeconfig", Optional: true})
 	case t.Fly != nil:
 		out = append(out, need{Kind: needLogin, Account: flyLogin, Or: true}, need{Kind: needTool, Account: flyTool, For: "fly", Or: true}, need{Kind: needToken, Account: flyAccount(t.Fly), Or: true})
@@ -168,13 +173,16 @@ func needs(f *projectfile.File, t projectfile.Target) []need {
 		project, user := railwayAccounts(t.Railway)
 		out = append(out, need{Kind: needLogin, Account: railwayLogin, Or: true}, need{Kind: needTool, Account: railwayTool, For: "railway", Or: true},
 			need{Kind: needProjectToken, Account: project, Or: true}, need{Kind: needAccountToken, Account: user, Or: true})
-	default:
+	case t.DockerHost != nil:
 		out = append(out, need{Kind: needKeyFile, Account: sshAccount(t.DockerHost, "key"), Or: true},
 			need{Kind: needPassphrase, Account: sshAccount(t.DockerHost, "passphrase"), Optional: true},
 			need{Kind: needPassword, Account: sshAccount(t.DockerHost, "password"), Or: true})
 	}
 	if r, ok := registryOf(f, t); ok {
 		out = append(out, need{Kind: needRegistry, Account: r.account, For: r.user + "@" + r.server, Optional: true})
+	}
+	if t.ArgoCD != nil {
+		return out // the app's secrets are part of the manifests in Git
 	}
 	for _, name := range slices.Sorted(slices.Values(f.App.SecretNames)) {
 		out = append(out, need{Kind: needAppSecret, Account: name, Optional: true})
@@ -190,10 +198,10 @@ func resolveTarget(file, name, kubeconfig string) (string, error) {
 	return destination(f, name, kubeconfig)
 }
 
-// destination is where the target called name deploys to now. Only an opened Kubernetes target knows its cluster, so one is opened for its name and dropped. Opening makes no request, so a helper program the user has not allowed yet, which only the first request would start, never runs.
+// destination is where the target called name deploys to now. Only an opened target on Kubernetes or Argo CD knows its cluster, so one is opened for its name and dropped. Opening makes no request, so a helper program the user has not allowed yet, which only the first request would start, never runs.
 func destination(f *projectfile.File, name, kubeconfig string) (string, error) {
 	t := f.Targets[name]
-	if t.K8s == nil {
+	if t.K8s == nil && t.ArgoCD == nil {
 		return t.Destination(nil), nil
 	}
 	opened, _, err := f.Open(name, projectfile.Credentials{Kubeconfig: kubeconfig, AllowExec: true})
@@ -234,8 +242,14 @@ func openTarget(ctx context.Context, file, name string, with connection) (deploy
 		creds.RegistryPassword, creds.RegistryServer = with.Secrets[r.account], r.server
 	}
 	switch {
-	case t.K8s != nil:
-		ask, err := helperProgram(t.K8s, with.Kubeconfig)
+	case t.K8s != nil, t.ArgoCD != nil:
+		var context string
+		if t.K8s != nil {
+			context = t.K8s.Context
+		} else {
+			context = t.ArgoCD.Context
+		}
+		ask, err := helperProgram(context, with.Kubeconfig)
 		if err != nil {
 			return fail(err)
 		}
@@ -311,11 +325,11 @@ func hostKey(c *dockerhost.Config, with connection) (string, error) {
 	return accepted, nil
 }
 
-// helperProgram is the program that the target's context signs in with, or nil. The user's own kubeconfig is asked about as well: the project file chooses the context, and so the program.
-func helperProgram(c *k8s.Config, kubeconfig string) (*helperQuestion, error) {
+// helperProgram is the program that a kubeconfig context signs in with, or nil. An empty context is the current one. The user's own kubeconfig is asked about as well: the project file chooses the context, and so the program.
+func helperProgram(context, kubeconfig string) (*helperQuestion, error) {
 	rules := clientcmd.NewDefaultClientConfigLoadingRules()
 	rules.ExplicitPath = kubeconfig
-	loader := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, &clientcmd.ConfigOverrides{CurrentContext: c.Context})
+	loader := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, &clientcmd.ConfigOverrides{CurrentContext: context})
 	conn, err := loader.ClientConfig()
 	if err != nil {
 		return nil, err
@@ -329,7 +343,7 @@ func helperProgram(c *k8s.Config, kubeconfig string) (*helperQuestion, error) {
 	}
 	// Several files can make up one kubeconfig, so the user is told which one names the program.
 	if raw, err := loader.RawConfig(); err == nil {
-		if in := raw.Contexts[cmp.Or(c.Context, raw.CurrentContext)]; in != nil && raw.AuthInfos[in.AuthInfo] != nil {
+		if in := raw.Contexts[cmp.Or(context, raw.CurrentContext)]; in != nil && raw.AuthInfos[in.AuthInfo] != nil {
 			q.Kubeconfig = cmp.Or(raw.AuthInfos[in.AuthInfo].LocationOfOrigin, kubeconfig)
 		}
 	}
@@ -351,6 +365,8 @@ func createProject(file string, p newProject) error {
 		if set["domain"] != "" {
 			t.DockerHost.Domains = []string{set["domain"]}
 		}
+	case platformArgoCD:
+		t.ArgoCD = &argocd.Config{Repository: set["repository"], Application: set["application"], Context: set["context"], Deployment: set["deployment"]}
 	}
 	f := projectfile.File{App: projectfile.App{App: p.App}, Targets: map[string]projectfile.Target{p.Target: t}}
 	text, err := f.Marshal()

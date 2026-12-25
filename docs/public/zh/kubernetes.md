@@ -77,5 +77,5 @@ k8s:
 ## 它不会动的内容
 
 - 别人在同一对象上设置的字段会保留，例如用 `kubectl` 加上的注解。
-- 由别的工具创建的同名 Deployment 或 Service 会被拒绝，由 Argo CD 或 Flux 管理的也一样。
+- 由别的工具创建的同名 Deployment 或 Service 会被拒绝，由 Argo CD 或 Flux 管理的也一样。由 Argo CD 管理的应用请用 [Argo CD 目标](argo-cd.md)。
 - `destroy` 删除 Deployment、Service 和应用的 Secret，命名空间会保留。

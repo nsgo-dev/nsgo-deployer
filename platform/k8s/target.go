@@ -4,7 +4,6 @@
 package k8s
 
 import (
-	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -13,7 +12,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -28,9 +26,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/kube"
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
 
@@ -48,8 +46,6 @@ const (
 	templateAnnotation = "nsgo-deployer/template"
 	// healthyAnnotation is put on a ReplicaSet once its release was healthy.
 	healthyAnnotation = "nsgo-deployer/healthy"
-	// containerAnnotation is kubectl's own way to name the main container of a pod.
-	containerAnnotation = "kubectl.kubernetes.io/default-container"
 )
 
 // Config says which cluster and namespace to use and holds the settings only Kubernetes has.
@@ -105,7 +101,7 @@ func New(cfg Config) (*Target, error) {
 		}
 		t.private = envValues(patch)
 	}
-	conn, context, namespace, err := connect(cfg)
+	conn, context, namespace, err := kube.Connect(kube.Config{Kubeconfig: cfg.Kubeconfig, Context: cfg.Context, Namespace: cfg.Namespace, AllowExec: cfg.AllowExec, REST: cfg.REST})
 	if err != nil {
 		return nil, err
 	}
@@ -147,58 +143,6 @@ func (t *Target) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, t.Destin
 
 // LogValue implements slog.LogValuer.
 func (t *Target) LogValue() slog.Value { return slog.StringValue(t.Destination()) }
-
-// connect also returns the name of the context, which is empty for a caller's own connection and inside a cluster.
-func connect(cfg Config) (conn *rest.Config, context, namespace string, err error) {
-	conn, namespace = cfg.REST, metav1.NamespaceDefault
-	if conn != nil {
-		conn = rest.CopyConfig(conn)
-	} else {
-		rules := clientcmd.NewDefaultClientConfigLoadingRules()
-		standard := cfg.Kubeconfig == "" || slices.ContainsFunc(rules.Precedence, func(p string) bool { return sameFile(p, cfg.Kubeconfig) })
-		rules.ExplicitPath = cfg.Kubeconfig
-		loader := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, &clientcmd.ConfigOverrides{CurrentContext: cfg.Context})
-		if conn, err = loader.ClientConfig(); err != nil {
-			return nil, "", "", err
-		}
-		if namespace, _, err = loader.Namespace(); err != nil {
-			return nil, "", "", err
-		}
-		raw, err := loader.RawConfig() // the same reading of the files as above
-		if err != nil {
-			return nil, "", "", err
-		}
-		context = cmp.Or(cfg.Context, raw.CurrentContext)
-		// A helper runs as the user, so a kubeconfig from somewhere else must not start one unasked.
-		if conn.ExecProvider != nil && !standard && !cfg.AllowExec {
-			return nil, "", "", fmt.Errorf("kubeconfig %s gets its credentials by running the program %q; set AllowExec if you trust this file", cfg.Kubeconfig, conn.ExecProvider.Command)
-		}
-	}
-	if cfg.Namespace != "" {
-		namespace = cfg.Namespace
-	}
-	if conn.UserAgent == "" {
-		conn.UserAgent = fieldManager
-	}
-	// By default client-go prints the API server's warnings to the program's standard error.
-	if conn.WarningHandler == nil && conn.WarningHandlerWithContext == nil {
-		conn.WarningHandler = rest.NoWarnings{}
-	}
-	// client-go's default of 5 requests a second makes a plan visibly slow.
-	if conn.QPS == 0 && conn.RateLimiter == nil {
-		conn.QPS, conn.Burst = 50, 100
-	}
-	return conn, context, namespace, nil
-}
-
-func sameFile(a, b string) bool {
-	x, err := os.Stat(a)
-	if err != nil {
-		return false
-	}
-	y, err := os.Stat(b)
-	return err == nil && os.SameFile(x, y)
-}
 
 // envValues finds the literal environment values anywhere in a patch. They may be credentials.
 func envValues(v any) []string {
@@ -339,7 +283,11 @@ func refuse(u *unstructured.Unstructured, app string, adopt bool) error {
 	}
 	name := u.GetKind() + "/" + u.GetName()
 	if by := controller(u); by != "" {
-		return fmt.Errorf("%s is managed by %s, which would revert any change made here; change it at its source: %w", name, by, deployer.ErrNotOwned)
+		err := fmt.Errorf("%s is managed by %s, which would revert any change made here; change it at its source: %w", name, by, deployer.ErrNotOwned)
+		if strings.HasPrefix(by, "Argo CD") {
+			err = fmt.Errorf("%w; use an argocd target for it", err)
+		}
+		return err
 	}
 	if !adopt && !isOurs(u, app) {
 		return fmt.Errorf("%s: %w", name, deployer.ErrNotOwned)

@@ -166,7 +166,11 @@ func (v *view) quit() core.Node {
 	answer := func(quit bool) {
 		if done := v.a.quit.GetUntracked(); done != nil {
 			v.a.quit.Set(nil)
-			done(quit)
+			if quit {
+				quitAfter(v.a.stop(), done)
+			} else {
+				done(false)
+			}
 		}
 	}
 	return ui.AlertDialog{Open: func() bool { return v.a.quit.Get() != nil }, OnOpenChange: func(open bool, _ base.Reason) {

@@ -77,5 +77,5 @@ The releases are the Deployment's ReplicaSets, and Kubernetes keeps ten old ones
 ## What it leaves alone
 
 - Fields that others set on the same objects stay, such as annotations added with `kubectl`.
-- A Deployment or Service of the same name that something else created is refused, and so is one that Argo CD or Flux manages.
+- A Deployment or Service of the same name that something else created is refused, and so is one that Argo CD or Flux manages. For an app that Argo CD manages, use an [Argo CD target](argo-cd.md).
 - `destroy` deletes the Deployment, the Service and the app's Secrets. The namespace stays.

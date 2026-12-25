@@ -21,7 +21,7 @@ nsgo-deploy apply production
 | `releases <target>` | 列出版本，新的在前，当前版本标有 `*` |
 | `rollback <target> [release]` | 显示计划并询问，然后回到较早的版本 |
 | `logs <target>` | 打印应用的日志 |
-| `destroy <target>` | 显示计划并询问，然后删除应用。在 Fly.io 和 Railway 上，别人加到应用里的内容也会一起删掉 |
+| `destroy <target>` | 显示计划并询问，然后删除应用。在 Fly.io 和 Railway 上，别人加到应用里的内容也会一起删掉。不能用于 Argo CD |
 | `targets` | 列出项目文件里的目标 |
 | `version` | 打印工具的版本 |
 
@@ -48,7 +48,7 @@ update Deployment/web
 - `create`、`update` 和 `delete` 后面是资源，下面各行是字段和它的新旧值。
 - `(changed outside nsgo-deploy)` 表示这个值在上次部署后被人改过。执行计划会改回你的值。
 - `[secret]` 代替机密的值，或可能机密的值。
-- `Nothing to change.` 表示平台上已经一致。`apply` 仍会等到应用健康。
+- `Nothing to change.` 表示平台上已经一致；对 Argo CD 则表示 Git 里已经一致。`apply` 仍会等到应用健康。
 
 ## 回滚
 
@@ -58,7 +58,9 @@ nsgo-deploy rollback production            # 当前版本之前最近的健康�
 nsgo-deploy rollback production <release>  # 指定的版本
 ```
 
-如果最新的版本失败了，仍由旧版本提供服务，不写版本的 `rollback` 会把那个旧版本完整恢复。密钥用的始终是当前的值。其他内容恢复多少取决于平台：[Kubernetes](kubernetes.md#回滚)、[Fly.io](fly.md#回滚)、[Railway](railway.md#回滚)、[Docker 服务器](docker-server.md#回滚)。
+如果最新的版本失败了，仍由旧版本提供服务，不写版本的 `rollback` 会把那个旧版本完整恢复。密钥用的始终是当前的值。其他内容恢复多少取决于平台：[Kubernetes](kubernetes.md#回滚)、[Argo CD](argo-cd.md#回滚)、[Fly.io](fly.md#回滚)、[Railway](railway.md#回滚)、[Docker 服务器](docker-server.md#回滚)。
+
+使用 Argo CD 时，没有记录能说明较早的版本是否健康，所以要写明版本，[同步失败之后](argo-cd.md#回滚)除外。不写时，`rollback` 只列出最新的几个，不做任何改动。
 
 ## 从 CI 部署
 
@@ -71,6 +73,7 @@ nsgo-deploy apply production -yes -image "ghcr.io/acme/web@$DIGEST"
 - 没有终端可以询问时，不加 `-yes`，`apply` 就不做任何改动。
 - `-image` 为空会报错，所以构建步骤失败时不会部署文件里的旧镜像。
 - `-image` 不修改文件。之后不带它的 `apply` 会部署文件里写的镜像。
+- 对 Argo CD，任务还需要[访问 Git 仓库的权限](argo-cd.md#在-ci-里)。
 - 对 Docker 服务器，要先提交它的 [`hostKey`](docker-server.md#主机密钥)。
 - 同一个应用的两次部署同时进行时不会混在一起，其中一次会停下。请让 CI 逐个运行它们。
 
@@ -83,12 +86,14 @@ nsgo-deploy apply production -yes -image "ghcr.io/acme/web@$DIGEST"
 | 0 | 已完成，包括没有任何变更的情况 |
 | 1 | 失败，或者你没有确认 |
 | 2 | 命令、参数或目标写错了 |
+| 3 | 变更已经做了，但还没有部署，因为它在等别的事情。只用于 Argo CD，例如拉取请求还没有合并 |
 
 ## 中途停下时
 
 | 发生了什么 | 怎么办 |
 | --- | --- |
 | 计划生成后，线上状态变了 | 再运行一次，查看新的计划 |
-| 你中断了 `apply` 或 `destroy` | 再运行一次。已做的变更不会撤销。在 Kubernetes 和 Railway 上，已经开始的发布会自己继续；在 Fly.io 和 Docker 服务器上，剩下的步骤要等再次运行时才会执行 |
+| 你中断了 `apply` 或 `destroy` | 再运行一次。已做的变更不会撤销。在 Kubernetes 和 Railway 上，已经开始的发布会自己继续；在 Fly.io 和 Docker 服务器上，剩下的步骤要等再次运行时才会执行。使用 Argo CD 时，已经推送的提交会保留，Argo CD 会部署它 |
 | 你中断了 `rollback` | 写上版本的名字再运行一次，提示信息里有这个名字 |
+| 打印了 `Not deployed yet:`，退出码是 3 | 按提示处理，例如合并拉取请求。然后再运行同一条命令（`rollback` 没有写版本时，写上它打印的版本），它不会再改动什么，只等到应用健康 |
 | 新版本没有变健康 | 看提示信息里的原因，然后修好应用再执行，或者回滚。在那之前运行的是什么，见[限制](limits.md#失败的版本) |

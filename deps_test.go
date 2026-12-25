@@ -15,7 +15,7 @@ func TestDependencies(t *testing.T) {
 		t.Fatal(err)
 	}
 	mayUse := map[string][]string{
-		"k8s.io/":                   {"/platform/k8s", "/project", "/cmd/", "/apps/"},
+		"k8s.io/":                   {"/platform/k8s", "/platform/argocd", "/internal/kube", "/project", "/cmd/", "/apps/"},
 		"github.com/superfly/":      {"/platform/fly", "/login", "/project", "/cmd/", "/apps/"},
 		"github.com/moby/":          {"/platform/dockerhost", "/project", "/cmd/", "/apps/"},
 		"github.com/nsgo-dev/nsgo/": {"/deployview", "/apps/", "/examples/"},

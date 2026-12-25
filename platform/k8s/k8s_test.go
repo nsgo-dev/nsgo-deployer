@@ -24,6 +24,7 @@ import (
 	"k8s.io/client-go/rest"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/kube"
 )
 
 func TestSecondDeployIsEmpty(t *testing.T) {
@@ -502,6 +503,26 @@ func TestWaitHasALimit(t *testing.T) {
 	}
 }
 
+func TestRefusal(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		annotations, labels map[string]string
+		want                string
+	}{
+		"argo cd": {annotations: map[string]string{"argocd.argoproj.io/tracking-id": "shop:apps/Deployment:default/web"}, want: `Deployment/web is managed by Argo CD application "shop", which would revert any change made here; change it at its source: ` + deployer.ErrNotOwned.Error() + "; use an argocd target for it"},
+		"flux":    {labels: map[string]string{"kustomize.toolkit.fluxcd.io/name": "apps", "kustomize.toolkit.fluxcd.io/namespace": "flux-system"}, want: `Deployment/web is managed by Flux Kustomization "flux-system/apps", which would revert any change made here; change it at its source: ` + deployer.ErrNotOwned.Error()},
+		"nobody":  {want: "Deployment/web: " + deployer.ErrNotOwned.Error()},
+	} {
+		u := &unstructured.Unstructured{Object: map[string]any{"kind": "Deployment"}}
+		u.SetName("web")
+		u.SetAnnotations(tc.annotations)
+		u.SetLabels(tc.labels)
+		if err := refuse(u, "web", false); !errors.Is(err, deployer.ErrNotOwned) || err.Error() != tc.want {
+			t.Errorf("%s: got %v", name, err)
+		}
+	}
+}
+
 func (c *cluster) foreign(labels map[string]string) *appsv1.Deployment {
 	c.Helper()
 	pod := map[string]string{"run": "other"}
@@ -577,7 +598,7 @@ func TestAdoptedPortCanChange(t *testing.T) {
 				pod := &d.Spec.Template.Spec
 				pod.Containers[0].Ports = []corev1.ContainerPort{{Name: "http", ContainerPort: 80}}
 				pod.Containers = append(pod.Containers, corev1.Container{Name: "sidecar", Image: "side:1", Ports: []corev1.ContainerPort{{Name: "http-8080", ContainerPort: 9100}}})
-				metav1.SetMetaDataAnnotation(&d.Spec.Template.ObjectMeta, containerAnnotation, "nginx")
+				metav1.SetMetaDataAnnotation(&d.Spec.Template.ObjectMeta, kube.ContainerAnnotation, "nginx")
 			})
 			// As `kubectl expose` makes it: a single port needs no name.
 			_, err := c.kube.CoreV1().Services(c.ns).Create(t.Context(), &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "web"}, Spec: corev1.ServiceSpec{Selector: map[string]string{"run": "other"}, Ports: []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(80)}}}}, metav1.CreateOptions{FieldManager: "kubectl-expose"})

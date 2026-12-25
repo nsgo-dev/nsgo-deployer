@@ -11,101 +11,20 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/kube"
 )
-
-func condition(d *appsv1.Deployment, t appsv1.DeploymentConditionType) appsv1.DeploymentCondition {
-	for _, c := range d.Status.Conditions {
-		if c.Type == t {
-			return c
-		}
-	}
-	return appsv1.DeploymentCondition{}
-}
-
-func wantedReplicas(d *appsv1.Deployment) int32 {
-	if d.Spec.Replicas == nil {
-		return 1
-	}
-	return *d.Spec.Replicas
-}
-
-// progress is the check `kubectl rollout status` makes.
-func progress(d *appsv1.Deployment) (done bool, note string) {
-	s := d.Status
-	wanted := wantedReplicas(d)
-	switch {
-	case s.ObservedGeneration < d.Generation:
-		return false, "waiting for the cluster to pick up the change"
-	case s.UpdatedReplicas < wanted:
-		return false, fmt.Sprintf("%d of %d new replicas started", s.UpdatedReplicas, wanted)
-	case s.Replicas > s.UpdatedReplicas:
-		return false, fmt.Sprintf("%d old replicas still running", s.Replicas-s.UpdatedReplicas)
-	case s.AvailableReplicas < s.UpdatedReplicas:
-		return false, fmt.Sprintf("%d of %d replicas available", s.AvailableReplicas, s.UpdatedReplicas)
-	case wanted == 0:
-		return true, "stopped"
-	}
-	return true, fmt.Sprintf("%d of %d replicas available", s.AvailableReplicas, wanted)
-}
 
 func (t *Target) pods(ctx context.Context, d *appsv1.Deployment) ([]corev1.Pod, error) {
 	return list[corev1.Pod](ctx, t, pods, metav1.ListOptions{LabelSelector: metav1.FormatLabelSelector(d.Spec.Selector)})
 }
 
-type trouble struct {
-	text    string // the cluster's own words, with the pod's name
-	failing bool   // a container cannot run
-	final   bool   // and trying again cannot help
-}
-
-// diagnose says what keeps a pod from becoming ready, or returns an empty text if it is merely starting.
-func diagnose(p *corev1.Pod) trouble {
-	say := func(reason, message string) string {
-		return strings.TrimSuffix(fmt.Sprintf("pod %s: %s: %s", p.Name, reason, message), ": ")
-	}
-	for _, c := range slices.Concat(p.Status.InitContainerStatuses, p.Status.ContainerStatuses) {
-		w := c.State.Waiting
-		if w != nil && w.Reason == "CrashLoopBackOff" {
-			text := say(w.Reason, w.Message)
-			if last := c.LastTerminationState.Terminated; last != nil {
-				text = say(w.Reason, fmt.Sprintf("the container exited with code %d (%s), restarts: %d", last.ExitCode, last.Reason, c.RestartCount))
-			}
-			return trouble{text: text, failing: c.RestartCount > 0}
-		}
-		if w != nil && w.Reason != "" && w.Reason != "ContainerCreating" && w.Reason != "PodInitializing" {
-			return trouble{text: say(w.Reason, w.Message), failing: true, final: w.Reason == "InvalidImageName" || w.Reason == "ErrImageNeverPull"}
-		}
-	}
-	// An init container is meant to finish, the others are not, not even with code 0.
-	for i, c := range slices.Concat(p.Status.ContainerStatuses, p.Status.InitContainerStatuses) {
-		if term := c.State.Terminated; term != nil && (term.ExitCode != 0 || i < len(p.Status.ContainerStatuses)) {
-			// The first crash is often an app that started before its database, so one alone is no failure.
-			return trouble{text: say(term.Reason, fmt.Sprintf("the container exited with code %d, restarts: %d", term.ExitCode, c.RestartCount)), failing: c.RestartCount > 0}
-		}
-	}
-	for _, c := range p.Status.Conditions {
-		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse {
-			// An autoscaler may be adding a node, so this alone never fails a release.
-			return trouble{text: fmt.Sprintf("pod %s: %s: %s", p.Name, c.Reason, c.Message)}
-		}
-	}
-	return trouble{}
-}
-
-func ready(p *corev1.Pod) bool {
-	return slices.ContainsFunc(p.Status.Conditions, func(c corev1.PodCondition) bool {
-		return c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue
-	})
-}
-
 func notReady(all []corev1.Pod, release string) *corev1.Pod {
 	for i := range all {
-		if all[i].Annotations[releaseAnnotation] == release && !ready(&all[i]) {
+		if all[i].Annotations[releaseAnnotation] == release && !kube.Ready(&all[i]) {
 			return &all[i]
 		}
 	}
@@ -167,7 +86,7 @@ func (t *Target) status(ctx context.Context, app string) (deployer.Status, error
 		Release: d.Spec.Template.Annotations[releaseAnnotation],
 		Image:   shownContainer(d.Spec.Template, app).Image,
 		Ready:   int(d.Status.ReadyReplicas),
-		Wanted:  int(wantedReplicas(&d)),
+		Wanted:  int(kube.WantedReplicas(&d)),
 	}
 	if i := slices.IndexFunc(history, func(e entry) bool { return e.Current }); i >= 0 {
 		s.Release = history[i].ID
@@ -188,16 +107,16 @@ func (t *Target) status(ctx context.Context, app string) (deployer.Status, error
 		if p.DeletionTimestamp != nil {
 			continue
 		}
-		tr := diagnose(p)
-		if tr.text == "" && p.Status.Phase == corev1.PodRunning && !ready(p) {
+		tr := kube.Diagnose(p)
+		if tr.Text == "" && p.Status.Phase == corev1.PodRunning && !kube.Ready(p) {
 			// Running but not ready is normal for a moment. An event says when a check actually failed.
 			if w := t.lastWarning(ctx, p); w != "" {
-				tr.text = "pod " + p.Name + ": " + w
+				tr.Text = "pod " + p.Name + ": " + w
 			}
 		}
-		if tr.text != "" {
-			s.Problems = append(s.Problems, tr.text)
-			failing = failing || tr.failing
+		if tr.Text != "" {
+			s.Problems = append(s.Problems, tr.Text)
+			failing = failing || tr.Failing
 		}
 	}
 	for _, c := range d.Status.Conditions {
@@ -219,7 +138,7 @@ func (t *Target) status(ctx context.Context, app string) (deployer.Status, error
 		}
 		s.Problems[i] = red.String(text)
 	}
-	done, _ := progress(&d)
+	done, _ := kube.Progress(&d)
 	switch {
 	case done && s.Wanted == 0:
 		s.State = deployer.Idle
@@ -233,9 +152,9 @@ func (t *Target) status(ctx context.Context, app string) (deployer.Status, error
 	return s, nil
 }
 
-// shownContainer is mainContainer for reading only: like kubectl, it falls back to the first container.
+// shownContainer is kube.MainContainer for reading only: like kubectl, it falls back to the first container.
 func shownContainer(t corev1.PodTemplateSpec, app string) corev1.Container {
-	i, _ := mainContainer(t, app)
+	i, _ := kube.MainContainer(t, app)
 	return t.Spec.Containers[i]
 }
 
@@ -268,7 +187,7 @@ func (t *Target) secretsOf(ctx context.Context, have []corev1.Secret, specs ...c
 		seen[s.Name] = true
 	}
 	for _, p := range specs {
-		for _, name := range secretNames(p) {
+		for _, name := range kube.SecretNames(p) {
 			if seen[name] {
 				continue
 			}
@@ -290,46 +209,9 @@ func (t *Target) secretsOf(ctx context.Context, have []corev1.Secret, specs ...c
 	return known, nil
 }
 
-func secretNames(p corev1.PodSpec) []string {
-	var out []string
-	for _, c := range slices.Concat(p.InitContainers, p.Containers) {
-		for _, e := range c.Env {
-			if ref := secretRef(e); ref != nil {
-				out = append(out, ref.Name)
-			}
-		}
-		for _, f := range c.EnvFrom {
-			if f.SecretRef != nil {
-				out = append(out, f.SecretRef.Name)
-			}
-		}
-	}
-	for _, v := range p.Volumes {
-		if v.Secret != nil {
-			out = append(out, v.Secret.SecretName)
-		}
-		if v.Projected != nil {
-			for _, from := range v.Projected.Sources {
-				if from.Secret != nil {
-					out = append(out, from.Secret.Name)
-				}
-			}
-		}
-	}
-	return out
-}
-
 func (t *Target) replicaSets(ctx context.Context, d *appsv1.Deployment) ([]appsv1.ReplicaSet, error) {
 	all, err := list[appsv1.ReplicaSet](ctx, t, replicaSets, metav1.ListOptions{LabelSelector: metav1.FormatLabelSelector(d.Spec.Selector)})
 	return slices.DeleteFunc(all, func(rs appsv1.ReplicaSet) bool { return !metav1.IsControlledBy(&rs, d) }), err
-}
-
-// sameTemplate compares pod templates the way the Deployment controller does.
-func sameTemplate(a, b corev1.PodTemplateSpec) bool {
-	a, b = *a.DeepCopy(), *b.DeepCopy()
-	delete(a.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
-	delete(b.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
-	return equality.Semantic.DeepEqual(a, b)
 }
 
 // entry is one ReplicaSet seen as a release.
@@ -356,8 +238,8 @@ func (t *Target) history(ctx context.Context, deployment *unstructured.Unstructu
 	slices.SortStableFunc(sets, func(a, b appsv1.ReplicaSet) int {
 		return cmp.Or(a.CreationTimestamp.Compare(b.CreationTimestamp.Time), cmp.Compare(revision(a), revision(b)))
 	})
-	complete, _ := progress(&d)
-	running := complete && wantedReplicas(&d) > 0
+	complete, _ := kube.Progress(&d)
+	running := complete && kube.WantedReplicas(&d) > 0
 	by := controller(deployment)
 	seen := map[string]bool{}
 	out := make([]entry, 0, len(sets))
@@ -366,9 +248,9 @@ func (t *Target) history(ctx context.Context, deployment *unstructured.Unstructu
 		e := entry{record: parseRecord(&rs)}
 		e.Image = shownContainer(rs.Spec.Template, d.Name).Image
 		e.Time = rs.CreationTimestamp.Time
-		e.Current = sameTemplate(rs.Spec.Template, d.Spec.Template)
+		e.Current = kube.SameTemplate(rs.Spec.Template, d.Spec.Template)
 		e.Healthy = rs.Annotations[healthyAnnotation] != "" || e.Current && running
-		sent, _ := containerOf(e.record, rs.Spec.Template.Annotations[containerAnnotation])["image"].(string)
+		sent, _ := containerOf(e.record, rs.Spec.Template.Annotations[kube.ContainerAnnotation])["image"].(string)
 		switch {
 		case by != "":
 			e.NoRollback = "it is managed by " + by
@@ -391,7 +273,7 @@ func (t *Target) history(ctx context.Context, deployment *unstructured.Unstructu
 }
 
 func missingSecrets(record map[string]any, app string, data map[string][]byte) string {
-	container, _, _ := unstructured.NestedString(record, "metadata", "annotations", containerAnnotation)
+	container, _, _ := unstructured.NestedString(record, "metadata", "annotations", kube.ContainerAnnotation)
 	var missing []string
 	for _, e := range elements(containerOf(record, container)["env"]) {
 		name, _ := e["name"].(string)

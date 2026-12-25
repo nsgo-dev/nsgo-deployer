@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nsgo-dev/nsgo-deployer"
@@ -104,6 +105,10 @@ func (v *view) phase(r *review, p phase) []core.Node {
 			done = v.msgs.Destroyed()
 		}
 		result = v.banner(good, done, "")
+	case p == pending:
+		// Apply puts the changes it made around the reason. The steps show them.
+		reason := strings.TrimSuffix(v.m.errorText(errors.Unwrap(r.err)), ": "+deployer.ErrPending.Error())
+		result = v.banner(caution, v.msgs.Pending(), reason)
 	case p == stopped:
 		detail := v.msgs.StoppedDetail()
 		// Anything but the plain cancellation can matter, such as a server that did not confirm the stop.
@@ -131,7 +136,7 @@ func (v *view) busy(what string) core.Node {
 // actions is what the user can do in p besides leaving. The trailing edge is kept for the button that changes the platform, so that one never appears under a pointer on its way to Cancel, and pressing it twice does not stop what it started.
 func (v *view) actions(r *review, p phase) []core.Node {
 	switch p {
-	case planFailed, stopped, failed:
+	case planFailed, pending, stopped, failed:
 		again := v.msgs.PlanAgain()
 		if p == planFailed {
 			again = v.msgs.TryAgain()
@@ -147,8 +152,8 @@ func (v *view) actions(r *review, p phase) []core.Node {
 func (v *view) confirm(r *review) []core.Node {
 	gap := core.View{Style: core.Style{FlexGrow: 1}}
 	if r.made.Empty() {
-		// Applying an empty plan changes nothing and waits, which is how to follow a rollout someone else started, or one this app stopped waiting for.
-		return []core.Node{gap, core.Show{When: func() bool { s, _ := v.m.State(); return s == deployer.Updating }, Then: func(*core.Scope) core.Node {
+		// Applying an empty plan changes nothing and waits, which is how to follow a rollout someone else started, one this app stopped waiting for, or one that has not begun.
+		return []core.Node{gap, core.Show{When: func() bool { s, _ := v.m.State(); return s == deployer.Updating || r.notRunning() }, Then: func(*core.Scope) core.Node {
 			return ui.Button{Text: v.msgs.WaitHealthy(), OnPress: r.apply, TestID: "apply"}
 		}}}
 	}
@@ -168,13 +173,15 @@ func (v *view) plan(r *review) []core.Node {
 	var out []core.Node
 	warnings := r.made.Warnings
 	if r.kind == Rollback && !r.release.Healthy {
-		warnings = append([]string{v.msgs.NeverHealthy()}, warnings...)
+		warnings = append([]string{v.msgs.HealthUnknown()}, warnings...)
 	}
 	if len(warnings) > 0 {
 		out = append(out, v.banner(caution, v.msgs.Warnings(), v.joined(warnings)))
 	}
 	if r.made.Empty() {
-		return append(out, v.banner(good, v.msgs.UpToDate(), ""))
+		return append(out, core.Show{When: r.notRunning,
+			Then: func(*core.Scope) core.Node { return v.banner(caution, v.msgs.NotRunning(), "") },
+			Else: func(*core.Scope) core.Node { return v.banner(good, v.msgs.UpToDate(), "") }})
 	}
 	var changes []core.Node
 	for i, c := range r.made.Changes {

@@ -12,26 +12,28 @@ import (
 
 // Plan is a set of changes nobody has made yet. It holds secret values, so it lives in memory only, and it can be applied once.
 type Plan struct {
-	Changes  []Change // empty: already up to date
+	Changes  []Change // empty: nothing to change
 	Warnings []string
+	// NotRunning says that nothing is left to change and yet the release does not run: it was changed before, where another program picks it up. Only a target that knows this sets it.
+	NotRunning bool
 
 	run  func(ctx context.Context, emit func(Event)) error
 	used atomic.Bool
 }
 
-// NewPlan is for Target implementations. run makes the changes in order, emits an Event with Done set after each one, and then waits until the app is healthy. If it takes a change back because the deploy failed, it emits an Event with Undone set.
+// NewPlan is for Target implementations. run makes the changes in order, emits an Event with Done set after each one, and then waits until the app is healthy, or returns an error that wraps [ErrPending] when the change waits for something else first. If it takes a change back because the deploy failed, it emits an Event with Undone set. An error that is context.Canceled is taken to mean only that ctx was cancelled, and its text may not be shown; one with something to say must not be it.
 func NewPlan(changes []Change, warnings []string, run func(ctx context.Context, emit func(Event)) error) *Plan {
 	return &Plan{Changes: changes, Warnings: warnings, run: run}
 }
 
-// Empty reports whether the platform already matches.
+// Empty reports whether there is nothing to change.
 func (p *Plan) Empty() bool { return len(p.Changes) == 0 }
 
 // Apply makes the changes and waits for the release to be healthy. With an empty plan it only waits. emit may be nil; it is never called concurrently.
 //
-// Cancelling ctx stops Apply where it is and undoes nothing. On Kubernetes and Railway a rollout that the platform has already started goes on by itself. On Fly.io and on a Docker server each step is made from here, so the rest is not made: the other Machines keep the old release, and the traffic is not switched to the new containers. In every case, plan and apply again to complete the deploy and to wait for it. That plan may have changes.
+// Cancelling ctx stops Apply where it is and undoes nothing. On Kubernetes and Railway a rollout that the platform has already started goes on by itself. On Fly.io and on a Docker server each step is made from here, so the rest is not made: the other Machines keep the old release, and the traffic is not switched to the new containers. With Argo CD a commit that was pushed stays, and Argo CD deploys it by itself. In every case, plan and apply again to complete the deploy and to wait for it. That plan may have changes.
 //
-// If anything fails, the error is an [*ApplyError] listing the changes that were made and not undone.
+// If anything fails, the error is an [*ApplyError] listing the changes that were made and not undone. One that is [ErrPending] is no failure: the changes are made and wait for something else before they run.
 func (p *Plan) Apply(ctx context.Context, emit func(Event)) error {
 	if !p.used.CompareAndSwap(false, true) {
 		return ErrPlanUsed

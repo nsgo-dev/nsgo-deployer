@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
 
@@ -194,4 +196,46 @@ func (a *app) applying(projects ...*project) bool {
 		}
 	}
 	return false
+}
+
+// quitTime is how long quitting waits for the plans to stop. After a cancelled push, git asks the server for up to ten seconds whether it arrived.
+const quitTime = 15 * time.Second
+
+// stop cancels every plan being made or applied, and returns what closes once each has ended.
+func (a *app) stop() (ended []<-chan struct{}) {
+	a.cx.Untrack(func() {
+		for _, p := range a.projects.Get() {
+			for _, s := range p.state.Get().sessions {
+				if m := s.model(); m != nil {
+					c := m.Stop()
+					select {
+					case <-c: // nothing to wait for
+					default:
+						ended = append(ended, c)
+					}
+				}
+			}
+		}
+	})
+	return ended
+}
+
+func waitFor(ctx context.Context, ended []<-chan struct{}) {
+	for _, c := range ended {
+		select {
+		case <-c:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// quitAfter agrees to a quit once the plans that were stopped have ended, so that no program of theirs goes on and none of their files stay.
+func quitAfter(ended []<-chan struct{}, answer func(quit bool)) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), quitTime)
+		defer cancel()
+		waitFor(ctx, ended)
+		answer(true)
+	}()
 }

@@ -23,6 +23,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/internal/diff"
+	"github.com/nsgo-dev/nsgo-deployer/internal/kube"
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
 
@@ -79,7 +80,7 @@ func (t *Target) read(ctx context.Context, app string, needService, adopt bool) 
 	if err := decode(l.deployment, &d); err != nil {
 		return nil, err
 	}
-	i, err := mainContainer(d.Spec.Template, app)
+	i, err := kube.MainContainer(d.Spec.Template, app)
 	if err != nil {
 		return nil, fmt.Errorf("Deployment/%s: %w", app, err)
 	}
@@ -103,7 +104,7 @@ func (t *Target) read(ctx context.Context, app string, needService, adopt bool) 
 
 // inUse returns the one of our Secrets that the pods refer to, or nil.
 func inUse(p corev1.PodSpec, own []corev1.Secret) *corev1.Secret {
-	for _, name := range secretNames(p) {
+	for _, name := range kube.SecretNames(p) {
 		if i := slices.IndexFunc(own, func(s corev1.Secret) bool { return s.Name == name }); i >= 0 {
 			return &own[i]
 		}
@@ -187,19 +188,6 @@ func (l *live) mixed(w *want) []string {
 		out = append(out, e.Name)
 	}
 	return out
-}
-
-// mainContainer finds the app's container: the one the template names, the one called like the app, or the only one.
-func mainContainer(t corev1.PodTemplateSpec, app string) (int, error) {
-	for _, name := range []string{t.Annotations[containerAnnotation], app} {
-		if i := slices.IndexFunc(t.Spec.Containers, func(c corev1.Container) bool { return c.Name == name }); i >= 0 {
-			return i, nil
-		}
-	}
-	if len(t.Spec.Containers) == 1 {
-		return 0, nil
-	}
-	return 0, fmt.Errorf("cannot tell which of its %d containers runs the app; name it in the pod template annotation %s", len(t.Spec.Containers), containerAnnotation)
 }
 
 func parseRecord(o metav1.Object) map[string]any {
@@ -372,7 +360,7 @@ func (t *Target) PlanRollback(ctx context.Context, app, release string) (*deploy
 		w.secret = l.current.Name
 	}
 	template := history[i].record
-	container, _, _ := unstructured.NestedString(template, "metadata", "annotations", containerAnnotation)
+	container, _, _ := unstructured.NestedString(template, "metadata", "annotations", kube.ContainerAnnotation)
 	c := containerOf(template, container)
 	// Today's secrets replace the old references. They also win over a plain variable of the same name, because its old value may be the reason it became a secret.
 	var env []any
@@ -467,7 +455,7 @@ func (t *Target) template(app deployer.App, l *live, env []any) map[string]any {
 		labels[k] = v
 	}
 	return map[string]any{
-		"metadata": map[string]any{"labels": labels, "annotations": map[string]any{containerAnnotation: l.container}},
+		"metadata": map[string]any{"labels": labels, "annotations": map[string]any{kube.ContainerAnnotation: l.container}},
 		"spec":     spec,
 	}
 }
@@ -632,7 +620,7 @@ func applyPatch(doc map[string]any, patch []byte, container string) (map[string]
 		{"apiVersion"}, {"kind"}, {"metadata", "name"}, {"metadata", "namespace"},
 		{"metadata", "labels", appLabel}, {"metadata", "labels", managedByLabel},
 		{"spec", "replicas"}, {"spec", "selector"},
-		{"spec", "template", "metadata", "annotations", containerAnnotation},
+		{"spec", "template", "metadata", "annotations", kube.ContainerAnnotation},
 	} {
 		errs = append(errs, check(strings.Join(p, "."), at(doc, p...), at(out, p...)))
 	}

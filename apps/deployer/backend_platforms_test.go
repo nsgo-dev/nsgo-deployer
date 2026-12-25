@@ -20,6 +20,12 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/platform/argocd"
+	"github.com/nsgo-dev/nsgo-deployer/platform/dockerhost"
+	"github.com/nsgo-dev/nsgo-deployer/platform/fly"
+	"github.com/nsgo-dev/nsgo-deployer/platform/k8s"
+	"github.com/nsgo-dev/nsgo-deployer/platform/railway"
+	projectfile "github.com/nsgo-dev/nsgo-deployer/project"
 	"github.com/nsgo-dev/nsgo/core"
 )
 
@@ -61,6 +67,7 @@ targets:
   sly: {fly: {org: "acme/../railway/account", region: nrt}}
   train: {railway: {project: p1, environment: production, registryUser: acme}}
   cluster: {k8s: {context: staging}}
+  git: {argocd: {repository: "git@github.com:acme/deploy.git"}}
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -71,6 +78,7 @@ targets:
 		"sly":     {"login/fly", "tool/fly", "fly/acme%2F..%2Frailway%2Faccount", "API_KEY"},
 		"train":   {"login/railway", "tool/railway", "railway/project/p1/production", "railway/account", "railway/registry/ghcr.io/acme", "API_KEY"},
 		"cluster": {"kubeconfig", "API_KEY"},
+		"git":     {"kubeconfig"}, // its secrets are part of the manifests in Git
 	}
 	for _, target := range targets {
 		if got := accounts(target.Needs); !slices.Equal(got, want[target.Name]) {
@@ -217,27 +225,35 @@ users:
 `), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	file := written(t, "app: {name: web, image: ghcr.io/acme/web:v1}\ntargets:\n  helped: {k8s: {context: helped}}\n  plain: {k8s: {}}\n")
+	file := written(t, "app: {name: web, image: ghcr.io/acme/web:v1}\ntargets:\n  helped: {k8s: {context: helped}}\n  plain: {k8s: {}}\n  helpedgit: {argocd: {repository: 'https://github.com/acme/deploy', context: helped}}\n  plaingit: {argocd: {repository: 'https://github.com/acme/deploy'}}\n")
 	targets, err := loadTargets(file)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if targets[0].Name != "helped" || targets[1].Name != "plain" {
+	if len(targets) != 4 {
 		t.Fatalf("got %+v", targets)
 	}
-	with := connection{Destination: resolved(t, file, "helped", kubeconfig), Kubeconfig: kubeconfig}
-	_, _, err = openTarget(t.Context(), file, "helped", with)
-	var ask *helperQuestion
-	if !errors.As(err, &ask) || ask.Kubeconfig != kubeconfig || ask.Command != "/opt/bin/aws" || !slices.Equal(ask.Args, []string{"eks", "get-token"}) || !slices.Equal(ask.Env, []string{"AWS_PROFILE=staging"}) {
-		t.Fatalf("got %v (%+v), want a question about the program", err, ask)
+	for _, name := range []string{"helped", "helpedgit"} {
+		with := connection{Destination: resolved(t, file, name, kubeconfig), Kubeconfig: kubeconfig}
+		_, _, err = openTarget(t.Context(), file, name, with)
+		var ask *helperQuestion
+		if !errors.As(err, &ask) || ask.Destination != with.Destination || ask.Kubeconfig != kubeconfig || ask.Command != "/opt/bin/aws" || !slices.Equal(ask.Args, []string{"eks", "get-token"}) || !slices.Equal(ask.Env, []string{"AWS_PROFILE=staging"}) {
+			t.Fatalf("%s: got %v (%+v), want a question about the program", name, err, ask)
+		}
+		with.Helpers = map[string]bool{ask.digest(): true}
+		if _, _, err := openTarget(t.Context(), file, name, with); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
-	with.Helpers = map[string]bool{ask.digest(): true}
-	if _, _, err := openTarget(t.Context(), file, "helped", with); err != nil {
-		t.Error(err)
+	for _, name := range []string{"plain", "plaingit"} {
+		with := connection{Destination: resolved(t, file, name, kubeconfig), Kubeconfig: kubeconfig}
+		if _, _, err := openTarget(t.Context(), file, name, with); err != nil {
+			t.Errorf("%s, a context without a program: %v", name, err)
+		}
 	}
-	with.Helpers, with.Destination = nil, resolved(t, file, "plain", kubeconfig)
-	if _, _, err := openTarget(t.Context(), file, "plain", with); err != nil {
-		t.Error("a context without a program:", err)
+	const to = "Argo CD application argocd/web, Kubernetes context plain at https://192.0.2.1, repository github.com/acme/deploy"
+	if got := resolved(t, file, "plaingit", kubeconfig); got != to {
+		t.Errorf("it deploys to %q, want %q", got, to)
 	}
 }
 
@@ -383,6 +399,7 @@ func TestCreatesFilesThatLoad(t *testing.T) {
 		platformKubernetes: {"context": "staging"},
 		platformRailway:    {"project": "p1", "environment": "production"},
 		platformDocker:     {"host": "192.0.2.10", "user": "deploy", "domain": "app.example.com"},
+		platformArgoCD:     {"repository": "git@github.com:acme/deploy.git", "application": "shop-prod", "deployment": "storefront", "context": "staging"},
 	} {
 		file := filepath.Join(t.TempDir(), fileName)
 		p := newProject{Target: "production", Platform: platform, App: deployer.App{Name: "web", Image: "ghcr.io/acme/web:v1", Port: 8080, HealthPath: "/healthz"}, Settings: settings}
@@ -402,8 +419,30 @@ func TestCreatesFilesThatLoad(t *testing.T) {
 	if err := createProject(file, newProject{Target: "production", Platform: platformFly, App: deployer.App{Name: "Not A Name", Image: "x"}}); err == nil {
 		t.Error("an invalid project was written")
 	}
+	p := newProject{Target: "production", Platform: platformArgoCD, App: deployer.App{Name: "web", Image: "x"}, Settings: map[string]string{"repository": "https://" + marker + "@github.com/acme/deploy"}}
+	if err := createProject(file, p); err == nil || strings.Contains(err.Error(), marker) {
+		t.Errorf("a token in the repository's address: %v", err)
+	}
 	if _, err := os.Stat(file); !errors.Is(err, fs.ErrNotExist) {
 		t.Error("an invalid project left a file")
+	}
+}
+
+// TestWritesArgoCDSettings reads back what the form collected.
+func TestWritesArgoCDSettings(t *testing.T) {
+	t.Parallel()
+	file := filepath.Join(t.TempDir(), fileName)
+	want := argocd.Config{Repository: "git@github.com:acme/deploy.git", Application: "shop-prod", Deployment: "storefront", Context: "staging"}
+	p := newProject{Target: "production", Platform: platformArgoCD, App: deployer.App{Name: "web", Image: "ghcr.io/acme/web:v1"}, Settings: map[string]string{"repository": want.Repository, "application": want.Application, "deployment": want.Deployment, "context": want.Context}}
+	if err := createProject(file, p); err != nil {
+		t.Fatal(err)
+	}
+	f, err := projectfile.Load(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.Targets["production"].ArgoCD; got == nil || *got != want {
+		t.Errorf("wrote %+v, want %+v", got, want)
 	}
 }
 
@@ -448,5 +487,19 @@ func TestSignInOnTheRealPlatforms(t *testing.T) {
 	}
 	if err := errors.Join(try("fly", flyTool), try("rail", railwayTool)); err != nil {
 		t.Errorf("with the tools signed in: %v", err)
+	}
+}
+
+// TestOnlyDockerIsDocker keeps a target of another platform from being shown and asked about as a Docker server.
+func TestOnlyDockerIsDocker(t *testing.T) {
+	t.Parallel()
+	f := &projectfile.File{}
+	for title, target := range map[string]projectfile.Target{
+		"Kubernetes": {K8s: &k8s.Config{}}, "Fly": {Fly: &fly.Config{}}, "Railway": {Railway: &railway.Config{}}, "Docker": {DockerHost: &dockerhost.Config{Host: "server.test", User: "deploy"}}, "Argo CD": {ArgoCD: &argocd.Config{}}, "": {},
+	} {
+		asks := slices.ContainsFunc(needs(f, target), func(n need) bool { return n.Kind == needKeyFile })
+		if got := platformTitle(target); got != title || asks != (title == "Docker") {
+			t.Errorf("%q: titled %q, asks for an SSH key: %v", title, got, asks)
+		}
 	}
 }

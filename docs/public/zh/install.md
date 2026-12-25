@@ -16,7 +16,7 @@ nsgo-deploy version
 
 Go 会把程序放在 `$(go env GOPATH)/bin`，这个目录要在 `PATH` 里。发布版本之前，`@latest` 就是 main 分支的最新提交。
 
-这个工具不需要 `kubectl`、`docker` 或 `ssh`。
+这个工具不需要 `kubectl`、`docker` 或 `ssh`。只有 [Argo CD](argo-cd.md#登录) 的目标需要别的程序：`git` 2.29 或更新版本；如果通过 SSH 访问仓库，还需要 `ssh`。
 
 ## 桌面应用
 
