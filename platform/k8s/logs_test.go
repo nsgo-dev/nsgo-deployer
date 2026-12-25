@@ -122,6 +122,18 @@ func TestLogs(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 
+	// The cluster takes whole seconds, so it also returns the line from earlier in the same one.
+	got = nil
+	for l, err := range target.Logs(t.Context(), "web", deployer.LogOptions{Since: time.Date(2026, 1, 1, 0, 0, 3, 550_000_000, time.UTC)}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, l.Instance+": "+l.Text)
+	}
+	if !slices.Equal(got, []string{"b: b2 no newline"}) {
+		t.Errorf("since the middle of a second there are %q", got)
+	}
+
 	// Following ends when the caller stops reading, although the logs stay open.
 	seen := map[string]bool{}
 	for l, err := range target.Logs(t.Context(), "web", deployer.LogOptions{Follow: true}) {

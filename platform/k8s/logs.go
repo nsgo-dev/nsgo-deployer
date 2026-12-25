@@ -201,12 +201,19 @@ func (t *Target) recorded(ctx context.Context, m *logMask, d *appsv1.Deployment,
 		}
 	}()
 	advance := func(s *source) (bool, error) {
-		var err error
-		s.line, err = s.next()
-		if err == io.EOF {
-			return false, nil
+		for {
+			line, err := s.next()
+			if err == io.EOF {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			// sinceTime counts whole seconds, so lines from before since can come first.
+			if s.line = line; line.Time.IsZero() || !line.Time.Before(since) {
+				return true, nil
+			}
 		}
-		return err == nil, err
 	}
 	for i := range all {
 		if !m.covers(&all[i]) {
