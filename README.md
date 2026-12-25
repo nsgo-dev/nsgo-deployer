@@ -31,6 +31,8 @@ A rollback never brings back an old secret value: it uses today's. Removing an a
 
 ## Command line
 
+Download it from the [latest release](https://github.com/nsgo-dev/nsgo-deployer/releases/latest), or with Go:
+
 ```sh
 go install github.com/nsgo-dev/nsgo-deployer/cmd/nsgo-deploy@latest
 ```
@@ -65,7 +67,7 @@ nsgo-deploy logs production -follow
 nsgo-deploy rollback production  # to the healthy release before this one, or name one
 ```
 
-`status`, `releases`, `destroy` and `targets` are the other commands. In CI, where nobody can answer, `apply` needs `-yes`, and `-image` deploys the image that was just built. [Every setting of the file](docs/project-file.md) is listed separately.
+`status`, `releases`, `destroy`, `targets` and `version` are the other commands. In CI, where nobody can answer, `apply` needs `-yes`, and `-image` deploys the image that was just built. [Every setting of the file](docs/project-file.md) is listed separately.
 
 ### Signing in
 
@@ -82,7 +84,9 @@ A private image needs [a registry login](docs/project-file.md#private-images).
 
 ## Desktop app
 
-For macOS, Windows and Linux, in English and Simplified Chinese.
+For macOS, Windows and Linux, in English and Simplified Chinese. The [latest release](https://github.com/nsgo-dev/nsgo-deployer/releases/latest) has a disk image, a Windows setup, and an AppImage, Debian and Arch packages. The Windows setup is not signed yet, so SmartScreen warns about it.
+
+To run it from source:
 
 ```sh
 git clone https://github.com/nsgo-dev/nsgo-deployer

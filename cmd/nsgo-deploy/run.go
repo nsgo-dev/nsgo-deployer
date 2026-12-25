@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"time"
@@ -27,9 +28,24 @@ Commands:
   logs       print logs; -follow keeps going
   destroy    remove everything this tool created for the app
   targets    list the targets in the project file
+  version    print the version of this tool
 
 Flags:
 `
+
+// version is set by a release build.
+var version string
+
+// versionOf is the release, or for a copy made by go install the module's version.
+func versionOf() string {
+	if version != "" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
+		return info.Main.Version
+	}
+	return "(unknown)"
+}
 
 // errUsage asks main for exit code 2. The message is already printed.
 var errUsage = errors.New("usage")
@@ -86,6 +102,10 @@ func (c command) run(ctx context.Context, args []string) error {
 	}
 	if slices.Contains([]string{"help", "-h", "-help", "--help"}, verb) {
 		flags.Usage()
+		return nil
+	}
+	if slices.Contains([]string{"version", "-version", "--version"}, verb) {
+		c.println("nsgo-deploy", versionOf())
 		return nil
 	}
 	want := 1

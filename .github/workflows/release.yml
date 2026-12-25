@@ -1,0 +1,192 @@
+name: Release
+
+# Builds the app and the command line tool for every system. A pushed tag publishes them; a run started by hand signs them too but publishes nothing; a pull request that touches the packaging only builds.
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - apps/deployer/nsgo.yaml
+      - apps/deployer/assets/**
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  GOFLAGS: -trimpath
+  SIGN: ${{ github.event_name != 'pull_request' }}
+  SIGNING_IDENTITY: "Developer ID Application: YLDM Co., Ltd. (LXCL4Z68GU)"
+
+jobs:
+  macos:
+    name: macOS
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Read the version
+        run: .github/scripts/version.sh >> "$GITHUB_ENV"
+      - name: Import the certificate and the notary key
+        if: env.SIGN == 'true'
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.APPSTORE_API_KEY_P8 }}
+        run: |
+          : "${CERTIFICATE:?}" "${CERTIFICATE_PASSWORD:?}" "${NOTARY_KEY:?}"
+          umask 077
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(openssl rand -base64 24)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf '%s' "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | xargs)
+          security find-identity -v -p codesigning "$keychain" | grep -F "\"$SIGNING_IDENTITY\"" >/dev/null
+          printf '%s' "$NOTARY_KEY" | base64 --decode > "$RUNNER_TEMP/notary-key.p8"
+      - name: Build the app
+        env:
+          NSGO_NOTARY_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
+          NSGO_NOTARY_ISSUER: ${{ secrets.APPSTORE_API_ISSUER_ID }}
+        run: |
+          sign=()
+          if [ "$SIGN" = true ]; then
+            export NSGO_NOTARY_KEY="$RUNNER_TEMP/notary-key.p8"
+            sign=(-sign "$SIGNING_IDENTITY")
+          else
+            unset NSGO_NOTARY_KEY_ID NSGO_NOTARY_ISSUER
+          fi
+          mkdir -p "$RUNNER_TEMP/out"
+          (cd apps/deployer && go tool nsgo build -target macos_arm64,macos_x64 -version "$VERSION" ${sign[@]+"${sign[@]}"} -output "$RUNNER_TEMP/packages")
+          cp "$RUNNER_TEMP"/packages/releases/*.dmg "$RUNNER_TEMP/out/"
+      - name: Check the app's signature and notarization
+        if: env.SIGN == 'true'
+        run: |
+          for dmg in "$RUNNER_TEMP"/out/*.dmg; do
+            xcrun stapler validate "$dmg"
+            spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
+          done
+      - name: Build the command line tool
+        env:
+          CGO_ENABLED: "0"
+          NOTARY_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.APPSTORE_API_ISSUER_ID }}
+        run: |
+          for arch in arm64 amd64; do
+            stage="$RUNNER_TEMP/cli-$arch"
+            GOOS=darwin GOARCH=$arch go build -ldflags "-s -w -X main.version=v$VERSION" -o "$stage/nsgo-deploy" ./cmd/nsgo-deploy
+            if [ "$SIGN" = true ]; then
+              codesign --force --options runtime --timestamp --identifier dev.nsgo.deployer.cli --sign "$SIGNING_IDENTITY" "$stage/nsgo-deploy"
+              codesign --verify --strict --verbose=2 "$stage/nsgo-deploy"
+              ditto -c -k "$stage/nsgo-deploy" "$RUNNER_TEMP/notarize.zip"
+              xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" --key "$RUNNER_TEMP/notary-key.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --wait
+              rm "$RUNNER_TEMP/notarize.zip"
+            fi
+            cp LICENSE README.md "$stage/"
+            tar -C "$stage" -czf "$RUNNER_TEMP/out/nsgo-deploy_darwin_$arch.tar.gz" nsgo-deploy LICENSE README.md
+          done
+          "$RUNNER_TEMP/cli-arm64/nsgo-deploy" version | grep -F "v$VERSION"
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+      - name: Remove the certificate and the notary key
+        if: always() && env.SIGN == 'true'
+        run: |
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary-key.p8"
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+
+  linux-windows:
+    name: Linux and Windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Read the version
+        run: .github/scripts/version.sh >> "$GITHUB_ENV"
+      - name: Build the app
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          (cd apps/deployer && go tool nsgo build -target linux_x64,linux_arm64,windows_x64,windows_arm64 -version "$VERSION" -output "$RUNNER_TEMP/packages")
+          find "$RUNNER_TEMP/packages/releases" -type f \( -name '*.deb' -o -name '*.pkg.tar.gz' -o -name '*.AppImage' -o -name '*.zsync' -o -name '*-setup.exe' \) -exec cp {} "$RUNNER_TEMP/out/" \;
+      - name: Build the command line tool
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          for arch in amd64 arm64; do
+            for os in linux windows; do
+              ext=; if [ $os = windows ]; then ext=.exe; fi
+              stage="$RUNNER_TEMP/cli-$os-$arch"
+              GOOS=$os GOARCH=$arch go build -ldflags "-s -w -X main.version=v$VERSION" -o "$stage/nsgo-deploy$ext" ./cmd/nsgo-deploy
+              cp LICENSE README.md "$stage/"
+              if [ $os = windows ]; then
+                (cd "$stage" && zip -q "$RUNNER_TEMP/out/nsgo-deploy_${os}_$arch.zip" ./*)
+              else
+                tar -C "$stage" -czf "$RUNNER_TEMP/out/nsgo-deploy_${os}_$arch.tar.gz" nsgo-deploy LICENSE README.md
+              fi
+            done
+          done
+          "$RUNNER_TEMP/cli-linux-amd64/nsgo-deploy" version | grep -F "v$VERSION"
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-windows
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: [macos, linux-windows]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download
+        uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Write the checksums
+        working-directory: assets
+        run: sha256sum -- * | tee /tmp/SHA256SUMS.txt && mv /tmp/SHA256SUMS.txt .
+      - name: Attest where the files were built
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-checksums: assets/SHA256SUMS.txt
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes assets/*

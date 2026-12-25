@@ -31,6 +31,8 @@
 
 ## 命令行
 
+从[最新版本](https://github.com/nsgo-dev/nsgo-deployer/releases/latest)下载，或者用 Go 安装：
+
 ```sh
 go install github.com/nsgo-dev/nsgo-deployer/cmd/nsgo-deploy@latest
 ```
@@ -65,7 +67,7 @@ nsgo-deploy logs production -follow
 nsgo-deploy rollback production  # 回到当前版本之前的健康版本，也可以指定版本
 ```
 
-其余命令是 `status`、`releases`、`destroy` 和 `targets`。CI 里没有人确认，`apply` 要加 `-yes`；`-image` 可以指定刚构建好的镜像。文件的全部设置见[单独的说明（英文）](../project-file.md)。
+其余命令是 `status`、`releases`、`destroy`、`targets` 和 `version`。CI 里没有人确认，`apply` 要加 `-yes`；`-image` 可以指定刚构建好的镜像。文件的全部设置见[单独的说明（英文）](../project-file.md)。
 
 ### 登录
 
@@ -82,7 +84,9 @@ nsgo-deploy rollback production  # 回到当前版本之前的健康版本，也
 
 ## 桌面应用
 
-支持 macOS、Windows 和 Linux，界面有英文和简体中文。
+支持 macOS、Windows 和 Linux，界面有英文和简体中文。[最新版本](https://github.com/nsgo-dev/nsgo-deployer/releases/latest)里有磁盘映像、Windows 安装程序，以及 AppImage、Debian 和 Arch 软件包。Windows 安装程序还没有签名，SmartScreen 会弹出警告。
+
+从源码运行：
 
 ```sh
 git clone https://github.com/nsgo-dev/nsgo-deployer
