@@ -33,6 +33,13 @@ func testContext(t *testing.T) context.Context {
 	return ctx
 }
 
+// single is webApp with one replica. The first deploy with more makes two deployments.
+func single() deployer.App {
+	app := webApp()
+	app.Replicas = new(1)
+	return app
+}
+
 func plan(t *testing.T, target *Target, app deployer.App) *deployer.Plan {
 	t.Helper()
 	p, err := target.Plan(testContext(t), app)
@@ -363,15 +370,48 @@ func TestLostAnswer(t *testing.T) {
 		}
 		f.noClaim = false
 		p := plan(t, target, webApp())
+		scale := "update Service/web deploy.replicas: 1 -> 2" // what a first deploy does second
 		if claimed {
-			wantFields(t, p)
+			wantFields(t, p, scale)
 		} else {
 			// Railway created the service and stopped before it recorded the owner. The history shows that it was us.
-			wantFields(t, p, "update Service/web owner:  -> nsgo-deployer.web")
+			wantFields(t, p, scale, "update Service/web owner:  -> nsgo-deployer.web")
 		}
 		apply(t, p)
 		wantEmpty(t, target, webApp())
 	}
+}
+
+// TestLostOwner checks an app whose owner Railway forgot because somebody deployed something else at the same moment, seen in December 2026. It stays ours, but a new service of the same name is not.
+func TestLostOwner(t *testing.T) {
+	t.Parallel()
+	f := newFake(t)
+	target := f.target()
+	app := webApp()
+	deploy(t, target, app)
+	app.Env["MODE"] = "new"
+	deploy(t, target, app)
+	forget := func() { defer f.lock()(); delete(f.envs[prod].partials, "service.web"); f.envs[prod].etag++ }
+	for range 2 { // the second time the newest change set is the one that only claimed the app again
+		forget()
+		if s, err := target.Status(testContext(t), "web"); err != nil || s.State != deployer.Running {
+			t.Errorf("status is %+v, %v", s, err)
+		}
+		p := plan(t, target, app)
+		wantFields(t, p, "update Service/web owner:  -> nsgo-deployer.web")
+		apply(t, p)
+		wantEmpty(t, target, app)
+	}
+	forget()
+	unlock := f.lock()
+	services := f.envs[prod].config["services"].(map[string]any)
+	id, svc := f.find("web")
+	delete(services, id)
+	delete(f.services, id)
+	services["svc-new"], f.services["svc-new"] = svc, "web"
+	unlock()
+	_, err := target.Plan(testContext(t), app)
+	wantError(t, err, deployer.ErrNotOwned)
 }
 
 func TestTokenThatMayNotReadPatches(t *testing.T) {
@@ -395,6 +435,23 @@ func TestRequestThatNeverArrived(t *testing.T) {
 	f.refuse = map[string]string{}
 	deploy(t, target, webApp())
 	wantEmpty(t, target, webApp())
+}
+
+// TestOvertaken is what one of two deploys sees that Railway got at the same moment: an answer that says nothing, and the other one's change only when it is done.
+func TestOvertaken(t *testing.T) {
+	t.Parallel()
+	f := newFake(t)
+	target := f.target()
+	p := plan(t, target, webApp())
+	unlock := f.lock()
+	f.refuse["ApplyChangeSet"] = "Problem processing request"
+	f.before["Guard"] = func(*fakeEnv) { // before the change set
+		f.before["Guard"] = func(*fakeEnv) { // after it
+			f.before["Guard"] = func(env *fakeEnv) { env.etag++ }
+		}
+	}
+	unlock()
+	wantError(t, p.Apply(testContext(t), nil), deployer.ErrStale)
 }
 
 func TestStale(t *testing.T) {
@@ -422,7 +479,7 @@ func TestTwoDeploysAtOnce(t *testing.T) {
 	one, two := plan(t, f.target(), webApp()), plan(t, f.target(), webApp())
 	apply(t, one)
 	wantError(t, two.Apply(testContext(t), nil), deployer.ErrStale)
-	if n := f.count("ApplyChangeSet"); n != 1 {
+	if n := f.count("ApplyChangeSet"); n != 2 { // to create the service and to scale it
 		t.Errorf("%d change sets were sent", n)
 	}
 }
@@ -704,7 +761,7 @@ func TestFailingDeployment(t *testing.T) {
 	f := newFake(t)
 	target := f.target()
 	deploy(t, target, webApp())
-	first := f.envs[prod].deployments[0].id
+	first := f.newest().id
 
 	f.script = []string{"INITIALIZING", "DEPLOYING", "FAILED"}
 	app := webApp()
@@ -741,7 +798,9 @@ func TestNoDeploymentStarts(t *testing.T) {
 	wantError(t, p.Apply(testContext(t), nil), deployer.ErrUnhealthy, "started no deployment")
 	unlock := f.lock()
 	long := time.Now().Add(-time.Hour)
-	f.envs[prod].patches[0]["appliedAt"] = long
+	for _, p := range f.envs[prod].patches {
+		p["appliedAt"] = long
+	}
 	unlock()
 	p = plan(t, target, webApp())
 	wantFields(t, p, "create Deployment/web status: none -> SUCCESS")
@@ -754,7 +813,7 @@ func TestReplacedWhileWaiting(t *testing.T) {
 		f := newFake(t)
 		f.script = []string{"DEPLOYING"}
 		target := f.target()
-		p := plan(t, target, webApp())
+		p := plan(t, target, single())
 		result := make(chan error, 1)
 		go func() { result <- p.Apply(testContext(t), nil) }()
 		eventually(t, "Apply waits", func() bool { return f.count("WatchDeployment") > 0 })
@@ -791,7 +850,7 @@ func TestCancelWhileWaiting(t *testing.T) {
 
 	// Attach again.
 	unlock := f.lock()
-	f.setStatus(f.envs[prod].deployments[0], "SUCCESS")
+	f.setStatus(f.newest(), "SUCCESS")
 	unlock()
 	apply(t, wantEmpty(t, target, webApp()))
 }
@@ -814,7 +873,7 @@ func TestStatus(t *testing.T) {
 		t.Fatalf("status is %+v, %v", s, err)
 	}
 	deploy(t, target, webApp())
-	d := f.envs[prod].deployments[0]
+	d := f.newest()
 	want := deployer.Status{State: deployer.Running, Release: d.id, Image: webApp().Image, Ready: 2, Wanted: 2, URLs: []string{"https://web-production.up.railway.app"}}
 	if s, err := target.Status(testContext(t), "web"); err != nil || asJSON(s) != asJSON(want) {
 		t.Errorf("status is %+v, %v", s, err)
@@ -827,10 +886,14 @@ func TestStatus(t *testing.T) {
 		{"SLEEPING", nil, deployer.Idle},
 		{"REMOVED", nil, deployer.Idle},
 		{"BUILDING", nil, deployer.Updating},
+		{"INITIALIZING", nil, deployer.Updating},
+		{"DEPLOYING", nil, deployer.Updating},
 		{"NEEDS_APPROVAL", nil, deployer.Updating},
 		{"SUCCESS", []fakeInstance{{"RUNNING", "us-west2"}, {"INITIALIZING", "us-west2"}}, deployer.Updating},
 		{"SUCCESS", []fakeInstance{{"RUNNING", "us-west2"}, {"RUNNING", "us-east4"}}, deployer.Updating},
 		{"SUCCESS", []fakeInstance{{"RUNNING", "us-west2"}, {"CRASHED", "us-west2"}}, deployer.Failing},
+		{"SUCCESS", []fakeInstance{{"CRASHED", "us-west2"}, {"CRASHED", "us-west2"}}, deployer.Failing}, // Railway says this for a moment before it says CRASHED
+		{"SUCCESS", []fakeInstance{{"EXITED", "us-west2"}, {"EXITED", "us-west2"}}, deployer.Idle},
 		{"CRASHED", nil, deployer.Failing},
 	} {
 		unlock := f.lock()
@@ -846,9 +909,9 @@ func TestReleasesAndRollback(t *testing.T) {
 	t.Parallel()
 	f := newFake(t)
 	target := f.target()
-	old := webApp()
+	old := single()
 	deploy(t, target, old)
-	app := webApp()
+	app := single()
 	app.Image = "ghcr.io/acme/web:2"
 	app.Env["MODE"] = "new"
 	app.Secrets["API_KEY"] = secret("key-2-MARKER")
@@ -861,7 +924,8 @@ func TestReleasesAndRollback(t *testing.T) {
 	if r := releases[0]; !r.Current || !r.Healthy || r.Image != app.Image || r.NoRollback != "" {
 		t.Errorf("the newest is %+v", r)
 	}
-	if r := releases[1]; r.Current || r.Healthy || r.Image != old.Image {
+	// Railway only says that the older one was removed. That it worked is in our own note.
+	if r := releases[1]; r.Current || !r.Healthy || r.Image != old.Image {
 		t.Errorf("the older is %+v", r)
 	}
 
@@ -896,6 +960,14 @@ func TestReleasesAndRollback(t *testing.T) {
 	}
 	_, err = target.PlanRollback(testContext(t), "web", releases[1].ID)
 	wantError(t, err, deployer.ErrNoRelease, "does not say which image")
+	f.noImage = false
+	// Scaling starts a new deployment of the same image, and there is no way back from that by changing the image.
+	app.Replicas = new(3)
+	deploy(t, target, app)
+	releases, err = target.Releases(testContext(t), "web")
+	if err != nil || !releases[0].Current || releases[0].NoRollback != "" || !strings.Contains(releases[1].NoRollback, "only the image goes back") {
+		t.Errorf("releases are %+v, %v", releases, err)
+	}
 	if s, err := target.Status(testContext(t), "web"); err != nil || s.Image != old.Image {
 		t.Errorf("status is %+v, %v", s, err)
 	}
@@ -1030,7 +1102,7 @@ func TestDomain(t *testing.T) {
 	if p := wantEmpty(t, f.target(), app); !warned(p, "stays public at web-production.up.railway.app") {
 		t.Errorf("no warning in %q", p.Warnings)
 	}
-	if w := f.writes(); !slices.Equal(w, []string{"ApplyChangeSet", "CreateDomain", "ApplyChangeSet", "UpdateDomain"}) {
+	if w := f.writes(); !slices.Equal(w, []string{"ApplyChangeSet", "ApplyChangeSet", "CreateDomain", "ApplyChangeSet", "UpdateDomain"}) {
 		t.Errorf("sent %v", w)
 	}
 }
@@ -1049,7 +1121,7 @@ func TestProjectToken(t *testing.T) {
 	// The fake refuses requests and streams without the right header.
 	eventually(t, "Apply opens a stream", func() bool { return f.count("WatchDeployment") > 0 })
 	unlock := f.lock()
-	f.setStatus(f.envs[prod].deployments[0], "SUCCESS")
+	f.setStatus(f.newest(), "SUCCESS")
 	unlock()
 	if err := <-result; err != nil {
 		t.Fatal(err)
@@ -1089,7 +1161,7 @@ func TestRateLimit(t *testing.T) {
 		t.Errorf("did not wait as long as told: %s", took)
 	}
 	unlock := f.lock()
-	if n := len(f.envs[prod].patches); n != 1 {
+	if n := len(f.envs[prod].patches); n != 2 { // to create the service and to scale it
 		t.Errorf("%d change sets were applied", n)
 	}
 	unlock()
@@ -1126,12 +1198,53 @@ func TestNoKubernetes(t *testing.T) {
 	}
 }
 
+// TestOwnerShowsLate checks that a deploy does not report a missing owner when Railway only takes a moment to show it.
+func TestOwnerShowsLate(t *testing.T) {
+	t.Parallel()
+	for lag, missing := range map[int]bool{3: false, 1000: true} {
+		f := newFake(t)
+		f.claimLag = lag
+		said := false
+		if err := plan(t, f.target(), webApp()).Apply(testContext(t), func(e deployer.Event) { said = said || strings.Contains(e.Message, "did not record who owns") }); err != nil || said != missing {
+			t.Errorf("lag %d: reported %t, %v", lag, said, err)
+		}
+	}
+}
+
+// TestFailedIsNotRemembered checks that only a deployment that ran counts as one that worked, and that the note of it lasts.
+func TestFailedIsNotRemembered(t *testing.T) {
+	t.Parallel()
+	f := newFake(t)
+	target := f.target()
+	deploy(t, target, single())
+	bad := single()
+	bad.Image = "ghcr.io/acme/web:bad"
+	script := f.script
+	f.script = []string{"DEPLOYING", "FAILED"}
+	wantError(t, plan(t, target, bad).Apply(testContext(t), nil), deployer.ErrUnhealthy)
+	f.script = script
+	for _, tag := range []string{"3", "4"} {
+		next := single()
+		next.Image = "ghcr.io/acme/web:" + tag
+		deploy(t, target, next)
+	}
+	releases, err := target.Releases(testContext(t), "web")
+	if err != nil || len(releases) != 4 {
+		t.Fatalf("releases are %v, %v", releases, err)
+	}
+	for _, r := range releases {
+		if r.Healthy != (r.Image != bad.Image) {
+			t.Errorf("%s: healthy is %t", r.Image, r.Healthy)
+		}
+	}
+}
+
 func TestRecord(t *testing.T) {
 	t.Parallel()
-	r := record{created: true, env: []string{"A", "B"}, secrets: []string{"C"}, ports: []int{80, 81}, deploys: true, previous: "dep-1"}
+	r := record{created: true, env: []string{"A", "B"}, secrets: []string{"C"}, ports: []int{80, 81}, deploys: true, previous: "dep-1", worked: []string{"dep-0", "dep-1"}}
 	message := r.message("web", "Deploy web: nginx:1")
 	got, ok := parseRecord(message, "web")
-	if !ok || asJSON([]any{got.created, got.env, got.secrets, got.ports, got.deploys, got.previous}) != asJSON([]any{true, r.env, r.secrets, r.ports, true, "dep-1"}) {
+	if !ok || asJSON([]any{got.created, got.env, got.secrets, got.ports, got.deploys, got.previous, got.worked}) != asJSON([]any{true, r.env, r.secrets, r.ports, true, "dep-1", r.worked}) {
 		t.Errorf("%q became %+v, %t", message, got, ok)
 	}
 	for _, m := range []string{message[:len(message)-1], message + "x", "", "Deploy web"} {

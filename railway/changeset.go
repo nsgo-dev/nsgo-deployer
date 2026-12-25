@@ -105,7 +105,7 @@ type target struct {
 
 func (c change) target() target { return target{c.Kind, c.Address, c.Field, c.Variable} }
 
-// deploys reports whether Railway must start a deployment for these changes. A new number of replicas does not: "Railway scales your service without triggering a full redeploy", docs.railway.com/deployments/scaling.
+// deploys reports whether Railway must start a deployment for these changes. A new number of replicas need not: "Railway scales your service without triggering a full redeploy", docs.railway.com/deployments/scaling. In December 2026 it did start one, so nothing may rely on either.
 func deploys(changes []change) bool {
 	return slices.ContainsFunc(changes, func(c change) bool {
 		if c.Field != "deploy" {
@@ -167,10 +167,14 @@ type record struct {
 	env, secrets []string // names this package gave a value
 	ports        []int    // where a domain set up for the app may still point: its port, and the one before until the domain has followed
 	deploys      bool
-	previous     string // the newest deployment before a change set that deploys
+	previous     string   // the newest deployment before a change set that deploys
+	worked       []string // the last deployments that ran when something replaced them, oldest first; Railway itself forgets that
 }
 
 const recordTag = "nsgo-deployer/1"
+
+// maxWorked keeps the message, which people see in the dashboard, short.
+const maxWorked = 5
 
 var recordForm = regexp.MustCompile(`\(` + regexp.QuoteMeta(recordTag) + ` ([^()]*)\)$`)
 
@@ -194,6 +198,9 @@ func (r record) message(app, title string) string {
 	}
 	if r.deploys {
 		parts = append(parts, "previous="+r.previous)
+	}
+	if len(r.worked) > 0 {
+		parts = append(parts, "worked="+strings.Join(r.worked, ","))
 	}
 	return title + " (" + recordTag + " " + strings.Join(parts, " ") + ")"
 }
@@ -225,6 +232,8 @@ func parseRecord(message, app string) (record, bool) {
 			}
 		case "previous":
 			r.deploys, r.previous = true, value
+		case "worked":
+			r.worked = strings.Split(value, ",")
 		}
 	}
 	return r, owner == app
@@ -240,7 +249,8 @@ type history struct {
 		record
 		services map[string]json.RawMessage
 	} // the newest record, applied or not
-	unread bool // the history could not be read back to the last record
+	touched bool // the newest applied change set of ours that changed any service changed this one
+	unread  bool // the history could not be read back to the last record
 }
 
 func readHistory(patches []patch, app, serviceID string) history {
@@ -248,6 +258,13 @@ func readHistory(patches []patch, app, serviceID string) history {
 	slices.SortStableFunc(patches, func(a, b patch) int { return b.time().Compare(a.time()) })
 	var h history
 	var found bool
+	// One that only claims an app changes no service.
+	if i := slices.IndexFunc(patches, func(p patch) bool {
+		_, ours := parseRecord(p.Message, app)
+		return ours && p.Status == "COMMITTED" && len(p.Patch.services()) > 0
+	}); i >= 0 {
+		_, h.touched = patches[i].Patch.services()[serviceID]
+	}
 	for _, p := range patches {
 		r, ours := parseRecord(p.Message, app)
 		if ours && !found {
@@ -272,11 +289,11 @@ func readHistory(patches []patch, app, serviceID string) history {
 	return h
 }
 
-// began reports whether the newest record is of a change set that created this very service. It recognises a first deploy that stopped before Railway recorded the owner.
-func (h history) began(app, serviceID string) bool {
+// ours reports whether this very service was deployed by us, although Railway records no owner: a first deploy stopped before Railway did, or Railway forgot it. When it applies two change sets at the same moment, it keeps the owners of only one.
+func (h history) ours(app, serviceID string) bool {
 	_, byID := h.newest.services[serviceID]
 	_, byName := h.newest.services[app] // graph_to_environment_config in the CLI's src/iac/compiler.rs keys a new service by name
-	return h.newest.created && (byID || byName)
+	return h.touched || h.newest.created && (byID || byName)
 }
 
 // diagnostic is one entry of the "diagnostics" JSON. Source: preview_diagnostics in the CLI's src/iac/engine.rs.

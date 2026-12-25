@@ -58,9 +58,9 @@ func (t *Target) Status(ctx context.Context, app string) (deployer.Status, error
 			return deployer.Status{}, err
 		}
 		s.Problems = append([]string{"deployment " + latest.ID + " " + strings.ToLower(latest.Status)}, reasons...)
-	case latest.ID == "" || latest.removed() || latest.Stopped || latest.Status == "SLEEPING":
+	case latest.ID == "" || latest.removed() || latest.Status == "SLEEPING":
 		s.State = deployer.Idle
-	case !latest.up():
+	case !latest.up(): // Railway calls these stopped until they run
 		s.State = deployer.Updating
 		if latest.Status == "NEEDS_APPROVAL" {
 			s.Problems = []string{"deployment " + latest.ID + " needs approval in the Railway dashboard"}
@@ -68,6 +68,8 @@ func (t *Target) Status(ctx context.Context, app string) (deployer.Status, error
 	case crashed > 0:
 		s.State = deployer.Failing
 		s.Problems = []string{fmt.Sprintf("%d of %d replicas crashed or do not respond", crashed, s.Wanted)}
+	case latest.Stopped:
+		s.State = deployer.Idle
 	case len(latest.Instances) > 0 && s.Ready < s.Wanted:
 		s.State = deployer.Updating
 	default:
@@ -76,7 +78,7 @@ func (t *Target) Status(ctx context.Context, app string) (deployer.Status, error
 	return s, nil
 }
 
-// Releases lists up to 100 deployments. Healthy is false for a deployment Railway has removed, because it does not say how that one did.
+// Releases lists up to 100 deployments. Railway does not say how a deployment it has removed did, so Healthy is false for one of those unless our own note says that it worked.
 func (t *Target) Releases(ctx context.Context, app string) ([]deployer.Release, error) {
 	l, err := t.load(ctx, app, 100)
 	if err != nil {
@@ -91,11 +93,12 @@ func (t *Target) Releases(ctx context.Context, app string) ([]deployer.Release, 
 		if d.Status == "SKIPPED" {
 			continue
 		}
-		r := deployer.Release{ID: d.ID, Image: d.image(), Time: d.CreatedAt, Current: d.ID == serving, Healthy: d.up()}
+		r := deployer.Release{ID: d.ID, Image: d.image(), Time: d.CreatedAt, Current: d.ID == serving, Healthy: d.up() || slices.Contains(l.past.last.worked, d.ID)}
 		if r.Image == "" {
 			r.NoRollback = "Railway does not say which image it ran"
-		} else {
-			r.NoRollback = t.strandedLogin(l.svc, r.Image)
+		} else if r.NoRollback = t.strandedLogin(l.svc, r.Image); r.NoRollback == "" && !r.Current && l.svc != nil && r.Image == l.svc.Source.Image {
+			// Railway makes a deployment for every new variable and number of replicas.
+			r.NoRollback = "it has the image that is set now, and only the image goes back"
 		}
 		out = append(out, r)
 	}

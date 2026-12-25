@@ -160,20 +160,30 @@ func (c command) run(ctx context.Context, args []string) error {
 			if err != nil {
 				return err
 			}
-			c.println(line.Instance, line.Text)
+			c.println(line.Instance, printable.LogLine(line.Text))
 		}
 		return nil
 	}
 }
 
-// lastHealthy picks the release a person means by "go back": the newest one that worked before the current one.
+// lastHealthy picks the release a person means by "go back": the newest one that worked before the current one. If a newer one failed and the current one still serves, it is the current one.
 func lastHealthy(ctx context.Context, target deployer.Target, app string) (string, error) {
 	releases, err := target.Releases(ctx, app)
 	if err != nil {
 		return "", err
 	}
 	current := slices.IndexFunc(releases, func(r deployer.Release) bool { return r.Current })
-	for _, r := range releases[current+1:] {
+	from := current + 1
+	if current > 0 {
+		status, err := target.Status(ctx, app)
+		if err != nil {
+			return "", err
+		}
+		if status.State == deployer.Failing {
+			from = current
+		}
+	}
+	for _, r := range releases[from:] {
 		if r.Healthy && r.NoRollback == "" {
 			return r.ID, nil
 		}

@@ -22,6 +22,11 @@ type fakeTarget struct {
 	fail     error
 	empty    bool
 	releases []deployer.Release
+	state    deployer.State
+}
+
+func (f *fakeTarget) Status(context.Context, string) (deployer.Status, error) {
+	return deployer.Status{State: f.state}, nil
 }
 
 func (f *fakeTarget) plan() *deployer.Plan {
@@ -138,7 +143,15 @@ func TestRollbackPicksLastHealthy(t *testing.T) {
 	if _, err := runWith(t, f, false, "", "rollback", "prod", "r4", "-yes"); err != nil || f.rollback != "r4" {
 		t.Errorf("rolled back to %q, error %v", f.rollback, err)
 	}
-	f.releases = f.releases[:2]
+	// The newest release failed and the one before still serves: that is the one to go back to.
+	f.releases = []deployer.Release{{ID: "r6"}, {ID: "r5", Current: true, Healthy: true}, {ID: "r4", Healthy: true}}
+	for state, want := range map[deployer.State]string{deployer.Failing: "r5", deployer.Running: "r4"} {
+		f.state = state
+		if _, err := runWith(t, f, false, "", "rollback", "prod", "-yes"); err != nil || f.rollback != want {
+			t.Errorf("%s: rolled back to %q, error %v", state, f.rollback, err)
+		}
+	}
+	f.releases = f.releases[:1]
 	if _, err := runWith(t, f, false, "", "rollback", "prod", "-yes"); err == nil {
 		t.Error("rolled back to a release that never worked")
 	}

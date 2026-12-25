@@ -74,7 +74,7 @@ func (t *Target) readPast(ctx context.Context, l *live) error {
 	if !complete {
 		l.past = history{} // what was found may not be the last record
 	}
-	// A service that nobody owns was never deployed by us, so nothing is missing there.
+	// Without an owner on record a service whose history shows nothing of ours is refused, so nothing is missing there.
 	l.past.unread = !complete || !l.past.known && l.Environment.IacPartials[address(l.app)] == partial(l.app)
 	return nil
 }
@@ -129,7 +129,7 @@ func (t *Target) read(ctx context.Context, app string) (*live, error) {
 	return l, nil
 }
 
-// owner checks that the app's name is ours to use, and reports whether it is already claimed. An unowned service passes only with adopt, or if our own last change set created it and stopped before Railway recorded that.
+// owner checks that the app's name is ours to use, and reports whether it is already claimed. An unowned service passes only with adopt, or if the history shows that it is ours.
 //
 // Source: owner_of and changes_blocked_by_ownership in the CLI's src/iac/partial.rs, where "*" stands for the project's one unnamed configuration.
 func (l *live) owner(adopt bool) (claimed bool, err error) {
@@ -143,7 +143,7 @@ func (l *live) owner(adopt bool) (claimed bool, err error) {
 		return true, nil
 	case owner != "":
 		return false, fmt.Errorf("railway: %w: %s is owned by Railway configuration %q, which has to release it first", deployer.ErrNotOwned, address(l.app), owner)
-	case l.svc == nil || adopt || l.past.began(l.app, l.id):
+	case l.svc == nil || adopt || l.past.ours(l.app, l.id):
 		return false, nil
 	}
 	return false, fmt.Errorf("railway: %w: service %s", deployer.ErrNotOwned, l.app)
