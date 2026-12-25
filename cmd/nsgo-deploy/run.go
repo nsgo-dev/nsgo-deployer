@@ -163,7 +163,7 @@ func (c command) run(ctx context.Context, args []string) error {
 		return nil
 	case "apply":
 		plan, err := target.Plan(ctx, app)
-		return c.apply(ctx, plan, err, destination, *yes)
+		return c.apply(ctx, plan, err, destination, *yes, "A rollout that already started keeps running; run the same command again to wait for it")
 	case "rollback":
 		release := ""
 		if len(pos) == 2 {
@@ -172,10 +172,11 @@ func (c command) run(ctx context.Context, args []string) error {
 			return err
 		}
 		plan, err := target.PlanRollback(ctx, app.Name, release)
-		return c.apply(ctx, plan, err, destination, *yes)
+		// Without a name, the next rollback could go back one release further.
+		return c.apply(ctx, plan, err, destination, *yes, "A rollout that already started keeps running; run rollback again and name release "+release+" to wait for it")
 	case "destroy":
 		plan, err := target.PlanDestroy(ctx, app.Name)
-		return c.apply(ctx, plan, err, destination, *yes)
+		return c.apply(ctx, plan, err, destination, *yes, "Part of it may be gone already; run the same command again to remove the rest")
 	case "status":
 		return c.status(ctx, target, app.Name)
 	case "releases":
@@ -262,7 +263,8 @@ func (c command) show(plan *deployer.Plan, destination string) {
 	}
 }
 
-func (c command) apply(ctx context.Context, plan *deployer.Plan, err error, destination string, yes bool) error {
+// apply shows a plan, asks, and carries it out. interrupted says how to go on after an interrupt.
+func (c command) apply(ctx context.Context, plan *deployer.Plan, err error, destination string, yes bool, interrupted string) error {
 	if err != nil {
 		return err
 	}
@@ -297,7 +299,7 @@ func (c command) apply(ctx context.Context, plan *deployer.Plan, err error, dest
 	case errors.Is(err, deployer.ErrStale):
 		return fmt.Errorf("%w\nRun the command again to see the new plan", err)
 	case errors.Is(err, context.Canceled):
-		return fmt.Errorf("%w\nA rollout that already started keeps running; run apply again to wait for it", err)
+		return fmt.Errorf("%w\n%s", err, interrupted)
 	case err != nil:
 		return err
 	}

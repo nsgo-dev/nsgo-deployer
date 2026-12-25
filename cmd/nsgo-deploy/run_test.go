@@ -50,6 +50,9 @@ func (f *fakeTarget) PlanRollback(_ context.Context, _, release string) (*deploy
 	f.rollback = release
 	return f.plan(), nil
 }
+func (f *fakeTarget) PlanDestroy(context.Context, string) (*deployer.Plan, error) {
+	return f.plan(), nil
+}
 func (f *fakeTarget) Releases(context.Context, string) ([]deployer.Release, error) {
 	return f.releases, nil
 }
@@ -142,6 +145,25 @@ func TestEmptyImageFlag(t *testing.T) {
 		out, err := runWith(t, f, false, "", args...)
 		if !errors.Is(err, errUsage) || !strings.Contains(out, "-image is empty") || f.applied || f.planned.Name != "" {
 			t.Errorf("%q: applied %v, planned %q, error %v, output %q", args, f.applied, f.planned.Name, err, out)
+		}
+	}
+}
+
+// Running apply after an interrupted rollback or destroy would undo it.
+func TestInterruptedSaysHowToGoOn(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"apply", "prod", "-yes", "-image", "b"}, "run the same command again to wait for it"},
+		{[]string{"rollback", "prod", "-yes"}, "run rollback again and name release r4 to wait for it"},
+		{[]string{"rollback", "prod", "r3", "-yes"}, "run rollback again and name release r3 to wait for it"},
+		{[]string{"destroy", "prod", "-yes"}, "run the same command again to remove the rest"},
+	} {
+		f := &fakeTarget{fail: context.Canceled, releases: []deployer.Release{{ID: "r5", Current: true}, {ID: "r4", Healthy: true}, {ID: "r3", Healthy: true}}}
+		_, err := runWith(t, f, false, "", tc.args...)
+		if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "run apply") {
+			t.Errorf("%q: %v", tc.args, err)
 		}
 	}
 }
