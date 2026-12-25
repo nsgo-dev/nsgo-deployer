@@ -15,7 +15,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"slices"
+	"strings"
 	"syscall"
 
 	"golang.org/x/term"
@@ -68,8 +68,11 @@ var own = []string{"FLY_API_TOKEN", "RAILWAY_TOKEN", "RAILWAY_API_TOKEN", "REGIS
 func (f file) Open(name string) (deployer.Target, deployer.App, error) {
 	// A project file may come from a stranger. Listed as a secret, a credential of the person deploying would go to the app.
 	for _, secret := range f.App.SecretNames {
-		if _, set := os.LookupEnv(secret); set && slices.Contains(own, secret) {
-			return nil, deployer.App{}, fmt.Errorf("the project file lists %s as a secret of the app, which would give your own credential to it: use another name", secret)
+		for _, name := range own {
+			// Windows finds a variable by its name in any letter case.
+			if _, set := os.LookupEnv(name); set && strings.EqualFold(name, secret) {
+				return nil, deployer.App{}, fmt.Errorf("the project file lists %s as a secret of the app, which would give your own credential to it: use another name", secret)
+			}
 		}
 	}
 	t := f.File.Targets[name]

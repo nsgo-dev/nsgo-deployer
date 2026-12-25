@@ -10,7 +10,7 @@ One app, and the places it is deployed to. An unknown key is an error, so a typo
 | `image` | Required. The container image; a digest is best, because a tag can move |
 | `port` | The port the app listens on, also given to it as `PORT`. Leave it out for a worker |
 | `healthPath` | An HTTP path that must answer with success before a release counts as healthy. Needs `port` |
-| `env` | Plain variables. Anyone who can read the deployment can read them |
+| `env` | Plain variables. Anyone who can read the deployment can read them. Put a name or value in quotes if YAML would not read it as text, such as the value `"1.10"`, `"0022"`, `"yes"` or `""`, or the name `"N"`; without them it is an error |
 | `secrets` | Names of secrets. `nsgo-deploy` reads each value from the environment variable of that name; one that is not set keeps the value on the platform, so the first deploy needs them all; one that is set but empty is an error |
 | `replicas` | How many to run. Left out, it keeps the current count, or 1 at first. 0 stops the app, which Railway does not support |
 

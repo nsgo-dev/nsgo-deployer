@@ -50,6 +50,9 @@ func (f *fakeTarget) PlanRollback(_ context.Context, _, release string) (*deploy
 	f.rollback = release
 	return f.plan(), nil
 }
+func (f *fakeTarget) PlanDestroy(context.Context, string) (*deployer.Plan, error) {
+	return f.plan(), nil
+}
 func (f *fakeTarget) Releases(context.Context, string) ([]deployer.Release, error) {
 	return f.releases, nil
 }
@@ -132,6 +135,36 @@ func TestImageFlagAndStaleHint(t *testing.T) {
 	_, err := runWith(t, f, false, "", "apply", "-yes", "-image", "b", "prod")
 	if !errors.Is(err, deployer.ErrStale) || !strings.Contains(err.Error(), "again") || f.planned.Image != "b" {
 		t.Errorf("image %q, error %v", f.planned.Image, err)
+	}
+}
+
+// In a pipeline an empty -image is a build whose name got lost. Deploying the image in the file would report success for the wrong one.
+func TestEmptyImageFlag(t *testing.T) {
+	for _, args := range [][]string{{"apply", "prod", "-yes", "-image", ""}, {"apply", "-image=", "-yes", "prod"}, {"plan", "-image", "", "prod"}} {
+		f := &fakeTarget{}
+		out, err := runWith(t, f, false, "", args...)
+		if !errors.Is(err, errUsage) || !strings.Contains(out, "-image is empty") || f.applied || f.planned.Name != "" {
+			t.Errorf("%q: applied %v, planned %q, error %v, output %q", args, f.applied, f.planned.Name, err, out)
+		}
+	}
+}
+
+// Running apply after an interrupted rollback or destroy would undo it.
+func TestInterruptedSaysHowToGoOn(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"apply", "prod", "-yes", "-image", "b"}, "run the same command again to wait for it"},
+		{[]string{"rollback", "prod", "-yes"}, "run rollback again and name release r4 to wait for it"},
+		{[]string{"rollback", "prod", "r3", "-yes"}, "run rollback again and name release r3 to wait for it"},
+		{[]string{"destroy", "prod", "-yes"}, "run the same command again to remove the rest"},
+	} {
+		f := &fakeTarget{fail: context.Canceled, releases: []deployer.Release{{ID: "r5", Current: true}, {ID: "r4", Healthy: true}, {ID: "r3", Healthy: true}}}
+		_, err := runWith(t, f, false, "", tc.args...)
+		if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "run apply") {
+			t.Errorf("%q: %v", tc.args, err)
+		}
 	}
 }
 
@@ -221,13 +254,15 @@ func TestInterruptAtTheQuestion(t *testing.T) {
 }
 
 func TestKeepsYourCredentialsFromTheApp(t *testing.T) {
-	text := "app: {name: web, image: a, secrets: [FLY_API_TOKEN]}\ntargets: {prod: {fly: {org: acme, region: nrt}}}"
-	p, err := project.Parse([]byte(text))
-	if err != nil {
-		t.Fatal(err)
-	}
 	t.Setenv("FLY_API_TOKEN", "FlyV1 s3cr3t-value")
-	if _, _, err := (file{p}).Open("prod"); err == nil || !strings.Contains(err.Error(), "FLY_API_TOKEN") || strings.Contains(err.Error(), "s3cr3t") {
-		t.Errorf("error %v", err)
+	// Windows would return the token for the other spellings too.
+	for _, name := range []string{"FLY_API_TOKEN", "fly_api_token", "Fly_Api_Token"} {
+		p, err := project.Parse([]byte("app: {name: web, image: a, secrets: [" + name + "]}\ntargets: {prod: {fly: {org: acme, region: nrt}}}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := (file{p}).Open("prod"); err == nil || !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), "s3cr3t") {
+			t.Errorf("%s: error %v", name, err)
+		}
 	}
 }

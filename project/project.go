@@ -110,11 +110,44 @@ func Load(path string) (*File, error) {
 
 // Parse reads and checks the contents of a project file. An unknown key is an error, so a typo cannot silently drop a setting.
 func Parse(b []byte) (*File, error) {
+	if err := envIsText(b); err != nil {
+		return nil, err
+	}
 	var f File
 	if err := yaml.UnmarshalStrict(b, &f); err != nil {
 		return nil, err
 	}
 	return &f, f.validate()
+}
+
+// envIsText refuses a variable whose name or value YAML does not read as text. Decoded into a string it would arrive changed: 1.10 as 1.1, 0022 as 18, NO as false.
+func envIsText(b []byte) error {
+	type part struct {
+		Env map[string]any `json:"env"`
+	}
+	var file struct {
+		App     part            `json:"app"`
+		Targets map[string]part `json:"targets"`
+	}
+	if err := yaml.Unmarshal(b, &file); err != nil {
+		return err
+	}
+	var errs []error
+	check := func(where string, env map[string]any) {
+		for _, name := range slices.Sorted(maps.Keys(env)) {
+			// The decoder has turned names into text already. Numbers fail as names later; Y, N, ON and the like became these two, which nobody calls a variable.
+			if name == "true" || name == "false" {
+				errs = append(errs, fmt.Errorf("%s: env has a name that YAML reads as %s, such as Y, N, ON or NO: put the name in quotes", where, name))
+			} else if _, ok := env[name].(string); !ok {
+				errs = append(errs, fmt.Errorf("%s: env %s is not text: put the value in quotes", where, name))
+			}
+		}
+	}
+	check("app", file.App.Env)
+	for _, name := range slices.Sorted(maps.Keys(file.Targets)) {
+		check("target "+name, file.Targets[name].Env)
+	}
+	return errors.Join(errs...)
 }
 
 // Marshal writes the file as YAML.
