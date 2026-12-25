@@ -159,7 +159,7 @@ const (
 	textFormApp
 	textPlatform
 	textTargetName
-	textAppName
+	textNameLabel
 	textImage
 	textPort
 	textPortInvalid
@@ -263,7 +263,7 @@ var keyOfText = [numTexts]string{
 	"formApp",
 	"platform",
 	"targetName",
-	"appName",
+	"nameLabel",
 	"image",
 	"port",
 	"portInvalid",
@@ -1250,12 +1250,12 @@ func TargetName(cx *core.Scope) string { return textFor(cx, textTargetName) }
 // TargetName is the package's TargetName in the language of msgs.
 func (msgs Messages) TargetName() string { return msgs.text(textTargetName) }
 
-// AppName says "Name"
+// NameLabel says "Name"
 // in the language the app shows under cx.
-func AppName(cx *core.Scope) string { return textFor(cx, textAppName) }
+func NameLabel(cx *core.Scope) string { return textFor(cx, textNameLabel) }
 
-// AppName is the package's AppName in the language of msgs.
-func (msgs Messages) AppName() string { return msgs.text(textAppName) }
+// NameLabel is the package's NameLabel in the language of msgs.
+func (msgs Messages) NameLabel() string { return msgs.text(textNameLabel) }
 
 // Image says "Image"
 // in the language the app shows under cx.

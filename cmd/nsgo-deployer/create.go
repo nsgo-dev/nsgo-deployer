@@ -181,7 +181,7 @@ func (v *view) newProject() core.Node {
 func (v *view) projectFields(f *projectForm) core.Node {
 	a, m := v.a, v.msgs
 	titles := map[string]string{
-		fieldTarget: m.TargetName(), fieldApp: m.AppName(), fieldImage: m.Image(), fieldPort: m.Port(), fieldHealth: m.HealthPath(),
+		fieldTarget: m.TargetName(), fieldApp: m.NameLabel(), fieldImage: m.Image(), fieldPort: m.Port(), fieldHealth: m.HealthPath(),
 		"org": m.Organization(), "region": m.Region(), "context": m.Context(), "namespace": m.Namespace(), "project": m.Project(), "environment": m.Environment(), "host": m.Host(), "user": m.User(), "domain": m.Domain(),
 	}
 	input := func(d field) core.Node {
