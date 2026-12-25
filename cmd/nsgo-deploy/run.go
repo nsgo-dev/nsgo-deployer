@@ -13,6 +13,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/internal/printable"
+	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
 
 const usage = `Usage: nsgo-deploy <command> [flags] <target>
@@ -156,11 +157,19 @@ func (c command) run(ctx context.Context, args []string) error {
 		if *since > 0 {
 			opts.Since = time.Now().Add(-*since)
 		}
+		// Fly gives no secret value back, so its target cannot mask what the app prints. The values set here are known.
+		var secrets []string
+		for _, s := range app.Secrets {
+			if v, ok := s.Reveal(); ok {
+				secrets = append(secrets, v)
+			}
+		}
+		masked := redact.New(secrets...)
 		for line, err := range target.Logs(ctx, app.Name, opts) {
 			if err != nil {
 				return err
 			}
-			c.println(line.Instance, printable.LogLine(line.Text))
+			c.println(line.Instance, printable.LogLine(masked.String(line.Text)))
 		}
 		return nil
 	}
@@ -235,7 +244,18 @@ func (c command) apply(ctx context.Context, plan *deployer.Plan, err error, dest
 			return errors.New("nothing was changed: pass -yes to apply without a terminal")
 		}
 		fmt.Fprint(c.out, "\nApply these changes? [y/N] ")
-		answer, _ := bufio.NewReader(c.in).ReadString('\n')
+		// The answer is read aside, because an interrupt does not end a read.
+		answered := make(chan string, 1)
+		go func() {
+			answer, _ := bufio.NewReader(c.in).ReadString('\n')
+			answered <- answer
+		}()
+		var answer string
+		select {
+		case <-ctx.Done():
+			return errors.New("interrupted: nothing was changed")
+		case answer = <-answered:
+		}
 		if a := strings.ToLower(strings.TrimSpace(answer)); a != "y" && a != "yes" {
 			return errors.New("nothing was changed")
 		}

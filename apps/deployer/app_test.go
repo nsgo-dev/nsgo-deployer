@@ -667,6 +667,13 @@ func TestNewProjectFitsALowWindow(t *testing.T) {
 	if got, edge := bottom("id:choose-folder"), bottom("id:form-fields"); got > edge {
 		t.Errorf("the last field ends at %v after scrolling to it, past %v", got, edge)
 	}
+	right := func(selector string) float64 {
+		b := app.Find(selector).Bounds()
+		return float64(b.Origin.X + b.Size.Width)
+	}
+	if got, edge := right("id:choose-folder"), right("id:form-fields"); got > edge-12 {
+		t.Errorf("the fields end at %v, under the scrollbar at %v", got, edge)
+	}
 }
 
 // TestCredentialsDoNotCoverAnApply asks for the credentials while the secret store is locked, and starts a deploy before it answers.

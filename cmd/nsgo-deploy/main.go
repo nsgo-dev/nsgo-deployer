@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 
 	"golang.org/x/term"
@@ -61,7 +62,16 @@ func (f file) Destination(name string, opened deployer.Target) string {
 	return f.File.Targets[name].Destination(opened)
 }
 
+// own are the variables this command reads its credentials from.
+var own = []string{"FLY_API_TOKEN", "RAILWAY_TOKEN", "RAILWAY_API_TOKEN", "REGISTRY_PASSWORD", "DEPLOY_SSH_KEY_PASSPHRASE", "DEPLOY_SSH_PASSWORD"}
+
 func (f file) Open(name string) (deployer.Target, deployer.App, error) {
+	// A project file may come from a stranger. Listed as a secret, a credential of the person deploying would go to the app.
+	for _, secret := range f.App.SecretNames {
+		if _, set := os.LookupEnv(secret); set && slices.Contains(own, secret) {
+			return nil, deployer.App{}, fmt.Errorf("the project file lists %s as a secret of the app, which would give your own credential to it: use another name", secret)
+		}
+	}
 	t := f.File.Targets[name]
 	creds := project.Credentials{Secret: os.LookupEnv, SSHHost: os.Getenv("DEPLOY_SSH_HOST"), RegistryServer: os.Getenv("REGISTRY_SERVER")}
 	if v, ok := os.LookupEnv("FLY_API_TOKEN"); ok {

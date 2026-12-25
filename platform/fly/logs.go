@@ -51,7 +51,7 @@ func (c *client) logs(ctx context.Context, app, instance, token string) (*logPag
 
 func logToken(since time.Time) string { return strconv.FormatInt(since.UnixNano(), 10) }
 
-// Logs yields the lines of all Machines of the app. It is best effort: Fly keeps logs for about a week and does not promise this endpoint to other programs. With Follow it asks again every two seconds.
+// Logs yields the lines of all Machines of the app. It is best effort: Fly keeps logs for about a week and does not promise this endpoint to other programs. With Follow it asks again every two seconds. Fly gives no secret value back, so only the values a Plan of this Target was given are masked.
 func (t *Target) Logs(ctx context.Context, app string, opts deployer.LogOptions) iter.Seq2[deployer.LogLine, error] {
 	return func(yield func(deployer.LogLine, error) bool) {
 		if err := deployer.ValidateName(app); err != nil {
