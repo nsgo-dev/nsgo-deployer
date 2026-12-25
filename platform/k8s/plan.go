@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -129,6 +130,19 @@ func secretRef(e corev1.EnvVar) *corev1.SecretKeySelector {
 	return e.ValueFrom.SecretKeyRef
 }
 
+// escape writes the value of a plain variable so that the container gets it unchanged: Kubernetes replaces $(NAME) and turns $$ into $. It leaves the value of a secret alone. A single $ before anything else means itself and stays, so an app that has one does not change.
+func escape(v string) string {
+	return special.ReplaceAllStringFunc(v, func(s string) string { return strings.ReplaceAll(s, "$", "$$") })
+}
+
+var special = regexp.MustCompile(`\$\$+|\$\(`)
+
+// literal returns what the container gets for the value of a plain variable. ok is false if that depends on other variables.
+func literal(v string) (out string, ok bool) {
+	parts := strings.Split(v, "$$")
+	return strings.Join(parts, "$"), !slices.ContainsFunc(parts, func(p string) bool { return strings.Contains(p, "$(") })
+}
+
 // plainEnv returns the variables in a record that came from an App, not from a patch.
 func plainEnv(record map[string]any, container string) map[string]string {
 	out := map[string]string{}
@@ -236,7 +250,7 @@ type want struct {
 	service    map[string]any // nil: none
 	secret     string         // name of the Secret to use, "" for none
 	secretData map[string][]byte
-	env        map[string]string // the plain variables that come from an App
+	env        map[string]string // the plain variables that come from an App, escaped
 	healthPath string
 	replicas   *int // nil: leave alone
 	port       int
@@ -264,6 +278,9 @@ func (t *Target) plan(ctx context.Context, app deployer.App, given []string) (*d
 		return nil, err
 	}
 	w := &want{app: app.Name, replicas: app.Replicas, env: app.RuntimeEnv(), healthPath: app.HealthPath}
+	for name, v := range w.env {
+		w.env[name] = escape(v)
+	}
 
 	var missing []string
 	w.secretData = map[string][]byte{}
@@ -274,7 +291,11 @@ func (t *Target) plan(ctx context.Context, app deployer.App, given []string) (*d
 			w.secretData[name] = v
 		} else if i := slices.IndexFunc(l.env, func(e corev1.EnvVar) bool { return e.Name == name && e.Value != "" }); i >= 0 {
 			// So far a plain variable: keep the value, but as a secret from now on.
-			w.secretData[name] = []byte(l.env[i].Value)
+			v, ok := literal(l.env[i].Value)
+			if !ok {
+				return nil, fmt.Errorf("no value was given for %s, and the one in the cluster refers to other variables, which a secret cannot do", name)
+			}
+			w.secretData[name] = []byte(v)
 		} else if !l.foreignEnv(name) {
 			missing = append(missing, name)
 		}
@@ -873,6 +894,11 @@ func (t *Target) fields(o *object, l *live, preview *unstructured.Unstructured, 
 			continue
 		}
 		f.Old, f.New = shown.value(f.Path, f.Old, shown.before), shown.value(f.Path, f.New, shown.after)
+		if strings.HasSuffix(f.Path, "].value") {
+			// As declared, not as Kubernetes wants it written.
+			f.Old, _ = literal(f.Old)
+			f.New, _ = literal(f.New)
+		}
 		out = append(out, f)
 	}
 	return out, nil

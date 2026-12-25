@@ -5,6 +5,8 @@ import (
 	"net/url"
 	"slices"
 
+	"github.com/moby/moby/api/types/container"
+
 	"github.com/nsgo-dev/nsgo-deployer"
 )
 
@@ -28,14 +30,27 @@ func (t *Target) Status(ctx context.Context, name string) (deployer.Status, erro
 }
 
 func (t *Target) status(ctx context.Context, h *host, l *live) deployer.Status {
-	updating := slices.ContainsFunc(l.replicas, func(r replica) bool { return r.rev > l.cur })
+	var newer []replica
+	for _, r := range l.replicas {
+		if r.rev > l.cur {
+			newer = append(newer, r)
+		}
+	}
+	// A deploy that broke off leaves its containers. Once all of them have given up, nothing is going on any more.
+	updating := slices.ContainsFunc(newer, func(r replica) bool {
+		return r.up() || r.info.State != nil && r.info.State.Status == container.StateCreated
+	})
 	cur := l.current()
 	if len(cur) == 0 {
-		if !updating {
+		if len(newer) == 0 {
 			return deployer.Status{State: deployer.Absent}
 		}
-		newest := l.replicas[len(l.replicas)-1]
-		return deployer.Status{State: deployer.Updating, Release: newest.rel.ID, Image: newest.rel.Image, Problems: h.problems(ctx, t, l.replicas)}
+		newest := newer[len(newer)-1]
+		s := deployer.Status{State: deployer.Failing, Release: newest.rel.ID, Image: newest.rel.Image, Problems: h.problems(ctx, t, newer)}
+		if updating {
+			s.State = deployer.Updating
+		}
+		return s
 	}
 	s := deployer.Status{Release: cur[0].rel.ID, Image: cur[0].rel.Image, Wanted: l.wanted()}
 	var wanted []replica
@@ -68,6 +83,11 @@ func (t *Target) status(ctx context.Context, h *host, l *live) deployer.Status {
 	default:
 		s.State = deployer.Running
 	}
+	if !updating {
+		for _, p := range h.problems(ctx, t, newer) {
+			s.Problems = append(s.Problems, p+"; left behind by a deploy that broke off")
+		}
+	}
 	return s
 }
 
@@ -86,7 +106,7 @@ func (t *Target) urls() []string {
 	return out
 }
 
-// Releases implements deployer.Target. The history is the current release and up to five before it, and holds only releases that became healthy.
+// Releases implements deployer.Target. The history is the current release and up to five before it, and holds only releases that became healthy, or that were deployed with 0 replicas.
 func (t *Target) Releases(ctx context.Context, name string) ([]deployer.Release, error) {
 	if err := deployer.ValidateName(name); err != nil {
 		return nil, err
@@ -104,7 +124,7 @@ func (t *Target) Releases(ctx context.Context, name string) ([]deployer.Release,
 	}
 	var out []deployer.Release
 	for i, rel := range l.releases() {
-		r := deployer.Release{ID: rel.ID, Image: rel.Image, Time: rel.Time, Current: i == 0, Healthy: true}
+		r := deployer.Release{ID: rel.ID, Image: rel.Image, Time: rel.Time, Current: i == 0, Healthy: !rel.NeverRan}
 		if rel.Digest == "" {
 			if ok, err := h.hasImage(ctx, rel.ImageID); err != nil {
 				return nil, h.red.Error(err)

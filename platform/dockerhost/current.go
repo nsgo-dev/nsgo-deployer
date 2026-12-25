@@ -45,6 +45,7 @@ type release struct {
 	HealthPath string            `json:"healthPath,omitempty"`
 	MemoryMB   int               `json:"memoryMB,omitempty"`
 	CPUs       float64           `json:"cpus,omitempty"`
+	NeverRan   bool              `json:"neverRan,omitempty"` // only in a history: it had 0 replicas until the next release came
 }
 
 // The restart policy says what we want from a container. It can be changed in place, unlike a label.
@@ -69,6 +70,15 @@ func (r replica) wanted() bool { return r.policy != policyStopped }
 
 func (r replica) up() bool {
 	return r.info.State != nil && (r.info.State.Running || r.info.State.Restarting)
+}
+
+// ran reports whether the container was ever started. Docker writes year 1 for one that was not.
+func (r replica) ran() bool {
+	if r.info.State == nil {
+		return false
+	}
+	at, err := time.Parse(time.RFC3339Nano, r.info.State.StartedAt)
+	return err == nil && !at.IsZero()
 }
 
 // target is how the proxy reaches a container. Docker resolves the short ID on the network, and unlike a name it is never used again, so a late switch can never hit a newer container.
@@ -125,7 +135,20 @@ func (l *live) releases() []release {
 	if len(cur) == 0 {
 		return nil
 	}
-	return append([]release{cur[0].rel}, cur[0].history...)
+	rel := cur[0].rel
+	rel.NeverRan = !slices.ContainsFunc(cur, replica.ran)
+	return append([]release{rel}, cur[0].history...)
+}
+
+// leftovers returns the releases of containers that a deploy left behind when it broke off. No history mentions them.
+func (l *live) leftovers() []release {
+	var out []release
+	for _, r := range l.replicas {
+		if r.rev != l.cur {
+			out = append(out, r.rel)
+		}
+	}
+	return out
 }
 
 func (l *live) nextRevision() int {
