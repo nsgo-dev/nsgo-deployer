@@ -449,18 +449,34 @@ var ownSetting = regexp.MustCompile(`^(image|state|region|name|guest\.(cpu_kind|
 
 // visible returns which paths of a config may be shown. env holds the names whose values came from App.Env, patched the paths MachinePatch set, and command says that init.cmd came from App.Command: one that somebody else set may hold a password.
 func visible(env, patched []string, command bool) func(path string) bool {
+	var normPatched []string
+	if len(patched) > 0 {
+		normPatched = make([]string, len(patched))
+		for i, p := range patched {
+			normPatched[i] = strings.ReplaceAll(p, "/", ".")
+		}
+	}
+	var envSet map[string]struct{}
+	if len(env) > 0 {
+		envSet = make(map[string]struct{}, len(env))
+		for _, name := range env {
+			envSet[name] = struct{}{}
+		}
+	}
 	return func(path string) bool {
 		if !command && strings.HasPrefix(path, commandPath) {
 			return false
 		}
-		for _, p := range patched {
-			p = strings.ReplaceAll(p, "/", ".")
-			if path == p || strings.HasPrefix(path, p+".") || strings.HasPrefix(path, p+"[") {
+		for _, p := range normPatched {
+			if rest, ok := strings.CutPrefix(path, p); ok && (rest == "" || rest[0] == '.' || rest[0] == '[') {
 				return false
 			}
 		}
-		name, isEnv := strings.CutPrefix(path, "env.")
-		return ownSetting.MatchString(path) || isEnv && slices.Contains(env, name)
+		if name, isEnv := strings.CutPrefix(path, "env."); isEnv {
+			_, ok := envSet[name]
+			return ok
+		}
+		return ownSetting.MatchString(path)
 	}
 }
 
@@ -478,9 +494,13 @@ func masked(cfg map[string]any, show func(string) bool) json.RawMessage {
 	walk = func(path string, v any) any {
 		switch v := v.(type) {
 		case map[string]any:
-			out := map[string]any{}
+			out := make(map[string]any, len(v))
 			for k, c := range v {
-				out[k] = walk(strings.TrimPrefix(path+"."+k, "."), c)
+				p := k
+				if path != "" {
+					p = path + "." + k
+				}
+				out[k] = walk(p, c)
 			}
 			return out
 		case []any:

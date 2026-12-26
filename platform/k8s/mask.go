@@ -2,8 +2,7 @@ package k8s
 
 import (
 	"encoding/json"
-	"fmt"
-	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/nsgo-dev/nsgo-deployer/internal/diff"
@@ -26,7 +25,7 @@ func newMask(container string) *mask {
 func (m *mask) envPath(name string) string { return m.container + ".env[" + name + "].value" }
 func (m *mask) healthPath() string         { return m.container + ".readinessProbe.httpGet.path" }
 func (m *mask) args() string               { return m.container + ".args[" }
-func (m *mask) argPath(i int) string       { return fmt.Sprintf("%s%d]", m.args(), i) }
+func (m *mask) argPath(i int) string       { return m.args() + strconv.Itoa(i) + "]" }
 
 // value returns v as it may be printed. known is before or after. That a value is empty is no secret.
 func (m *mask) value(path, v string, known map[string]string) string {
@@ -87,7 +86,7 @@ func (m *mask) shows(path string) bool {
 		return false
 	}
 	// The name of a variable and the name of the Secret it comes from are not secret.
-	return slices.ContainsFunc([]string{"].name", "].valueFrom.secretKeyRef.name", "].valueFrom.secretKeyRef.key"}, func(end string) bool { return strings.HasSuffix(env, end) })
+	return strings.HasSuffix(env, "].name") || strings.HasSuffix(env, "].valueFrom.secretKeyRef.name") || strings.HasSuffix(env, "].valueFrom.secretKeyRef.key")
 }
 
 // native renders an object with every hidden value masked.
@@ -114,11 +113,12 @@ func (m *mask) tree(path string, v any) any {
 	case []any:
 		out := make([]any, len(v))
 		for i, c := range v {
-			key := fmt.Sprint(i)
+			var key string
 			if e, ok := c.(map[string]any); ok {
-				if name, _ := e["name"].(string); name != "" {
-					key = name
-				}
+				key, _ = e["name"].(string)
+			}
+			if key == "" {
+				key = strconv.Itoa(i)
 			}
 			out[i] = m.tree(path+"["+key+"]", c)
 		}

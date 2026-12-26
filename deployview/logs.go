@@ -2,7 +2,6 @@ package deployview
 
 import (
 	"context"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -44,7 +43,9 @@ func (t *tail) add(line deployer.LogLine) bool {
 	defer t.mu.Unlock()
 	t.pending = append(t.pending, line)
 	if n := len(t.pending); n > 2*maxLines {
-		t.pending = slices.Clone(t.pending[n-maxLines:])
+		copy(t.pending, t.pending[n-maxLines:])
+		clear(t.pending[maxLines:])
+		t.pending = t.pending[:maxLines]
 	}
 	ask := !t.posted
 	t.posted = true
@@ -60,13 +61,45 @@ func (t *tail) take() []deployer.LogLine {
 }
 
 func (l lines) with(more []deployer.LogLine) lines {
-	all := append(l.all, more...)
-	if drop := len(all) - maxLines; drop > 0 {
-		all = slices.Clone(all[drop:])
-		l.first += drop
+	if len(more) == 0 {
+		return l
 	}
-	l.all = all
-	l.several = l.several || slices.ContainsFunc(more, func(m deployer.LogLine) bool { return m.Instance != all[0].Instance })
+	total := len(l.all) + len(more)
+	if total <= maxLines {
+		l.all = append(l.all, more...)
+	} else {
+		drop := total - maxLines
+		l.first += drop
+		if len(more) >= maxLines {
+			if cap(l.all) < maxLines {
+				l.all = make([]deployer.LogLine, maxLines)
+			} else {
+				l.all = l.all[:maxLines]
+			}
+			copy(l.all, more[len(more)-maxLines:])
+		} else {
+			keep := len(l.all) - drop
+			if cap(l.all) < maxLines {
+				next := make([]deployer.LogLine, maxLines)
+				copy(next, l.all[drop:])
+				copy(next[keep:], more)
+				l.all = next
+			} else {
+				l.all = l.all[:maxLines]
+				copy(l.all, l.all[drop:drop+keep])
+				copy(l.all[keep:], more)
+			}
+		}
+	}
+	if !l.several && len(l.all) > 0 {
+		base := l.all[0].Instance
+		for _, m := range more {
+			if m.Instance != base {
+				l.several = true
+				break
+			}
+		}
+	}
 	return l
 }
 
@@ -106,6 +139,7 @@ func (l logs) Render(cx *core.Scope) core.Node {
 		}
 	})
 
+	several := core.NewMemo(cx, func() bool { return kept.Get().several })
 	at := func(i int) deployer.LogLine {
 		if all := kept.Get().all; i < len(all) {
 			return all[i]
@@ -145,7 +179,7 @@ func (l logs) Render(cx *core.Scope) core.Node {
 				return core.View{Style: core.Style{Direction: core.Row, Gap: 10, Padding: core.Symmetric(1, 0)}, Children: []core.Node{
 					core.Text{ContentFunc: func() string { return clock(at(r.Index()).Time) }, Style: ui.TypeCode.Merge(core.Style{FlexShrink: core.NoShrink, Color: core.ColorTextMuted})},
 					core.Show{
-						When: func() bool { return kept.Get().several },
+						When: several.Get,
 						Then: func(*core.Scope) core.Node {
 							return core.Text{ContentFunc: func() string { return at(r.Index()).Instance }, MaxLines: 1, EllipsizeMode: core.EllipsizeMiddle, Style: ui.TypeCode.Merge(core.Style{Width: core.Pt(130), FlexShrink: core.NoShrink, Color: core.ColorTextMuted})}
 						},
@@ -158,10 +192,19 @@ func (l logs) Render(cx *core.Scope) core.Node {
 
 // text is every line kept, as copied.
 func (l lines) text() string {
-	var b strings.Builder
+	size := 0
 	for _, line := range l.all {
 		if !line.Time.IsZero() {
-			b.WriteString(line.Time.Format(time.RFC3339))
+			size += len(time.RFC3339) + 1
+		}
+		size += len(line.Instance) + len(line.Text) + 2
+	}
+	var b strings.Builder
+	b.Grow(size)
+	var tbuf [32]byte
+	for _, line := range l.all {
+		if !line.Time.IsZero() {
+			b.Write(line.Time.AppendFormat(tbuf[:0], time.RFC3339))
 			b.WriteByte(' ')
 		}
 		b.WriteString(line.Instance)

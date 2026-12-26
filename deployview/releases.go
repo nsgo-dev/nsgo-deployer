@@ -1,8 +1,6 @@
 package deployview
 
 import (
-	"reflect"
-
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/internal/printable"
 	"github.com/nsgo-dev/nsgo/core"
@@ -13,10 +11,26 @@ import (
 // releases is what ran before, newest first, each a press away from the plan that brings it back.
 type releases struct{ *view }
 
+func releasesEqual(a, b []deployer.Release) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID ||
+			a[i].Image != b[i].Image ||
+			a[i].Current != b[i].Current ||
+			a[i].Healthy != b[i].Healthy ||
+			a[i].NoRollback != b[i].NoRollback ||
+			!a[i].Time.Equal(b[i].Time) {
+			return false
+		}
+	}
+	return true
+}
+
 // Render implements core.Node.
 func (r releases) Render(cx *core.Scope) core.Node {
-	list := core.NewMemoFunc(cx, func() []deployer.Release { l, _ := r.m.releases.Get(); return l },
-		func(a, b []deployer.Release) bool { return reflect.DeepEqual(a, b) })
+	list := core.NewMemoFunc(cx, func() []deployer.Release { l, _ := r.m.releases.Get(); return l }, releasesEqual)
 	last := core.NewMemo(cx, func() string { l, _ := r.m.lastHealthy(); return l.ID })
 	// Where a newer release failed and the current one still serves, going back to the current one takes the newer one away.
 	failed := core.NewMemo(cx, func() bool {
