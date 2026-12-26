@@ -21,6 +21,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/internal/diff"
+	"github.com/nsgo-dev/nsgo-deployer/internal/oneoff"
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
 
@@ -193,6 +194,7 @@ func (t *Target) plan(ctx context.Context, h *host, l *live, app deployer.App, p
 			b.warn("no domain is set, so the app answers every host name no other app has, over plain HTTP")
 		}
 	}
+	b.clearCommands(false)
 	if !l.network {
 		b.change(deployer.Change{Action: deployer.Create, Resource: "Network/" + networkName}, func(ctx context.Context, r *run) error { return r.h.ensureNetwork(ctx) })
 	}
@@ -211,7 +213,7 @@ func (t *Target) plan(ctx context.Context, h *host, l *live, app deployer.App, p
 		b.warn("the proxy runs %s and this library was made for %s; it is left alone, because replacing it interrupts every app on the server", l.proxyImage, proxyImage)
 	}
 	if len(cur) == 0 || len(fields) > 0 {
-		if err := b.newRelease(ctx, want, values, count, fields); err != nil {
+		if err := b.newRelease(ctx, want, values, count, fields, app.ReleaseCommand); err != nil {
 			return nil, err
 		}
 	} else if err := b.sameRelease(ctx, count); err != nil {
@@ -221,7 +223,8 @@ func (t *Target) plan(ctx context.Context, h *host, l *live, app deployer.App, p
 }
 
 // newRelease starts containers for want next to the old ones.
-func (b *builder) newRelease(ctx context.Context, want release, values map[string]string, count int, fields []deployer.FieldChange) error {
+func (b *builder) newRelease(ctx context.Context, want release, values map[string]string, count int, fields []deployer.FieldChange, command []string) error {
+	want.RanCommand = len(command) > 0
 	want.Time = time.Now().UTC().Truncate(time.Second)
 	want.ID = newID(want.Time)
 	history := b.l.releases()
@@ -236,6 +239,9 @@ func (b *builder) newRelease(ctx context.Context, want release, values map[strin
 	history = history[:min(maxHistory, len(history))]
 
 	b.step("looking for the image", func(ctx context.Context, r *run) error { return r.fetch(ctx, &want) })
+	if len(command) > 0 {
+		b.command(command, &want, values)
+	}
 	rev, policy := b.l.nextRevision(), policyTrial
 	if count == 0 {
 		policy = policyStopped // it still has to exist, because it holds the secrets
@@ -386,16 +392,21 @@ func (b *builder) route(final []string, rel *release, rev int) {
 	}
 }
 
-// create adds a new container. rel is completed by the step that fetches the image, so it is read again when this step runs.
-func (b *builder) create(name string, rev int, rel *release, history []release, values map[string]string, policy container.RestartPolicyMode, fields []deployer.FieldChange) {
-	masked := map[string]string{}
+// masked returns the variables of a release as they may be shown.
+func (b *builder) masked(rel release, values map[string]string) map[string]string {
+	out := map[string]string{}
 	for k, v := range values {
-		masked[k] = redact.Mask
+		out[k] = redact.Mask
 		if _, plain := rel.Env[k]; plain {
-			masked[k] = b.h.red.String(v)
+			out[k] = b.h.red.String(v)
 		}
 	}
-	spec := containerSpec(b.l.app, name, rev, *rel, history, masked, policy)
+	return out
+}
+
+// create adds a new container. rel is completed by the step that fetches the image, so it is read again when this step runs.
+func (b *builder) create(name string, rev int, rel *release, history []release, values map[string]string, policy container.RestartPolicyMode, fields []deployer.FieldChange) {
+	spec := containerSpec(b.l.app, name, rev, *rel, history, b.masked(*rel, values), policy)
 	spec.Config.Image = rel.Image
 	delete(spec.Config.Labels, labelRelease) // these repeat the variables
 	delete(spec.Config.Labels, labelHistory)
@@ -630,6 +641,9 @@ func (t *Target) planRollback(ctx context.Context, h *host, l *live, name, id st
 	if err != nil {
 		return nil, err
 	}
+	if slices.ContainsFunc(rels[:i], func(r release) bool { return r.RanCommand }) {
+		p.Warnings = append(p.Warnings, oneoff.Stays)
+	}
 	for _, k := range rel.Secrets {
 		if !slices.Contains(cur.Secrets, k) {
 			p.Warnings = append(p.Warnings, fmt.Sprintf("the release used secret %s, which is no longer set; it starts without it", k))
@@ -646,7 +660,8 @@ func (t *Target) planDestroy(ctx context.Context, h *host, l *live) (*deployer.P
 		b.change(deployer.Change{Action: deployer.Delete, Resource: "Route/" + l.app}, func(ctx context.Context, r *run) error { return r.h.forget(ctx, l.app) })
 	}
 	b.remove(l.replicas)
-	var rels []release
+	b.clearCommands(true)
+	rels := l.leftovers()
 	for _, r := range l.replicas {
 		rels = append(append(rels, r.rel), r.history...)
 	}

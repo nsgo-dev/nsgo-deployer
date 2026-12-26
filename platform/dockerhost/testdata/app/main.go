@@ -13,6 +13,13 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 { // as a release command: how long to take, and the exit code
+		fmt.Println("migrating to", os.Getenv("BUILD"), "with", os.Getenv("TOKEN"))
+		took, _ := time.ParseDuration(os.Args[1])
+		code, _ := strconv.Atoi(os.Args[2])
+		time.Sleep(took)
+		os.Exit(code)
+	}
 	fmt.Println("starting", os.Getenv("BUILD"), os.Getenv("NOTE"))
 	if os.Getenv("CRASH") != "" {
 		fmt.Println("cannot use token", os.Getenv("TOKEN"))

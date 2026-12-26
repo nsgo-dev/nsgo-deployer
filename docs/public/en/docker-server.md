@@ -73,6 +73,12 @@ Give each app its own domains. An app without any answers every name that no oth
 
 For a second target on the same server, give it a [`name`](project-file.md#a-name-for-a-target) of its own. Changing the name of a target that is deployed already makes a second app, and the old one keeps running. It also keeps its domains, so a deploy under the new name with the same ones is refused until the old app is gone.
 
+## Release command
+
+The [`releaseCommand`](project-file.md#release-command) runs in a container named after the app, such as `web.release-command`, on the same network and with the same limits. It is removed at the end.
+
+If a deploy says that an earlier command still runs, and you know that it hangs, remove it on the server with `docker rm -f web.release-command`.
+
 ## Roll back
 
 A rollback brings back the image, command, variables, port and health path of one of up to five earlier releases. Domains and limits come from today's file, and secrets keep today's values.

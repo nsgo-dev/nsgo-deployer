@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/oneoff"
 )
 
 // TestEmptyVariable sets variables to nothing, which is not the same as removing them.
@@ -129,5 +130,48 @@ func TestGit(t *testing.T) {
 	runs(v1)
 	if _, err := target.PlanDestroy(t.Context(), "web"); !errors.Is(err, errors.ErrUnsupported) {
 		t.Errorf("destroy: %v", err)
+	}
+}
+
+// TestReleaseCommand runs one with each new release, and stops the deploy when it fails.
+func TestReleaseCommand(t *testing.T) {
+	t.Parallel()
+	app := deployer.App{Name: "web", Image: "registry.test/web:v1"}
+	target := New(app, 0)
+	plan := func(want ...string) *deployer.Plan {
+		t.Helper()
+		p, err := target.Plan(t.Context(), app)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, c := range p.Changes {
+			got = append(got, c.Resource)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("planned %q, want %q", got, want)
+		}
+		return p
+	}
+	app.Replicas, app.ReleaseCommand = new(2), []string{"migrate"}
+	plan("Deployment/web")
+	app.Image, app.ReleaseCommand = "registry.test/web:v2", []string{"migrate-broken"}
+	if err := plan("Job/web-release-command", "Deployment/web").Apply(t.Context(), nil); !errors.Is(err, deployer.ErrReleaseCommand) {
+		t.Errorf("got %v", err)
+	}
+	if s, err := target.Status(t.Context(), "web"); err != nil || s.Image != "registry.test/web:v1" || s.State != deployer.Running {
+		t.Errorf("status %+v, %v", s, err)
+	}
+	app.ReleaseCommand = []string{"migrate"}
+	if err := plan("Job/web-release-command", "Deployment/web").Apply(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	plan()
+	p, err := target.PlanRollback(t.Context(), "web", "web-7c9f4d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Changes) != 1 || !slices.Contains(p.Warnings, oneoff.Stays) {
+		t.Errorf("the rollback plans %+v and warns %q", p.Changes, p.Warnings)
 	}
 }

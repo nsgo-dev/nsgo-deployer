@@ -42,7 +42,7 @@ const (
 
 	// releaseAnnotation sits in the pod template, so every release gets its own ReplicaSet.
 	releaseAnnotation = "nsgo-deployer/release"
-	// templateAnnotation records the pod template as we sent it, with the app's port, health path and variable names. The Deployment controller copies it to the ReplicaSet, where a rollback finds which fields were ours and which were defaults or someone else's.
+	// templateAnnotation records the pod template as we sent it, with the app's port, health path and variable names, and whether the release ran a release command. The Deployment controller copies it to the ReplicaSet, where a rollback finds which fields were ours and which were defaults or someone else's.
 	templateAnnotation = "nsgo-deployer/template"
 	// healthyAnnotation is put on a ReplicaSet once its release was healthy.
 	healthyAnnotation = "nsgo-deployer/healthy"
@@ -62,7 +62,7 @@ type Config struct {
 	Adopt           bool            `json:"-"`                         // take over a same-named Deployment and Service
 }
 
-// Target deploys to one namespace of one cluster. Each caller needs to read and write Deployments, Services and Secrets to read and patch ReplicaSets, and to read Pods, their logs and Events there.
+// Target deploys to one namespace of one cluster. Each caller needs to read and write Deployments, Services and Secrets to read and patch ReplicaSets, and to read Pods, their logs and Events there. An app with a release command also needs the right to create, get, list, patch and delete Jobs.
 type Target struct {
 	context, server string // for Destination
 	cfg             Config
@@ -179,6 +179,7 @@ var (
 	services    = kind{"Service", schema.GroupVersionResource{Version: "v1", Resource: "services"}}
 	secrets     = kind{"Secret", schema.GroupVersionResource{Version: "v1", Resource: "secrets"}}
 	replicaSets = kind{"ReplicaSet", schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "replicasets"}}
+	jobs        = kind{"Job", schema.GroupVersionResource{Group: "batch", Version: "v1", Resource: "jobs"}}
 	pods        = kind{"Pod", schema.GroupVersionResource{Version: "v1", Resource: "pods"}}
 	events      = kind{"Event", schema.GroupVersionResource{Version: "v1", Resource: "events"}}
 )

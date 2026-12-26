@@ -291,12 +291,12 @@ func TestWarnings(t *testing.T) {
 func TestOnlyTheImage(t *testing.T) {
 	w := newWorld(t)
 	target := w.target(nil)
-	app := deployer.App{Name: "web", Image: image("2.9.0"), Env: map[string]string{"A": marker}, Command: []string{"serve", marker}, Port: 80, HealthPath: "/", Replicas: new(2)}
+	app := deployer.App{Name: "web", Image: image("2.9.0"), Env: map[string]string{"A": marker}, Command: []string{"serve", marker}, ReleaseCommand: []string{"migrate", marker}, Port: 80, HealthPath: "/", Replicas: new(2)}
 	p, err := target.Plan(t.Context(), app)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "only the image is deployed here: env, command, port, healthPath, replicas of this app come from its manifests in Git"; p.Warnings[0] != want {
+	if want := "only the image is deployed here: env, command, releaseCommand, port, healthPath, replicas of this app come from its manifests in Git"; p.Warnings[0] != want {
 		t.Errorf("warns %q", p.Warnings)
 	}
 	if strings.Contains(strings.Join(p.Warnings, ""), marker) {

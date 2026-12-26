@@ -17,6 +17,7 @@ import (
 	"github.com/moby/moby/client"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/oneoff"
 )
 
 // run is one Apply.
@@ -24,11 +25,14 @@ type run struct {
 	t       *Target
 	h       *host
 	l       *live
-	say     func(string)
+	say     func(string)      // names what is being done now
+	tell    func(string)      // passes on what is only read
 	ids     map[string]string // container name to ID
 	created []string          // IDs
 	revived []string          // IDs of containers that were stopped on purpose before
 	pulled  string            // ID of an image this run brought to the server
+	oneOff  string            // ID of the container of the release command, as long as it is there
+	left    error             // why that container could not be removed after a failure
 	alive   func()            // tells the watchdog that something happened
 }
 
@@ -48,12 +52,16 @@ func (b *builder) apply(parent context.Context, emit func(deployer.Event)) error
 	defer watchdog.Stop()
 	defer context.AfterFunc(h.lost, func() { cancel(context.Cause(h.lost)) })()
 
+	var r *run
 	doing := "reading the state of " + b.l.app
 	explain := func(err error) error {
 		if ctx.Err() != nil && parent.Err() == nil {
 			err = context.Cause(ctx)
 		}
-		if !errors.Is(err, deployer.ErrUnhealthy) && !errors.Is(err, deployer.ErrStale) {
+		if r != nil {
+			err = oneoff.Left(err, "container "+commandName(b.l.app), r.left)
+		}
+		if !failed(err) {
 			err = fmt.Errorf("while %s: %w", doing, err)
 		}
 		return h.red.Error(err)
@@ -65,22 +73,26 @@ func (b *builder) apply(parent context.Context, emit func(deployer.Event)) error
 	if l.fingerprint() != b.l.fingerprint() {
 		return fmt.Errorf("%w: the containers or the route of %s are not the same any more", deployer.ErrStale, b.l.app)
 	}
-	r := &run{t: b.t, h: h, l: l, ids: map[string]string{}, alive: func() { watchdog.Reset(limit) }}
+	r = &run{t: b.t, h: h, l: l, ids: map[string]string{}, alive: func() { watchdog.Reset(limit) }}
 	for _, c := range l.replicas {
 		r.ids[c.name] = c.id
 	}
-	done := map[string]int{} // container ID to the finished change that created or started it
+	defer func() { _ = r.dropCommand(parent) }() // the next deploy tries again
+	done := map[string]int{}                     // container ID to the finished change that created or started it
 	for _, s := range b.steps {
 		doing = s.doing
 		r.alive()
-		r.say = func(msg string) {
-			doing = msg
+		r.tell = func(msg string) {
 			r.alive()
 			emit(deployer.Event{Change: s.change, Message: h.red.String(msg)})
 		}
+		r.say = func(msg string) {
+			doing = msg
+			r.tell(msg)
+		}
 		if err := s.do(ctx, r); err != nil {
 			// Only a release that failed is taken down. After a cancelled wait or a lost connection it may still succeed by itself, and planning again cleans up.
-			if errors.Is(err, deployer.ErrUnhealthy) || errors.Is(err, deployer.ErrStale) {
+			if failed(err) {
 				r.alive()
 				err = errors.Join(err, r.undo(ctx, func(id string) {
 					if i, ok := done[id]; ok {
@@ -102,6 +114,11 @@ func (b *builder) apply(parent context.Context, emit func(deployer.Event)) error
 		}
 	}
 	return nil
+}
+
+// failed reports whether err is a verdict on the release and not on the connection or on us.
+func failed(err error) bool {
+	return errors.Is(err, deployer.ErrUnhealthy) || errors.Is(err, deployer.ErrReleaseCommand) || errors.Is(err, deployer.ErrStale)
 }
 
 // undo removes what this run started, and calls undone with the ID of each container it is finished with. The old release was never touched.
@@ -207,6 +224,10 @@ func (r *run) create(ctx context.Context, spec client.ContainerCreateOptions) er
 		// Somebody may have finished a whole deploy between our look at the server and now, and then the name was free again.
 		if err := r.alone(ctx); err != nil {
 			return err
+		}
+		// From here on this container says that the release is under way.
+		if err := r.dropCommand(ctx); err != nil {
+			r.tell("the container of the release command could not be removed; the next deploy does it: " + err.Error())
 		}
 	}
 	if spec.HostConfig.RestartPolicy.Name == policyStopped {

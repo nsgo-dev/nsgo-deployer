@@ -128,6 +128,8 @@ if errors.As(err, &failed) {
 switch {
 case errors.Is(err, deployer.ErrStale):
 	// 计划生成后有变化：重新生成计划并显示。
+case errors.Is(err, deployer.ErrReleaseCommand):
+	// App.ReleaseCommand 失败了：新版本没有启动过，旧版本仍在运行。
 case errors.Is(err, deployer.ErrUnhealthy):
 	// 版本没有变健康：回滚，或修好应用再部署。
 case errors.Is(err, deployer.ErrPending):

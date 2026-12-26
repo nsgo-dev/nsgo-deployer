@@ -238,6 +238,55 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The second container never ends, so the Job of the release command never completes by itself.
+	beside := target(`{"spec":{"template":{"spec":{"terminationGracePeriodSeconds":2,"containers":[{"name":"beside","image":"docker.io/library/busybox:1.37","args":["sleep","3600"]}]}}}}`)
+	migrates := func(version, image, script string) deployer.App {
+		return deployer.App{Name: "migrates", Image: image, Command: []string{"sleep", "3600"}, Env: map[string]string{"VERSION": version}, ReleaseCommand: []string{"sh", "-c", script}, Secrets: map[string]deployer.Secret{"TOKEN": deployer.NewSecret("migrates-" + marker)}}
+	}
+	const busybox = "docker.io/library/busybox:1.37"
+	noJob := func() {
+		t.Helper()
+		eventually(t, 30*time.Second, "the Job to be gone", func() error {
+			l, err := kube.BatchV1().Jobs("default").List(ctx, metav1.ListOptions{})
+			if err == nil && len(l.Items) > 0 {
+				err = fmt.Errorf("%s is left", l.Items[0].Name)
+			}
+			return err
+		})
+	}
+	ok(beside.Plan(ctx, migrates("1", busybox, "echo migrating with $TOKEN; sleep 2")))
+	noJob()
+	for script, want := range map[string]string{"echo migrating with $TOKEN; exit 3": "exit code 3", "exec tail /dev/zero": "OOMKilled"} {
+		err = apply(beside.Plan(ctx, migrates("2", busybox, script)))
+		if !errors.Is(err, deployer.ErrReleaseCommand) || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), marker) {
+			t.Errorf("the release command %q: %v", script, err)
+		}
+		noJob()
+	}
+	if err = apply(beside.Plan(ctx, migrates("2", busybox+"-nsd-no-such-tag", "true"))); !errors.Is(err, deployer.ErrReleaseCommand) || !strings.Contains(err.Error(), "ErrImagePull") && !strings.Contains(err.Error(), "ImagePullBackOff") {
+		t.Errorf("a release command without an image: %v", err)
+	}
+	noJob()
+	p, err := beside.Plan(ctx, migrates("2", busybox, "echo migrating; sleep 3600"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopping, stopIt := context.WithCancel(ctx)
+	defer stopIt()
+	err = p.Apply(stopping, func(e deployer.Event) {
+		if strings.HasSuffix(e.Message, "migrating") {
+			stopIt()
+		}
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("a release command that is stopped: %v", err)
+	}
+	noJob()
+	if s, err := beside.Status(ctx, "migrates"); err != nil || s.State != deployer.Running || s.Ready != 1 {
+		t.Errorf("after release commands that failed: %+v %v", s, err)
+	}
+	ok(beside.PlanDestroy(ctx, "migrates"))
+
 	releases, err := good.Releases(ctx, "web")
 	if err != nil {
 		t.Fatal(err)

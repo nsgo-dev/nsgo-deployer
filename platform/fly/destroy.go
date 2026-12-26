@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,13 +32,13 @@ func (t *Target) planDestroy(ctx context.Context, app string) (*deployer.Plan, e
 	if len(s.foreign) > 0 && !t.cfg.Adopt {
 		return nil, fmt.Errorf("%w: app %s also has %s; delete the app on Fly, or set Config.Adopt in Go", deployer.ErrNotOwned, app, names(s.foreign))
 	}
-	if len(s.ours) == 0 && !t.cfg.Adopt {
+	if len(s.ours)+len(s.commands) == 0 && !t.cfg.Adopt {
 		return nil, fmt.Errorf("%w: app %s has no Machines, so nothing shows that this library made it; delete it on Fly, or set Config.Adopt in Go", deployer.ErrNotOwned, app)
 	}
 	if err := t.noHoldings(ctx, app); err != nil {
 		return nil, err
 	}
-	s.ours = append(s.ours, s.foreign...)
+	s.ours = slices.Concat(s.ours, s.foreign, s.commands)
 	j := &job{t: t, app: app, snap: s, destroys: true}
 	for _, m := range s.ours {
 		j.change(deployer.Change{Action: deployer.Delete, Resource: m.resource()})

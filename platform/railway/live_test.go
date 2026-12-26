@@ -549,6 +549,99 @@ func TestLiveRollback(t *testing.T) {
 	wantError(t, err, deployer.ErrNoRelease)
 }
 
+// TestLiveReleaseCommand also logs what Railway does not document: which deployments run the pre-deploy command, and how their events and logs show it.
+func TestLiveReleaseCommand(t *testing.T) {
+	t.Parallel()
+	x := newLive(t, public)
+	app := func(note, script string) deployer.App {
+		return x.echo(func(a *deployer.App) { a.Env["NOTE"], a.ReleaseCommand = note, []string{"sh", "-c", script} })
+	}
+	try := func(app deployer.App, stopAt string) error {
+		t.Helper()
+		_, err := x.try(func() (*deployer.Plan, error) {
+			p, err := x.Plan(t.Context(), app)
+			if err != nil {
+				return nil, err
+			}
+			return deployer.NewPlan(p.Changes, p.Warnings, func(ctx context.Context, emit func(deployer.Event)) error {
+				ctx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				start := time.Now()
+				return p.Apply(ctx, func(e deployer.Event) {
+					emit(e)
+					t.Logf("%5.1fs %s", time.Since(start).Seconds(), e.Message)
+					if stopAt != "" && strings.Contains(e.Message, stopAt) {
+						cancel()
+					}
+				})
+			}), nil
+		})
+		t.Logf("ended with %v", err)
+		return err
+	}
+	// look logs the events and the output of the newest deployment once it has come to rest.
+	look := func(what string) {
+		t.Helper()
+		var d deployment
+		for range 90 {
+			l, err := x.load(t.Context(), x.name, 20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d = l.state.latest(); d.up() || d.ended() {
+				break
+			}
+			time.Sleep(2 * time.Second)
+		}
+		var out any
+		if err := x.api.do(t.Context(), opSteps, map[string]any{"id": d.ID, "limit": 50}, &out); err != nil {
+			t.Errorf("%s: %v", what, err)
+		}
+		x.record(what)
+		t.Logf("%s: deployment %s is %s: %s", what, d.ID, d.Status, strings.ReplaceAll(fmt.Sprint(out), liveMarker, "[secret]"))
+	}
+	const script = "echo migrating with $TOKEN and 'two  spaces'; sleep 5; echo migrated"
+	app1 := app("first", script)
+	if err := try(app1, ""); err != nil {
+		t.Fatal(err)
+	}
+	x.settled(app1)
+	look("the first deploy")
+	first := x.status().Release
+
+	var redone struct {
+		Deployment named `json:"deploymentRedeploy"`
+	}
+	x.raw(`mutation Redeploy($id: String!) { deploymentRedeploy(id: $id) { id } }`, map[string]any{"id": first}, &redone)
+	look("a redeploy")
+	app2 := app("first", script)
+	app2.Replicas = new(2)
+	if err := try(app2, ""); err != nil {
+		t.Error(err)
+	}
+	look("two replicas")
+
+	wantError(t, try(app("second", "echo migrating with $TOKEN; exit 3"), ""), deployer.ErrReleaseCommand, "[secret]")
+	look("a command that fails")
+	wantError(t, try(app("second", "echo migrating; sleep 3600"), "release command: migrating"), context.Canceled)
+	look("a command that was cancelled")
+	x.env("first") // still serves
+
+	third := app("third", script)
+	third.Image = "mendhak/http-https-echo:36"
+	if err := try(third, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.try(func() (*deployer.Plan, error) { return x.PlanRollback(t.Context(), x.name, first) }); err != nil {
+		t.Fatal(err)
+	}
+	look("a rollback")
+	if deploy, _ := x.config()["deploy"].(map[string]any); deploy["preDeployCommand"] != nil {
+		t.Errorf("the rollback left the pre-deploy command %v", deploy["preDeployCommand"])
+	}
+	x.destroy()
+}
+
 func TestLiveNotOurs(t *testing.T) {
 	t.Parallel()
 	x := newLive(t)

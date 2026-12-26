@@ -57,6 +57,7 @@ func (t *Target) plan(ctx context.Context, app deployer.App) (*deployer.Plan, er
 		declared: declared, supplied: map[string]string{}, env: sortedKeys(app.RuntimeEnv()), patched: patchPaths(t.cfg.MachinePatch),
 		// Without a command, render takes ours away. If every Machine has ours, there is none of somebody else's to hide, and the plan can show what goes.
 		command: len(app.Command) > 0 || !slices.ContainsFunc(s.ours, func(m *machine) bool { return m.meta(metaCommand) == "" }),
+		args:    app.ReleaseCommand,
 		want: func(m *machine) (map[string]any, error) {
 			if m == nil {
 				return t.render(app, nil)
@@ -120,6 +121,11 @@ type job struct {
 	command  bool           // no wanted config has an init.cmd that is not from the app
 	sample   map[string]any // one rendered config, for warnings
 
+	args   []string       // the release command
+	oneOff map[string]any // the config of the Machine that runs it
+	once   int            // index of the change that runs it, or -1
+	left   []leftover
+
 	addresses []address
 	secrets   int // index of the change that writes secrets, or -1
 	drop      map[string]string
@@ -132,6 +138,8 @@ type job struct {
 	version uint64 // secrets version of our own write
 	digests map[string]string
 	release string
+	ran     string   // for metaRan: whether a release command ran for the release
+	running *machine // the one of the release command, until dropCommand
 	emit    func(deployer.Event)
 }
 
@@ -191,13 +199,17 @@ func (j *job) build(ctx context.Context, replicas *int) error {
 		missing = max(missing, len(moving)-len(keep))
 	}
 
+	j.clearCommands()
 	j.planSecrets()
 
-	// New Machines come first: if the release is broken, that shows while the old Machines still serve.
 	var from *machine
 	if all := append(slices.Clone(keep), extra...); len(all) > 0 {
 		from = all[0]
 	}
+	if err := j.planCommand(keep, from); err != nil {
+		return err
+	}
+	// New Machines come first: if the release is broken, that shows while the old Machines still serve.
 	taken := map[string]bool{}
 	for _, m := range append(slices.Clone(s.ours), s.foreign...) {
 		taken[m.Name] = true

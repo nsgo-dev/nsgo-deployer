@@ -98,7 +98,7 @@ nsgo-deploy apply production -yes -image "ghcr.io/acme/web@$DIGEST"
 | `deployment` | 运行应用的 Deployment；不写时用与应用同名的，或者唯一的那个 |
 | `pullRequest` | 设为 `true` 时打开[拉取请求](#拉取请求)，而不是直接提交到分支 |
 
-应用的设置里只用到 `name` 和 `image`。写了 `env`、`secrets`、`command`、`port`、`healthPath` 或 `replicas` 时，计划会给出警告：这些请在清单里修改。
+应用的设置里只用到 `name` 和 `image`。写了 `env`、`secrets`、`command`、`releaseCommand`、`port`、`healthPath` 或 `replicas` 时，计划会给出警告：这些请在清单里修改。需要发布命令时，请在清单里加一个带注解 `argocd.argoproj.io/hook: PreSync` 的 Job。
 
 两个目标指向同一个 Application 的同一个 Deployment 时会被拒绝。如果一个 Application 有多个 Deployment，请在每个目标里写上 `deployment`。同一个集群里的 staging 和 production 是两个 Application，请在每个目标里写上 `application`。
 

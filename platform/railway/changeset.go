@@ -121,7 +121,7 @@ func deploys(changes []change) bool {
 	})
 }
 
-// native renders the change set for people, with every variable masked unless show allows its name, and with values taken out of the start command.
+// native renders the change set for people, with every variable masked unless show allows its name, and with values taken out of the start command and the pre-deploy command.
 func native(cs changeSet, show func(name string) bool, values *redact.Redactor) json.RawMessage {
 	cs.Changes = slices.Clone(cs.Changes)
 	for i, c := range cs.Changes {
@@ -158,6 +158,9 @@ func maskDeploy(deploy map[string]any, values *redact.Redactor) map[string]any {
 	if command, ok := deploy["startCommand"].(string); ok {
 		deploy["startCommand"] = values.String(command)
 	}
+	if command, ok := deploy["preDeployCommand"].([]string); ok {
+		deploy["preDeployCommand"] = []string{values.String(commandLines(command).String())}
+	}
 	return deploy
 }
 
@@ -168,6 +171,9 @@ type record struct {
 	created      bool     // the change set creates the service
 	env, secrets []string // names this package gave a value
 	command      bool     // this package set the start command
+	release      bool     // this package set the pre-deploy command
+	ran          bool     // a deployment that this package started ran a release command
+	before       string   // the newest deployment before the last such one
 	ports        []int    // where a domain set up for the app may still point: its port, and the one before until the domain has followed
 	deploys      bool
 	previous     string   // the newest deployment before a change set that deploys
@@ -194,6 +200,12 @@ func (r record) message(app, title string) string {
 	}
 	if r.command {
 		parts = append(parts, "command")
+	}
+	if r.release {
+		parts = append(parts, "release")
+	}
+	if r.ran {
+		parts = append(parts, "ran="+r.before)
 	}
 	if len(r.ports) > 0 {
 		ports := make([]string, len(r.ports))
@@ -232,6 +244,10 @@ func parseRecord(message, app string) (record, bool) {
 			r.secrets = strings.Split(value, ",")
 		case "command":
 			r.command = true
+		case "release":
+			r.release = true
+		case "ran":
+			r.ran, r.before = true, value
 		case "ports":
 			for p := range strings.SplitSeq(value, ",") {
 				if n, err := strconv.Atoi(p); err == nil {
@@ -254,9 +270,9 @@ type history struct {
 	at     time.Time // when last was applied
 	others int       // applied changes to the service after last, made by someone else
 	theirs []string  // variables those changes set
-	// theirCommand says that one of those changes set the start command.
-	theirCommand bool
-	newest       struct {
+	// theirCommand says that one of those changes set the start command, theirRelease the pre-deploy command.
+	theirCommand, theirRelease bool
+	newest                     struct {
 		record
 		services map[string]json.RawMessage
 	} // the newest record, applied or not
@@ -305,8 +321,9 @@ func readHistory(patches []patch, app, serviceID string) history {
 		var settings map[string]any
 		_ = json.Unmarshal(parts["deploy"], &settings)
 		h.theirCommand = h.theirCommand || settings["startCommand"] != nil
+		h.theirRelease = h.theirRelease || settings["preDeployCommand"] != nil
 	}
-	h.others, h.theirs, h.theirCommand = 0, nil, false // nothing of ours to compare with
+	h.others, h.theirs, h.theirCommand, h.theirRelease = 0, nil, false, false // nothing of ours to compare with
 	return h
 }
 

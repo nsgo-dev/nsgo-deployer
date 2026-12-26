@@ -67,6 +67,8 @@ When the scope you bind in ends, so does every call to the target, a running app
 
 `Resume` is for a target of your own that hands its plans to a server. It shows `plan` as already confirmed and calls its `Apply` at once, so make it with `deployer.NewPlan` and let its function follow the running apply instead of starting one.
 
+A target of your own has to refuse the fields of `deployer.App` that it cannot carry out, or warn about them in the plan. That matters most for `ReleaseCommand`: a release that starts without its migration may not work.
+
 ## Let the user take over an app
 
 A deploy is refused if something else created the app. Set `TakeOver` to offer a **Take over…** button there:

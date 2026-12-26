@@ -85,6 +85,7 @@ stoppedDetail: "Changes already made stay, and the platform may go on with the r
 stale: "The live state changed after this plan was made"
 staleDetail: "Nothing more was changed. Plan again to see what is different now."
 unhealthy: "The new release did not become healthy"
+releaseCommandFailed: "The release command failed"
 applyFailed: "Could not finish"
 planAgain: "Plan again"
 follow: "Follow"

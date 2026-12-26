@@ -26,6 +26,7 @@ targets:
 | Deployment、Service、Secret | 读和写 |
 | ReplicaSet | 读和 patch |
 | Pod 及其日志、Event | 读 |
+| Job，应用写了 [`releaseCommand`](#发布命令) 时 | 读、创建、patch 和删除 |
 
 ## 设置
 
@@ -69,6 +70,16 @@ k8s:
 ```
 
 它不能修改镜像、应用的变量或副本数；应用写了 [`command`](project-file.md#启动命令) 时，也不能修改 `args`。Kubernetes 里名为 `command` 的字段是入口程序，`deploymentPatch` 可以设置它。计划里，由它设置的值显示为 `[secret]`。
+
+## 发布命令
+
+[`releaseCommand`](project-file.md#发布命令) 在一个以应用命名的 Job 里运行，例如 `web-release-command`，结束后会被移除。它的 Pod 就是新版本的 Pod，包含 `deploymentPatch` 加上的全部内容，例如存储卷、服务账户或边车容器。不同之处是：
+
+- 它没有探针和端口，应用的容器没有生命周期钩子，也没有 Service 和 Deployment 用来选择 Pod 的标签，也没有分散副本的规则。
+- 只能由一个节点挂载的存储卷（例如 `ReadWriteOnce`）会让它无法启动，如果它被分到与正在运行的 Pod 不同的节点。这时部署会带着这个原因结束。
+- 如果 NetworkPolicy 按标签 `nsgo-deployer/app` 允许应用访问数据库，它不包括在内。请同时允许 `nsgo-deployer/release-command: web`。
+
+如果部署提示较早的命令仍在运行，而你知道它卡住了，请用 `kubectl delete job -n web web-release-command` 删除它。
 
 ## 回滚
 

@@ -26,6 +26,7 @@ The user or service account needs these rights in the namespace:
 | Deployments, Services, Secrets | Read and write |
 | ReplicaSets | Read and patch |
 | Pods, their logs, Events | Read |
+| Jobs, if the app has a [`releaseCommand`](#release-command) | Read, create, patch and delete |
 
 ## Settings
 
@@ -69,6 +70,16 @@ k8s:
 ```
 
 It cannot change the image, the app's variables or the replica count, nor `args` if the app has a [`command`](project-file.md#command). The entrypoint is the field that Kubernetes calls `command`, and a patch may set it. A plan shows the values a patch sets as `[secret]`.
+
+## Release command
+
+The [`releaseCommand`](project-file.md#release-command) runs in a Job named after the app, such as `web-release-command`, which is removed at the end. Its Pod is the one of the new release, with everything `deploymentPatch` adds, such as volumes, a service account or sidecars. These parts differ:
+
+- It has no probes, no ports, no lifecycle hooks on the app's container, none of the labels the Service and the Deployment select by, and no rules that spread replicas.
+- A volume that only one node can mount, such as `ReadWriteOnce`, holds it back if it lands on another node than the running Pod. The deploy then ends with that reason.
+- A NetworkPolicy that lets the app reach its database by the label `nsgo-deployer/app` does not cover it. Allow `nsgo-deployer/release-command: web` too.
+
+If a deploy says that an earlier command still runs, and you know that it hangs, remove it with `kubectl delete job -n web web-release-command`.
 
 ## Roll back
 

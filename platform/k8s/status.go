@@ -13,6 +13,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/internal/kube"
@@ -37,7 +38,7 @@ func (t *Target) evidence(ctx context.Context, p *corev1.Pod) string {
 		return ""
 	}
 	var out strings.Builder
-	if w := t.lastWarning(ctx, p); w != "" {
+	if w := t.lastWarning(ctx, p.UID); w != "" {
 		out.WriteString("\nlast warning: " + w)
 	}
 	if lines := t.tail(ctx, p); lines != "" {
@@ -46,9 +47,9 @@ func (t *Target) evidence(ctx context.Context, p *corev1.Pod) string {
 	return out.String()
 }
 
-// lastWarning returns the newest warning event of a pod, such as a failing health check.
-func (t *Target) lastWarning(ctx context.Context, p *corev1.Pod) string {
-	all, err := list[corev1.Event](ctx, t, events, metav1.ListOptions{FieldSelector: "type=Warning,involvedObject.uid=" + string(p.UID)})
+// lastWarning returns the newest warning event of the object with this uid, such as a failing health check of a pod.
+func (t *Target) lastWarning(ctx context.Context, uid types.UID) string {
+	all, err := list[corev1.Event](ctx, t, events, metav1.ListOptions{FieldSelector: "type=Warning,involvedObject.uid=" + string(uid)})
 	if err != nil || len(all) == 0 {
 		return ""
 	}
@@ -110,7 +111,7 @@ func (t *Target) status(ctx context.Context, app string) (deployer.Status, error
 		tr := kube.Diagnose(p)
 		if tr.Text == "" && p.Status.Phase == corev1.PodRunning && !kube.Ready(p) {
 			// Running but not ready is normal for a moment. An event says when a check actually failed.
-			if w := t.lastWarning(ctx, p); w != "" {
+			if w := t.lastWarning(ctx, p.UID); w != "" {
 				tr.Text = "pod " + p.Name + ": " + w
 			}
 		}

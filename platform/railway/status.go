@@ -50,7 +50,7 @@ func (t *Target) Status(ctx context.Context, app string) (deployer.Status, error
 	switch {
 	case latest.failed():
 		s.State = deployer.Failing
-		reasons, err := t.reasons(ctx, c, latest)
+		reasons, _, err := t.reasons(ctx, c, latest)
 		if err != nil {
 			return deployer.Status{}, err
 		}

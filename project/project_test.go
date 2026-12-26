@@ -298,29 +298,34 @@ func TestRoundTrip(t *testing.T) {
 
 func TestParseRefuses(t *testing.T) {
 	for name, tc := range map[string]struct{ edit, with, want string }{
-		"typo":                        {"healthPath", "healthpth", "healthpth"},
-		"token in file":               {"org: personal", "org: personal, token: abc", "token"},
-		"adopt on Fly":                {"org: personal", "org: personal, adopt: true", "adopt"},
-		"adopt on a Docker host":      {"user: deploy", "user: deploy, adopt: true", "adopt"},
-		"adopt on Kubernetes":         {"context: kind-dev", "context: kind-dev, adopt: true", "adopt"},
-		"kubeconfig path":             {"context: kind-dev", "kubeconfig: /tmp/evil", "kubeconfig"},
-		"two platforms":               {"    replicas: 3", "    k8s: {}", "exactly one"},
-		"bad app":                     {"name: web", "name: Web!", "app name"},
-		"bad name of a target":        {"    replicas: 3", "    name: Web!", `target production: app name "Web!"`},
-		"empty name of a target":      {"    replicas: 3", `    name: ""`, "target production: name is empty"},
-		"no name of a target":         {"    replicas: 3", "    name:", "target production: name is empty"},
-		"secret as env":               {"LOG: warn", "API_KEY: abc", "both an env"},
-		"argocd env":                  {"pullRequest: true}", "pullRequest: true}\n    env: {LOG: warn}", "target cluster: env, command and replicas cannot be set for argocd"},
-		"argocd replicas":             {"pullRequest: true}", "pullRequest: true}\n    replicas: 2", "target cluster: env, command and replicas cannot be set for argocd"},
-		"argocd command":              {"pullRequest: true}", "pullRequest: true}\n    command: []", "target cluster: env, command and replicas cannot be set for argocd"},
-		"command as a string":         {"healthPath: /up", "command: bundle exec sidekiq", "app: command is not a list"},
-		"command of a target":         {"replicas: 3", "command: bundle exec sidekiq", "target production: command is not a list"},
-		"command with a number":       {"healthPath: /up", "command: [sleep, 1.10]", "app: argument 2 of the command is not text: put it in quotes"},
-		"command without a value":     {"replicas: 3", "command: [~]", "target production: argument 1 of the command is not text: put it in quotes"},
-		"empty command":               {"healthPath: /up", `command: [""]`, "the command starts with an empty argument"},
-		"argocd and k8s":              {"pullRequest: true}", "pullRequest: true}\n    k8s: {}", "found 2"},
-		"token in the repository":     {"git@github.com:acme/deploy.git", "https://hidden-token@github.com/acme/deploy.git", "user name, password or token"},
-		"a program as the repository": {"git@github.com:acme/deploy.git", "ext::sh -c hidden-token", "https or ssh Git address"},
+		"typo":                          {"healthPath", "healthpth", "healthpth"},
+		"token in file":                 {"org: personal", "org: personal, token: abc", "token"},
+		"kubeconfig path":               {"context: kind-dev", "kubeconfig: /tmp/evil", "kubeconfig"},
+		"two platforms":                 {"    replicas: 3", "    k8s: {}", "exactly one"},
+		"bad app":                       {"name: web", "name: Web!", "app name"},
+		"bad name of a target":          {"    replicas: 3", "    name: Web!", `target production: app name "Web!"`},
+		"empty name of a target":        {"    replicas: 3", `    name: ""`, "target production: name is empty"},
+		"no name of a target":           {"    replicas: 3", "    name:", "target production: name is empty"},
+		"secret as env":                 {"LOG: warn", "API_KEY: abc", "both an env"},
+		"argocd env":                    {"pullRequest: true}", "pullRequest: true}\n    env: {LOG: warn}", "target cluster: env, command, releaseCommand and replicas cannot be set for argocd"},
+		"argocd replicas":               {"pullRequest: true}", "pullRequest: true}\n    replicas: 2", "target cluster: env, command, releaseCommand and replicas cannot be set for argocd"},
+		"argocd command":                {"pullRequest: true}", "pullRequest: true}\n    command: []", "target cluster: env, command, releaseCommand and replicas cannot be set for argocd"},
+		"command as a string":           {"healthPath: /up", "command: bundle exec sidekiq", "app: command is not a list"},
+		"command of a target":           {"replicas: 3", "command: bundle exec sidekiq", "target production: command is not a list"},
+		"command with a number":         {"healthPath: /up", "command: [sleep, 1.10]", "app: argument 2 of the command is not text: put it in quotes"},
+		"command without a value":       {"replicas: 3", "command: [~]", "target production: argument 1 of the command is not text: put it in quotes"},
+		"empty command":                 {"healthPath: /up", `command: [""]`, "the command starts with an empty argument"},
+		"argocd and k8s":                {"pullRequest: true}", "pullRequest: true}\n    k8s: {}", "found 2"},
+		"token in the repository":       {"git@github.com:acme/deploy.git", "https://hidden-token@github.com/acme/deploy.git", "user name, password or token"},
+		"a program as the repository":   {"git@github.com:acme/deploy.git", "ext::sh -c hidden-token", "https or ssh Git address"},
+		"argocd release command":        {"pullRequest: true}", "pullRequest: true}\n    releaseCommand: []", "target cluster: env, command, releaseCommand and replicas cannot be set for argocd"},
+		"release command as a string":   {"healthPath: /up", "releaseCommand: bin/rails db:migrate", "app: releaseCommand is not a list: write each argument as an element of its own, such as [bin/rails, db:migrate]"},
+		"release command of a target":   {"replicas: 3", "releaseCommand: migrate", "target production: releaseCommand is not a list"},
+		"release command with a number": {"healthPath: /up", "releaseCommand: [migrate, 1.10]", "app: argument 2 of the release command is not text: put it in quotes"},
+		"empty release command":         {"healthPath: /up", `releaseCommand: [""]`, "the release command starts with an empty argument"},
+		"adopt on Fly":                  {"org: personal", "org: personal, adopt: true", "adopt"},
+		"adopt on a Docker host":        {"user: deploy", "user: deploy, adopt: true", "adopt"},
+		"adopt on Kubernetes":           {"context: kind-dev", "context: kind-dev, adopt: true", "adopt"},
 	} {
 		if _, err := Parse([]byte(strings.Replace(sample, tc.edit, tc.with, 1))); err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "hidden-token") {
 			t.Errorf("%s: %v", name, err)
@@ -500,20 +505,29 @@ contexts: [{name: staging, context: {cluster: s, user: u}}, {name: production, c
 
 // The command of a target replaces the app's, and an empty one stands for the image's own. All of it has to survive being written, as the desktop app does it.
 func TestCommand(t *testing.T) {
-	f, err := Parse([]byte(`app: {name: web, image: nginx, command: [bundle, exec, "a b", "8080"]}
+	for key, of := range map[string]func(deployer.App) []string{
+		"command":        func(a deployer.App) []string { return a.Command },
+		"releaseCommand": func(a deployer.App) []string { return a.ReleaseCommand },
+	} {
+		t.Run(key, func(t *testing.T) { testCommand(t, key, of) })
+	}
+}
+
+func testCommand(t *testing.T, key string, of func(deployer.App) []string) {
+	f, err := Parse([]byte(strings.ReplaceAll(`app: {name: web, image: nginx, command: [bundle, exec, "a b", "8080"]}
 targets:
   same: {fly: {org: acme, region: nrt}}
   blank: {name: web-blank, fly: {org: acme, region: nrt}, command: }
   own: {name: web-own, fly: {org: acme, region: nrt}, command: [migrate]}
-  image: {name: web-image, fly: {org: acme, region: nrt}, command: []}`))
+  image: {name: web-image, fly: {org: acme, region: nrt}, command: []}`, "command:", key+":")))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, how := range []string{"read", "written and read again"} {
 		for target, want := range map[string][]string{"same": {"bundle", "exec", "a b", "8080"}, "blank": {"bundle", "exec", "a b", "8080"}, "own": {"migrate"}, "image": {}} {
 			_, app, err := f.Open(target, Credentials{FlyToken: deployer.NewSecret("token")})
-			if err != nil || !slices.Equal(app.Command, want) {
-				t.Errorf("%s: %s runs %q, want %q (%v)", how, target, app.Command, want, err)
+			if err != nil || !slices.Equal(of(app), want) {
+				t.Errorf("%s: %s runs %q, want %q (%v)", how, target, of(app), want, err)
 			}
 		}
 		b, err := f.Marshal()

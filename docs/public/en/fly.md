@@ -55,6 +55,17 @@ Changing `region` makes new Machines there and then removes the old ones.
 - An app with one Machine is down for a few seconds during an update. Set `replicas` to 2 or more to avoid that.
 - Fly.io does not reveal secrets, so a plan lists every one you give a value for. A Machine restarts only if the value is new.
 
+## Release command
+
+The [`releaseCommand`](project-file.md#release-command) runs on a Machine of its own, such as `web-release-command`, with the size, variables and secrets of the new release. It has no services, checks or volume, is never restarted, and is destroyed at the end.
+
+- Fly.io tells only after a secret is written whether its value is new. If nothing else changes, the plan therefore shows the command, and the deploy leaves it out when no value was new.
+- If `machinePatch` sets `init.entrypoint`, that program runs with the release command as its arguments.
+- While it runs, the Machine may have an address in the app's private DNS.
+- As in `logs`, only the secret values set in your environment are hidden in its output, because Fly.io gives none back.
+
+If a deploy says that an earlier command still runs, and you know that it hangs, destroy that Machine on Fly.io.
+
 ## Change anything else
 
 ```yaml

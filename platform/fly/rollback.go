@@ -15,6 +15,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/oneoff"
 )
 
 // pin returns the image of a release by digest, so a tag that moved does not bring back something else. Fly keeps the resolved digest with the version; exact is false if it did not.
@@ -81,6 +82,9 @@ func (t *Target) planRollback(ctx context.Context, app, id string) (*deployer.Pl
 	}
 	r := all[i]
 	var warnings []string
+	if slices.ContainsFunc(all[:i], func(r *release) bool { return metaOf(r.config, metaRan) != "" }) {
+		warnings = append(warnings, oneoff.Stays)
+	}
 	image, exact, err := t.pin(ctx, app, r)
 	if err != nil {
 		return nil, err

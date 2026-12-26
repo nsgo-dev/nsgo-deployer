@@ -47,9 +47,19 @@ Railway stores the command as one line, and NSGo Deployer puts arguments with sp
 
 A start command that somebody set in the dashboard stays as long as the app has none, and a plan warns about it.
 
+## Release command
+
+The [`releaseCommand`](project-file.md#release-command) becomes the service's pre-deploy command. Railway runs it in a container of its own, without the service's volume, before it switches to the new deployment. Like the start command it replaces the image's `ENTRYPOINT` too, is stored as one line, and is refused if it might arrive changed.
+
+- Railway keeps it, and every later deployment may run it again, also one that you start in the dashboard or by changing a variable or the number of replicas there.
+- Changing only `releaseCommand` starts a deployment, which runs it.
+- A new service with more than one replica takes two deployments, and both run it, possibly at the same time. Make the first deploy with one replica to avoid that.
+- If you interrupt the deploy while it runs, the deployment is cancelled. If it has not begun yet, Railway goes on with the deployment and runs it.
+- A pre-deploy command that somebody set in the dashboard stays as long as the app has none, and a plan warns about it.
+
 ## Roll back
 
-Only the image goes back. Variables, secrets and settings stay as they are today.
+Only the image goes back. Variables, secrets and settings stay as they are today, except that the release command is taken out, so that the old image does not run it. The next deploy puts it back.
 
 A release with the image that is set now cannot be chosen, because nothing would change. Nor can one from another registry, if the service has a registry login.
 

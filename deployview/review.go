@@ -123,6 +123,8 @@ func (v *view) phase(r *review, p phase) []core.Node {
 		result = v.banner(caution, v.msgs.Stale(), v.msgs.StaleDetail()+"\n"+v.m.errorText(r.err))
 	case errors.Is(r.err, deployer.ErrUnhealthy):
 		result = v.banner(bad, v.msgs.Unhealthy(), v.m.errorText(r.err))
+	case errors.Is(r.err, deployer.ErrReleaseCommand):
+		result = v.banner(bad, v.msgs.ReleaseCommandFailed(), v.m.errorText(r.err))
 	default:
 		result = v.banner(bad, v.msgs.ApplyFailed(), v.m.errorText(r.err))
 	}
