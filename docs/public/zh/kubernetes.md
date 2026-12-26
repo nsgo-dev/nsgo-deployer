@@ -66,11 +66,11 @@ k8s:
               livenessProbe: {httpGet: {path: /healthz, port: 8080}}
 ```
 
-它不能修改镜像、应用的变量或副本数。计划里，由它设置的值显示为 `[secret]`。
+它不能修改镜像、应用的变量或副本数；应用写了 [`command`](project-file.md#启动命令) 时，也不能修改 `args`。Kubernetes 里名为 `command` 的字段是入口程序，`deploymentPatch` 可以设置它。计划里，由它设置的值显示为 `[secret]`。
 
 ## 回滚
 
-回滚会恢复较早版本的整份 Pod 模板：镜像、变量、端口、健康检查和其余设置。密钥用当前的值，副本数不变。
+回滚会恢复较早版本的整份 Pod 模板：镜像、启动命令、变量、端口、健康检查和其余设置。密钥用当前的值，副本数不变。
 
 版本来自 Deployment 的 ReplicaSet。Kubernetes 保留十个旧的，除非用 `deploymentPatch` 设置了 `revisionHistoryLimit`。如果某个版本需要的密钥后来被你去掉了，它就不能恢复。
 

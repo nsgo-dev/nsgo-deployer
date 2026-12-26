@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/internal/diff"
@@ -97,6 +99,8 @@ type edits struct {
 	clearFirst  bool // the image moves to another registry and gets a new login
 
 	notes []string // for the plan's warnings
+
+	values *redact.Redactor // the values of the app's secrets, for the start command, which may repeat one
 }
 
 func (e *edits) note(format string, args ...any) {
@@ -146,12 +150,22 @@ func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, er
 	if pass, ok := t.cfg.RegistryPass.Reveal(); ok {
 		secrets = append(secrets, pass)
 	}
+	if len(app.Command) > 0 && l.svc != nil && !l.ourCommand() {
+		// Somebody may have put a password there, and Railway may quote what is replaced. Otherwise it is not hidden, because the app's logs often repeat it.
+		secrets = append(secrets, l.svc.Deploy.StartCommand)
+	}
 	w := t.newWork(l, t.api.withSecrets(secrets))
 	w.port = app.Port
 
 	e, err := t.compare(app, env, l)
 	if err != nil {
 		return nil, err
+	}
+	e.values = secretValues(app, l)
+	for i, f := range e.fields {
+		if f.Path == "deploy.startCommand" {
+			e.fields[i].Old, e.fields[i].New = e.values.String(f.Old), e.values.String(f.New)
+		}
 	}
 	for name, value := range e.set {
 		if isReference(value) {
@@ -173,6 +187,24 @@ func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, er
 		return nil, err
 	}
 	return t.finish(w, l)
+}
+
+// secretValues knows the given values and the live ones, including those that this plan replaces or deletes: the start command it replaces may repeat them.
+func secretValues(app deployer.App, l *live) *redact.Redactor {
+	var out []string
+	for _, s := range app.Secrets {
+		if v, ok := s.Reveal(); ok {
+			out = append(out, v)
+		}
+	}
+	if l.svc != nil {
+		for name, v := range l.svc.Variables {
+			if _, declared := app.Secrets[name]; v != nil && (declared || slices.Contains(l.past.last.secrets, name)) {
+				out = append(out, v.Value)
+			}
+		}
+	}
+	return redact.New(out...)
 }
 
 // missingSecrets names every secret that has no value here and none on Railway.
@@ -212,6 +244,7 @@ func newRecord(app deployer.App, env map[string]string, l *live, unset []string)
 		}
 	}
 	r.secrets = append(r.secrets, unset...)
+	r.command = len(app.Command) > 0 || l.svc != nil && l.svc.Deploy.StartCommand != "" && l.ourCommand()
 	if app.Port != 0 {
 		r.ports = []int{app.Port}
 		for _, d := range l.state.Domains.Service {
@@ -250,6 +283,9 @@ func (t *Target) compare(app deployer.App, env map[string]string, l *live) (*edi
 	if kind := svc.Deploy.HealthcheckType; app.HealthPath != "" && kind != "" && kind != "HTTP" {
 		e.deploy["healthcheckType"] = "HTTP"
 		e.field("deploy.healthcheckType", kind, "HTTP")
+	}
+	if err := compareCommand(e, app, l); err != nil {
+		return nil, err
 	}
 	if err := t.compareReplicas(e, app, svc.Deploy, l.svc == nil); err != nil {
 		return nil, err
@@ -301,6 +337,69 @@ func (t *Target) compare(app deployer.App, env map[string]string, l *live) (*edi
 		}
 	}
 	return e, nil
+}
+
+// ourCommand reports whether the start command is the one this package set. One that somebody set on Railway since is theirs.
+func (l *live) ourCommand() bool { return l.past.last.command && !l.past.theirCommand }
+
+// compareCommand leaves a start command alone that somebody else set, unless the app has one.
+func compareCommand(e *edits, app deployer.App, l *live) error {
+	want, err := startCommand(app.Command)
+	if err != nil {
+		return err
+	}
+	live := ""
+	if l.svc != nil {
+		live = l.svc.Deploy.StartCommand
+	}
+	if want != "" {
+		e.note("a start command on Railway replaces the image's ENTRYPOINT too, unlike on other platforms; if the image needs its entrypoint, begin the command with it")
+	}
+	if want == live {
+		return nil
+	}
+	old := live
+	if live != "" && !l.ourCommand() {
+		if old = redact.Mask; want == "" {
+			e.note("the start command set on Railway is left alone, because there is no record of this library setting it; remove it there if the image's own should run")
+			return nil
+		}
+	}
+	e.deploy["startCommand"] = nilIfEmpty(want)
+	e.field("deploy.startCommand", old, want)
+	return nil
+}
+
+// plainArg matches an argument that every way of splitting a command line reads as itself.
+var plainArg = regexp.MustCompile(`^[A-Za-z0-9_@%+,./:=-]+$`)
+
+// startCommand writes a command as the one line Railway takes, in a form that Railway splits into the same arguments again. For an image it runs them in exec form, without a shell and without filling in variables: docs.railway.com/deployments/start-command.
+//
+// How it splits is not documented beyond the example there, /bin/sh -c "exec python main.py --port $PORT", where double quotes keep spaces together and leave a $ alone. Single quotes around double ones are what others use for images in their railway.json. In neither kind of quotes is anything escaped here, because nothing says how Railway reads a backslash, so an argument that would need it is refused.
+func startCommand(args []string) (string, error) {
+	out := make([]string, len(args))
+	for i, arg := range args {
+		no := func(why string) (string, error) {
+			return "", fmt.Errorf("railway: %w: argument %d of the command %s, and Railway takes the command as one line, for which it does not say how to write that; put the command into a script in the image", errors.ErrUnsupported, i+1, why)
+		}
+		switch {
+		case plainArg.MatchString(arg):
+			out[i] = arg
+		case arg == "":
+			return no("is empty")
+		case strings.ContainsFunc(arg, unicode.IsControl):
+			return no("has a line break or another control character")
+		case isReference(arg):
+			return no("has ${{, which Railway replaces in variables")
+		case !strings.ContainsAny(arg, "\"\\`"):
+			out[i] = `"` + arg + `"`
+		case !strings.Contains(arg, "'"):
+			out[i] = "'" + arg + "'"
+		default:
+			return no("has a single quote together with a double quote, a backslash or a backtick")
+		}
+	}
+	return strings.Join(out, " "), nil
 }
 
 func (l *live) stagedError() error {
@@ -577,7 +676,7 @@ func (t *Target) planSet(ctx context.Context, w *work, l *live, e *edits, claime
 	w.set = &set
 	w.newProject = l.svc == nil && !l.elsewhere
 	w.rec.deploys = deploys(set.Changes)
-	w.setIndex = w.add(deployer.Change{Action: action, Resource: "Service/" + w.app, Fields: e.fields, Native: native(set, show)})
+	w.setIndex = w.add(deployer.Change{Action: action, Resource: "Service/" + w.app, Fields: e.fields, Native: native(set, show, e.values)})
 	return nil
 }
 
@@ -712,7 +811,7 @@ func (t *Target) PlanRollback(ctx context.Context, app, release string) (*deploy
 	w.warnings = append(w.warnings, e.notes...)
 	w.title = "Roll back " + app + " to " + image
 	theirs := func(name string) bool { return !l.recorded(name) }
-	w.rec = record{env: slices.DeleteFunc(slices.Clone(l.past.last.env), theirs), secrets: slices.DeleteFunc(slices.Clone(l.past.last.secrets), theirs), ports: l.past.last.ports}
+	w.rec = record{env: slices.DeleteFunc(slices.Clone(l.past.last.env), theirs), secrets: slices.DeleteFunc(slices.Clone(l.past.last.secrets), theirs), command: l.ourCommand(), ports: l.past.last.ports}
 	w.replicas, _ = l.svc.Deploy.replicas()
 	w.unchecked = l.svc.Deploy.HealthcheckPath == ""
 	w.warn("only the image goes back: variables and settings, secrets included, stay as they are today")

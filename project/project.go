@@ -48,8 +48,9 @@ type Target struct {
 	DockerHost *dockerhost.Config `json:"dockerhost,omitempty"`
 	ArgoCD     *argocd.Config     `json:"argocd,omitempty"`
 
-	// The manifests in Git say both of these for Argo CD, so they are refused there.
+	// The manifests in Git say all of these for Argo CD, so they are refused there.
 	Env      map[string]string `json:"env,omitempty"`      // added to the app's env, and wins over it
+	Command  []string          `json:"command,omitzero"`   // replaces the app's command; an empty list goes back to the image's own, so it has to survive Marshal
 	Replicas *int              `json:"replicas,omitempty"` // replaces the app's replicas
 }
 
@@ -126,10 +127,11 @@ func Parse(b []byte) (*File, error) {
 	return &f, f.validate()
 }
 
-// envIsText refuses a variable or a secret whose name or value YAML does not read as text. Decoded into a string it would arrive changed: 1.10 as 1.1, 0022 as 18, NO as false.
+// envIsText refuses a variable, a secret or an argument of the command whose name or value YAML does not read as text. Decoded into a string it would arrive changed: 1.10 as 1.1, 0022 as 18, NO as false.
 func envIsText(b []byte) error {
 	type part struct {
-		Env map[string]any `json:"env"`
+		Env     map[string]any `json:"env"`
+		Command any            `json:"command"`
 	}
 	var file struct {
 		App struct {
@@ -142,7 +144,8 @@ func envIsText(b []byte) error {
 		return err
 	}
 	var errs []error
-	check := func(where string, env map[string]any) {
+	check := func(where string, p part) {
+		env := p.Env
 		for _, name := range slices.Sorted(maps.Keys(env)) {
 			// The decoder has turned names into text already. Numbers fail as names later; Y, N, ON and the like became these two, which nobody calls a variable.
 			if name == "true" || name == "false" {
@@ -151,15 +154,24 @@ func envIsText(b []byte) error {
 				errs = append(errs, fmt.Errorf("%s: env %s is not text: put the value in quotes", where, name))
 			}
 		}
+		args, isList := p.Command.([]any)
+		if p.Command != nil && !isList {
+			errs = append(errs, fmt.Errorf("%s: command is not a list: write each argument as an element of its own, such as [bundle, exec, sidekiq]", where))
+		}
+		for i, arg := range args {
+			if _, ok := arg.(string); !ok {
+				errs = append(errs, fmt.Errorf("%s: argument %d of the command is not text: put it in quotes", where, i+1))
+			}
+		}
 	}
-	check("app", file.App.Env)
+	check("app", file.App.part)
 	for _, name := range file.App.Secrets {
 		if _, ok := name.(string); !ok {
 			errs = append(errs, fmt.Errorf("app: secrets has a name that YAML reads as %v: put the name in quotes", name))
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(file.Targets)) {
-		check("target "+name, file.Targets[name].Env)
+		check("target "+name, file.Targets[name])
 	}
 	return errors.Join(errs...)
 }
@@ -202,8 +214,8 @@ func (t Target) checkArgoCD() error {
 	if t.ArgoCD == nil {
 		return nil
 	}
-	if len(t.Env) > 0 || t.Replicas != nil {
-		return errors.New("env and replicas cannot be set for argocd: change them in the manifests in Git")
+	if len(t.Env) > 0 || t.Command != nil || t.Replicas != nil {
+		return errors.New("env, command and replicas cannot be set for argocd: change them in the manifests in Git")
 	}
 	// The address of a repository can hold a token, which must not get into a file that is committed. With a connection given, New reads no kubeconfig and checks only the settings.
 	cfg := *t.ArgoCD
@@ -363,6 +375,9 @@ func (f *File) app(t Target, creds Credentials) deployer.App {
 		app.Env = map[string]string{}
 	}
 	maps.Copy(app.Env, t.Env)
+	if t.Command != nil {
+		app.Command = t.Command
+	}
 	if t.Replicas != nil {
 		app.Replicas = t.Replicas
 	}

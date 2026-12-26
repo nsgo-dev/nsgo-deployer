@@ -55,6 +55,8 @@ func (t *Target) plan(ctx context.Context, app deployer.App) (*deployer.Plan, er
 	j := &job{
 		t: t, app: app.Name, snap: s, warnings: warnings,
 		declared: declared, supplied: map[string]string{}, env: sortedKeys(app.RuntimeEnv()), patched: patchPaths(t.cfg.MachinePatch),
+		// Without a command, render takes ours away. If every Machine has ours, there is none of somebody else's to hide, and the plan can show what goes.
+		command: len(app.Command) > 0 || !slices.ContainsFunc(s.ours, func(m *machine) bool { return m.meta(metaCommand) == "" }),
 		want: func(m *machine) (map[string]any, error) {
 			if m == nil {
 				return t.render(app, nil)
@@ -115,6 +117,7 @@ type job struct {
 	supplied map[string]string                        // the ones we were given a value for
 	env      []string                                 // names whose new values may be shown
 	patched  []string
+	command  bool           // no wanted config has an init.cmd that is not from the app
 	sample   map[string]any // one rendered config, for warnings
 
 	addresses []address
@@ -282,7 +285,7 @@ func (j *job) choose(replicas *int) (keep, extra []*machine, err error) {
 }
 
 // show says which new values may be shown. markDrift decides about the old ones.
-func (j *job) show() func(string) bool { return visible(j.env, j.patched) }
+func (j *job) show() func(string) bool { return visible(j.env, j.patched, j.command) }
 
 // planSecrets adds the change that writes the supplied values. Fly never reveals a value, so whether one is new is known only after writing it.
 func (j *job) planSecrets() {
@@ -500,18 +503,19 @@ func (j *job) markDrift(ctx context.Context, m *machine, after map[string]any, f
 	if err != nil {
 		return err
 	}
-	ours := visible(recorded[[]string](m.Config, metaEnv), recorded[[]string](m.Config, metaPatch))
+	ours := visible(recorded[[]string](m.Config, metaEnv), recorded[[]string](m.Config, metaPatch), m.meta(metaCommand) != "")
 	for i := range fields {
 		f := &fields[i]
 		f.Drift = slices.ContainsFunc(moved, func(o deployer.FieldChange) bool { return o.Path == f.Path })
 		isEnv := strings.HasPrefix(f.Path, "env.")
-		// These two hold free text, so they are shown only if the live value is certainly the one we wrote.
-		free := isEnv || strings.HasSuffix(f.Path, ".path")
+		// These hold free text, so they are shown only if the live value is certainly the one we wrote.
+		free := isEnv || strings.HasSuffix(f.Path, ".path") || strings.HasPrefix(f.Path, commandPath)
 		if f.Old != "" && (!ours(f.Path) || free && (!known || f.Drift)) {
 			f.Old = redact.Mask
 		}
-		// Numbers and booleans outside env are settings, and hiding them would garble every message with the same digits.
-		if f.Old == redact.Mask && (isEnv || !json.Valid([]byte(plain[i].Old))) {
+		// Numbers and booleans outside env are settings, and hiding them would garble every message with the same digits. So would the words of a command, such as start, and nothing repeats a command but the app itself.
+		isCommand := strings.HasPrefix(f.Path, commandPath) || strings.HasPrefix(f.Path, "init.exec[")
+		if f.Old == redact.Mask && !isCommand && (isEnv || !json.Valid([]byte(plain[i].Old))) {
 			j.t.hide(plain[i].Old)
 		}
 	}
@@ -543,6 +547,12 @@ func (j *job) planWith(run func(context.Context) error) *deployer.Plan {
 	for i := range j.changes {
 		if n := j.changes[i].Native; n != nil {
 			j.changes[i].Native = j.t.redactJSON(n)
+		}
+		for k, f := range j.changes[i].Fields {
+			if strings.HasPrefix(f.Path, commandPath) {
+				// A value given as a secret may have been written into the command as well.
+				j.changes[i].Fields[k].Old, j.changes[i].Fields[k].New = j.t.redactor().String(f.Old), j.t.redactor().String(f.New)
+			}
 		}
 	}
 	for i := range j.warnings {

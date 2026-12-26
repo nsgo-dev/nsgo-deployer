@@ -98,7 +98,7 @@ nsgo-deploy apply production -yes -image "ghcr.io/acme/web@$DIGEST"
 | `deployment` | 运行应用的 Deployment；不写时用与应用同名的，或者唯一的那个 |
 | `pullRequest` | 设为 `true` 时打开[拉取请求](#拉取请求)，而不是直接提交到分支 |
 
-应用的设置里只用到 `name` 和 `image`。写了 `env`、`secrets`、`port`、`healthPath` 或 `replicas` 时，计划会给出警告：这些请在清单里修改。
+应用的设置里只用到 `name` 和 `image`。写了 `env`、`secrets`、`command`、`port`、`healthPath` 或 `replicas` 时，计划会给出警告：这些请在清单里修改。
 
 ## 拉取请求
 

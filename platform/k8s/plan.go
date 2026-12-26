@@ -131,14 +131,14 @@ func secretRef(e corev1.EnvVar) *corev1.SecretKeySelector {
 	return e.ValueFrom.SecretKeyRef
 }
 
-// escape writes the value of a plain variable so that the container gets it unchanged: Kubernetes replaces $(NAME) and turns $$ into $. It leaves the value of a secret alone. Before 1.36 it also breaks the letter after a $ if that is not ASCII. A single $ before anything else means itself and stays, so an app that has one does not change.
+// escape writes the value of a plain variable, or an argument of the command, so that the container gets it unchanged: Kubernetes replaces $(NAME) and turns $$ into $. It leaves the value of a secret alone. Before 1.36 it also breaks the letter after a $ if that is not ASCII. A single $ before anything else means itself and stays, so an app that has one does not change.
 func escape(v string) string {
 	return special.ReplaceAllStringFunc(v, func(s string) string { return strings.ReplaceAll(s, "$", "$$") })
 }
 
 var special = regexp.MustCompile(`\$\$+|\$\(|\$[^\x00-\x7F]`)
 
-// literal returns what the container gets for the value of a plain variable. ok is false if that depends on other variables.
+// literal returns what the container gets for the value of a plain variable or an argument. ok is false if that depends on other variables.
 func literal(v string) (out string, ok bool) {
 	ok = true
 	var b strings.Builder
@@ -162,6 +162,20 @@ func plainEnv(record map[string]any, container string) map[string]string {
 		if name, ok := n.(string); ok {
 			out[name], _ = named(env, name)["value"].(string)
 		}
+	}
+	return out
+}
+
+// plainArgs returns the arguments in a record if they came from an App and not from a patch.
+func plainArgs(record map[string]any, container string) []string {
+	if record["command"] != true {
+		return nil
+	}
+	var out []string
+	args, _ := containerOf(record, container)["args"].([]any)
+	for _, a := range args {
+		arg, _ := a.(string)
+		out = append(out, arg)
 	}
 	return out
 }
@@ -248,6 +262,7 @@ type want struct {
 	secret     string         // name of the Secret to use, "" for none
 	secretData map[string][]byte
 	env        map[string]string // the plain variables that come from an App, escaped
+	args       []string          // the command that comes from an App, escaped
 	healthPath string
 	replicas   *int // nil: leave alone
 	port       int
@@ -277,6 +292,9 @@ func (t *Target) plan(ctx context.Context, app deployer.App, given []string) (*d
 	w := &want{app: app.Name, replicas: app.Replicas, env: app.RuntimeEnv(), healthPath: app.HealthPath}
 	for name, v := range w.env {
 		w.env[name] = escape(v)
+	}
+	for _, arg := range app.Command {
+		w.args = append(w.args, escape(arg))
 	}
 
 	var missing []string
@@ -308,7 +326,7 @@ func (t *Target) plan(ctx context.Context, app deployer.App, given []string) (*d
 	}
 	env = append(env, secretEnv(w.secret, w.secretData)...)
 
-	if err := t.build(w, l, t.template(app, l, env), app.Port, t.cfg.DeploymentPatch); err != nil {
+	if err := t.build(w, l, t.template(app, l, env, w.args), app.Port, t.cfg.DeploymentPatch); err != nil {
 		return nil, err
 	}
 	c := containerOf(podTemplate(w.deployment), l.container)
@@ -374,9 +392,9 @@ func (t *Target) PlanRollback(ctx context.Context, app, release string) (*deploy
 	}
 	port, _ := template["port"].(int64)
 	w.healthPath, _ = template["healthPath"].(string)
-	w.env = plainEnv(template, container)
+	w.env, w.args = plainEnv(template, container), plainArgs(template, container)
 	maps.DeleteFunc(w.env, func(name, _ string) bool { _, secret := w.secretData[name]; return secret })
-	for _, k := range []string{"port", "healthPath", "env"} {
+	for _, k := range []string{"port", "healthPath", "env", "command"} {
 		delete(template, k)
 	}
 	c["env"] = append(env, secretEnv(w.secret, w.secretData)...)
@@ -421,10 +439,18 @@ func secretEnv(secret string, data map[string][]byte) []any {
 }
 
 // template returns the pod template for app, with only the fields we want to own.
-func (t *Target) template(app deployer.App, l *live, env []any) map[string]any {
+func (t *Target) template(app deployer.App, l *live, env []any, args []string) map[string]any {
 	c := map[string]any{"name": l.container, "image": app.Image}
 	if len(env) > 0 {
 		c["env"] = env
+	}
+	if len(args) > 0 {
+		// The field named command would replace the image's ENTRYPOINT.
+		list := make([]any, len(args))
+		for i, arg := range args {
+			list[i] = arg
+		}
+		c["args"] = list
 	}
 	if app.Port != 0 {
 		c["ports"] = []any{map[string]any{"name": portName(portEntry(l.ports, "containerPort", app.Port), app.Port, l.othersPorts()), "containerPort": int64(app.Port), "protocol": "TCP"}}
@@ -631,6 +657,9 @@ func applyPatch(doc map[string]any, patch []byte, container string) (map[string]
 	path := "spec.template.spec.containers[" + container + "]"
 	a, b := containerOf(podTemplate(doc), container), containerOf(podTemplate(out), container)
 	errs = append(errs, check(path+".image", a["image"], b["image"]))
+	if a["args"] != nil {
+		errs = append(errs, check(path+".args", a["args"], b["args"]))
+	}
 	for _, e := range elements(a["env"]) {
 		name := e["name"].(string)
 		errs = append(errs, check(path+".env["+name+"]", e, named(b["env"], name)))
@@ -683,6 +712,12 @@ func (t *Target) finish(ctx context.Context, l *live, w *want, given []string) (
 		}
 	}
 	shown.before[shown.healthPath()], _ = l.record["healthPath"].(string)
+	for i, arg := range w.args {
+		shown.after[shown.argPath(i)] = arg
+	}
+	for i, arg := range plainArgs(l.record, l.container) {
+		shown.before[shown.argPath(i)] = arg
+	}
 	var before, next appsv1.Deployment
 	if l.deployment != nil {
 		if err := decode(l.deployment, &before); err != nil {
@@ -706,8 +741,11 @@ func (t *Target) finish(ctx context.Context, l *live, w *want, given []string) (
 	hide := slices.Concat(more, values(known))
 	shown.red = t.redactor(nil, hide...)
 
-	// A rollback needs to know the app's port, because a patch may have added others to the container. The names say which variables are from the app and which from a patch.
+	// A rollback needs to know the app's port, because a patch may have added others to the container. The names say which variables are from the app and which from a patch, and command says it of the arguments.
 	sent := maps.Clone(podTemplate(w.deployment))
+	if len(w.args) > 0 {
+		sent["command"] = true // left out otherwise, so that the record of an app without one stays the same
+	}
 	sent["port"], sent["healthPath"], sent["env"] = w.port, w.healthPath, slices.Sorted(maps.Keys(w.env))
 	record, err := json.Marshal(sent)
 	if err != nil {
@@ -896,7 +934,7 @@ func (t *Target) fields(o *object, l *live, preview *unstructured.Unstructured, 
 			f.Old, f.New = diff.Shown(f.Old), diff.Shown(f.New)
 		}
 		f.Old, f.New = shown.value(f.Path, f.Old, shown.before), shown.value(f.Path, f.New, shown.after)
-		if strings.HasSuffix(f.Path, "].value") {
+		if strings.HasSuffix(f.Path, "].value") || strings.HasPrefix(f.Path, shown.args()) {
 			// As declared, not as Kubernetes wants it written.
 			f.Old, _ = literal(f.Old)
 			f.New, _ = literal(f.New)

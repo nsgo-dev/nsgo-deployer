@@ -121,19 +121,19 @@ func deploys(changes []change) bool {
 	})
 }
 
-// native renders the change set for people, with every variable masked unless show allows its name.
-func native(cs changeSet, show func(name string) bool) json.RawMessage {
+// native renders the change set for people, with every variable masked unless show allows its name, and with values taken out of the start command.
+func native(cs changeSet, show func(name string) bool, values *redact.Redactor) json.RawMessage {
 	cs.Changes = slices.Clone(cs.Changes)
 	for i, c := range cs.Changes {
 		if c.Kind == "variable.set" && !show(c.Variable) {
 			cs.Changes[i].After = newLiteral(redact.Mask)
 		}
 		if deploy, ok := c.After.(map[string]any); ok {
-			cs.Changes[i].After = maskCredentials(deploy)
+			cs.Changes[i].After = maskDeploy(deploy, values)
 		}
 		if c.Resource != nil {
 			r := *c.Resource
-			r.Deploy = maskCredentials(r.Deploy)
+			r.Deploy = maskDeploy(r.Deploy, values)
 			r.Variables = maps.Clone(r.Variables)
 			for name := range r.Variables {
 				if !show(name) {
@@ -150,12 +150,14 @@ func native(cs changeSet, show func(name string) bool) json.RawMessage {
 	return out
 }
 
-func maskCredentials(deploy map[string]any) map[string]any {
-	if deploy["registryCredentials"] == nil { // not there, or being removed
-		return deploy
-	}
+func maskDeploy(deploy map[string]any, values *redact.Redactor) map[string]any {
 	deploy = maps.Clone(deploy)
-	deploy["registryCredentials"] = redact.Mask
+	if deploy["registryCredentials"] != nil { // else it is not there, or being removed
+		deploy["registryCredentials"] = redact.Mask
+	}
+	if command, ok := deploy["startCommand"].(string); ok {
+		deploy["startCommand"] = values.String(command)
+	}
 	return deploy
 }
 
@@ -165,6 +167,7 @@ func maskCredentials(deploy map[string]any) map[string]any {
 type record struct {
 	created      bool     // the change set creates the service
 	env, secrets []string // names this package gave a value
+	command      bool     // this package set the start command
 	ports        []int    // where a domain set up for the app may still point: its port, and the one before until the domain has followed
 	deploys      bool
 	previous     string   // the newest deployment before a change set that deploys
@@ -188,6 +191,9 @@ func (r record) message(app, title string) string {
 	}
 	if len(r.secrets) > 0 {
 		parts = append(parts, "secrets="+strings.Join(r.secrets, ","))
+	}
+	if r.command {
+		parts = append(parts, "command")
 	}
 	if len(r.ports) > 0 {
 		ports := make([]string, len(r.ports))
@@ -224,6 +230,8 @@ func parseRecord(message, app string) (record, bool) {
 			r.env = strings.Split(value, ",")
 		case "secrets":
 			r.secrets = strings.Split(value, ",")
+		case "command":
+			r.command = true
 		case "ports":
 			for p := range strings.SplitSeq(value, ",") {
 				if n, err := strconv.Atoi(p); err == nil {
@@ -246,7 +254,9 @@ type history struct {
 	at     time.Time // when last was applied
 	others int       // applied changes to the service after last, made by someone else
 	theirs []string  // variables those changes set
-	newest struct {
+	// theirCommand says that one of those changes set the start command.
+	theirCommand bool
+	newest       struct {
 		record
 		services map[string]json.RawMessage
 	} // the newest record, applied or not
@@ -292,8 +302,11 @@ func readHistory(patches []patch, app, serviceID string) history {
 				h.theirs = append(h.theirs, name)
 			}
 		}
+		var settings map[string]any
+		_ = json.Unmarshal(parts["deploy"], &settings)
+		h.theirCommand = h.theirCommand || settings["startCommand"] != nil
 	}
-	h.others, h.theirs = 0, nil // nothing of ours to compare with
+	h.others, h.theirs, h.theirCommand = 0, nil, false // nothing of ours to compare with
 	return h
 }
 

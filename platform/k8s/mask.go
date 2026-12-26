@@ -14,7 +14,7 @@ import (
 // mask decides which values may be printed. Everything it does not know is hidden, because a patch or another person may have put a credential anywhere.
 type mask struct {
 	container string // path of the app's container
-	// before and after hold the environment values and the health path that come from an App, by path. The live value counts only if it is the one we sent.
+	// before and after hold the environment values, the health path and the arguments that come from an App, by path. The live value counts only if it is the one we sent.
 	before, after map[string]string
 	red           *redact.Redactor
 }
@@ -25,6 +25,8 @@ func newMask(container string) *mask {
 
 func (m *mask) envPath(name string) string { return m.container + ".env[" + name + "].value" }
 func (m *mask) healthPath() string         { return m.container + ".readinessProbe.httpGet.path" }
+func (m *mask) args() string               { return m.container + ".args[" }
+func (m *mask) argPath(i int) string       { return fmt.Sprintf("%s%d]", m.args(), i) }
 
 // value returns v as it may be printed. known is before or after. That a value is empty is no secret.
 func (m *mask) value(path, v string, known map[string]string) string {

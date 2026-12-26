@@ -1184,3 +1184,148 @@ func TestDiffPath(t *testing.T) {
 		t.Error(got)
 	}
 }
+
+// TestArgs is the part of TestCommand that needs no cluster.
+func TestArgs(t *testing.T) {
+	t.Parallel()
+	app := deployer.App{Name: "web", Image: "nginx"}
+	l := &live{container: "web"}
+	build := func(args []string, patch string) (*want, error) {
+		w := &want{app: "web", args: args}
+		return w, (&Target{}).build(w, l, (&Target{}).template(app, l, nil, args), 0, []byte(patch))
+	}
+	w, err := build([]string{"work", "$$(PORT)"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	box := containerOf(podTemplate(w.deployment), "web")
+	if box["command"] != nil || !slices.Equal(box["args"].([]any), []any{"work", "$$(PORT)"}) {
+		t.Errorf("the container is %v", box)
+	}
+	const patch = `{"spec":{"template":{"spec":{"containers":[{"name":"web","args":["serve"]}]}}}}`
+	if _, err := build([]string{"work"}, patch); err == nil || !strings.Contains(err.Error(), "deploymentPatch must not change spec.template.spec.containers[web].args") {
+		t.Errorf("a patch over a command: %v", err)
+	}
+	if w, err = build(nil, patch); err != nil {
+		t.Fatal(err)
+	}
+	if got := plainArgs(podTemplate(w.deployment), "web"); got != nil {
+		t.Errorf("the arguments of a patch count as the app's: %q", got)
+	}
+}
+
+// argsAsRun returns the arguments of the app's container as it gets them.
+func argsAsRun(d *appsv1.Deployment) []string {
+	var out []string
+	for _, a := range d.Spec.Template.Spec.Containers[0].Args {
+		out = append(out, kubelet([]corev1.EnvVar{{Name: "PORT", Value: "8080"}, {Name: "ARG", Value: a}})["ARG"])
+	}
+	return out
+}
+
+func TestCommand(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	target := c.target()
+	command := func(args ...string) func(*deployer.App) { return func(a *deployer.App) { a.Command = args } }
+	shows := func(p *deployer.Plan, want ...string) {
+		t.Helper()
+		var got []string
+		for _, ch := range p.Changes {
+			for _, f := range ch.Fields {
+				if _, path, ok := strings.Cut(f.Path, "[web].args"); ok {
+					got = append(got, fmt.Sprintf("%s %s -> %s %v", path, f.Old, f.New, f.Drift))
+				}
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("planned %q, want %q", got, want)
+		}
+	}
+	first := []string{"work", "--name=a b", "$(PORT) $$ $HOME"}
+	p := c.plan(target, web(command(first...)))
+	shows(p, "[0]  -> work false", "[1]  -> --name=a b false", "[2]  -> $(PORT) $$ $HOME false")
+	c.apply(p, nil)
+	if d := c.deployment(); !slices.Equal(argsAsRun(d), first) || d.Spec.Template.Spec.Containers[0].Command != nil {
+		t.Errorf("runs %q %q", d.Spec.Template.Spec.Containers[0].Command, argsAsRun(d))
+	}
+	if p := c.plan(target, web(command(first...))); !p.Empty() {
+		t.Errorf("then plans %+v", p.Changes)
+	}
+	withCommand := c.deployment().Spec.Template.Annotations[releaseAnnotation]
+	p = c.plan(target, web(command("serve")))
+	shows(p, "[0] work -> serve false", "[1] --name=a b ->  false", "[2] $(PORT) $$ $HOME ->  false")
+	c.apply(p, nil)
+	p = c.plan(target, web())
+	shows(p, "[0] serve ->  false")
+	c.apply(p, nil)
+	if got := argsAsRun(c.deployment()); got != nil {
+		t.Errorf("without a command it runs %q", got)
+	}
+	without := c.deployment().Spec.Template.Annotations[releaseAnnotation]
+
+	p, err := target.PlanRollback(t.Context(), "web", withCommand)
+	c.must(err)
+	shows(p, "[0]  -> work false", "[1]  -> --name=a b false", "[2]  -> $(PORT) $$ $HOME false")
+	c.apply(p, nil)
+	if got := argsAsRun(c.deployment()); !slices.Equal(got, first) {
+		t.Errorf("rolled back to %q", got)
+	}
+	if p := c.plan(target, web(command(first...))); !p.Empty() {
+		t.Errorf("after the rollback it plans %+v", p.Changes)
+	}
+	c.apply(target.PlanRollback(t.Context(), "web", without))
+	if got := argsAsRun(c.deployment()); got != nil {
+		t.Errorf("rolled back to %q", got)
+	}
+
+	// Arguments that somebody else set stay as long as the app has no command, and are never shown.
+	c.edit(func(d *appsv1.Deployment) {
+		d.Spec.Template.Spec.Containers[0].Args = []string{"theirs", "--password=" + marker}
+	})
+	c.apply(target.Plan(t.Context(), web(image("b"))))
+	if got := argsAsRun(c.deployment()); len(got) != 2 || got[0] != "theirs" {
+		t.Errorf("runs %q", got)
+	}
+	p = c.plan(target, web(image("b"), command("work")))
+	shows(p, "[0] [secret] -> work true", "[1] [secret] ->  true")
+	c.apply(p, nil)
+	if got := argsAsRun(c.deployment()); !slices.Equal(got, []string{"work"}) {
+		t.Errorf("runs %q", got)
+	}
+
+	// A command may repeat the value of a secret.
+	p = c.plan(target, web(image("b"), command("work", "--key="+marker)))
+	shows(p, "[1]  -> --key=[secret] false")
+	if text, _ := json.Marshal(p.Changes); strings.Contains(string(text), marker) {
+		t.Errorf("%s", text)
+	}
+}
+
+// A patch may set args as long as the app has no command, and an app can move from one to the other. The entrypoint, which Kubernetes calls command, stays the patch's.
+func TestCommandInPatch(t *testing.T) {
+	c := newCluster(t)
+	c.controllers()
+	patched := func(container string) *Target {
+		return c.target(func(cfg *Config) {
+			cfg.DeploymentPatch = json.RawMessage(`{"spec":{"template":{"spec":{"containers":[` + container + `]}}}}`)
+		})
+	}
+	app := web(func(a *deployer.App) { a.Command = []string{"work"} })
+	args := patched(`{"name":"web","args":["serve","--key=` + marker + `"]}`)
+	for _, target := range []*Target{args, patched(`{"name":"web","args":null}`)} {
+		if _, err := target.Plan(t.Context(), app); err == nil || !strings.Contains(err.Error(), "deploymentPatch must not change spec.template.spec.containers[web].args") || strings.Contains(err.Error(), marker) {
+			t.Errorf("got %v", err)
+		}
+	}
+	c.apply(args.Plan(t.Context(), web()))
+	entrypoint := patched(`{"name":"web","command":["/tini"]}`)
+	p := c.plan(entrypoint, app)
+	if f := field(p, "[web].args[0]"); f == nil || f.Old != "[secret]" || f.New != "work" {
+		t.Errorf("the plan shows %+v", f)
+	}
+	c.apply(p, nil)
+	if box := c.deployment().Spec.Template.Spec.Containers[0]; !slices.Equal(box.Args, []string{"work"}) || !slices.Equal(box.Command, []string{"/tini"}) {
+		t.Errorf("runs %q %q", box.Command, box.Args)
+	}
+}

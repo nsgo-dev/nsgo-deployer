@@ -1,6 +1,6 @@
 ---
 title: 项目文件
-description: nsgo-deployer.yaml 里各平台共用的全部设置：应用、变量和密钥、目标，以及私有镜像。
+description: nsgo-deployer.yaml 里各平台共用的全部设置：应用、启动命令、变量和密钥、目标，以及私有镜像。
 group: 使用 NSGo Deployer
 order: 4
 ---
@@ -36,6 +36,7 @@ targets:
 | --- | --- |
 | `name` | 必填。1 到 40 个小写字母、数字和连字符，以字母开头，不能以连字符结尾 |
 | `image` | 必填。容器镜像；最好写摘要（digest），因为标签指向的镜像会变 |
+| `command` | 容器运行的[启动命令](#启动命令)，取代镜像自带的命令 |
 | `port` | 应用监听的端口，也会通过 `PORT` 传给应用。后台任务不用写 |
 | `healthPath` | 一个 HTTP 路径，它返回成功后，版本才算[健康](#健康检查)。需要 `port` |
 | `env` | [普通变量](#变量)。能查看部署的人都能看到它们 |
@@ -56,7 +57,25 @@ targets:
 | `railway` | [Railway](railway.md#设置) |
 | `dockerhost` | [Docker 服务器](docker-server.md#设置) |
 
-目标里还可以写 `env`，它会并入应用的变量，同名时以目标的为准；也可以写 `replicas`，它会取代应用的副本数。在 `argocd` 目标下写这两项会报错。
+目标里还可以写 `env`，它会并入应用的变量，同名时以目标的为准；也可以写 `command` 和 `replicas`，它们会取代应用的设置。在 `argocd` 目标下写这三项会报错。
+
+## 启动命令
+
+同一个镜像既可以提供网页服务，也可以运行后台任务。后台任务要写明改为运行什么：
+
+```yaml
+app:
+  name: worker
+  image: ghcr.io/acme/web:2.9.0
+  command: [bundle, exec, sidekiq, -c, "5"]
+```
+
+它是一个列表，每个元素是一个参数，数字要加引号。它不经过 shell，所以 `$NAME` 和 `&&` 在里面没有特殊含义。需要它们时，请启动一个 shell：`command: [sh, -c, 'exec work --key "$API_KEY"']`。
+
+- 它取代镜像的 `CMD`，保留 `ENTRYPOINT`。在 [Railway](railway.md#启动命令) 上两者都会被取代，计划会给出警告。
+- 不写时运行镜像自带的命令。从文件里去掉后，下次部署会恢复为镜像自带的命令。别人在 Kubernetes、Fly.io 或 Railway 上设置的命令会保留。
+- 应用写了命令时，在目标里写 `command: []`，那里就恢复为镜像自带的命令。
+- 计划会显示它，能查看部署的人也都能看到它。密码请放进[密钥](#密钥)，不要写在命令里。
 
 ## 变量
 

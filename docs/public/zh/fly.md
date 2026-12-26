@@ -52,13 +52,13 @@ fly:
     restart: {policy: on-failure}
 ```
 
-它会整个替换列表：要改 `services` 里的一项，就要写出完整的列表。它不能修改镜像。计划里从不显示由它设置的值。
+它会整个替换列表：要改 `services` 里的一项，就要写出完整的列表。它不能修改镜像；应用写了 [`command`](project-file.md#启动命令) 时，也不能设置 `init.cmd` 或 `init.exec`。计划里从不显示由它设置的值。
 
 如果 `machinePatch` 让 Machine 可以自己停止，例如用了 `autostop` 或 `schedule`，而部署时它正好停着，部署不会启动它。这时部署会成功，但并不知道这个版本能否工作；在弄清之前，`releases` 不会把它标为健康。
 
 ## 回滚
 
-回滚会恢复较早版本的整份 Machine 配置：镜像、变量、规格、服务和检查。密钥用当前的值，Machine 的数量不变。
+回滚会恢复较早版本的整份 Machine 配置：镜像、启动命令、变量、规格、服务和检查。密钥用当前的值，Machine 的数量不变。
 
 版本来自 Fly.io 为每台 Machine 保留的历史。Machine 被移除后，它的历史也随之消失；镜像已从仓库里删除的版本不能恢复。
 

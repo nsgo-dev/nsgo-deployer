@@ -98,7 +98,7 @@ Exit code 3 says that the change is made and [waits for something](#when-a-deplo
 | `deployment` | The Deployment that runs the app; when left out, the one with the app's name, or the only one |
 | `pullRequest` | `true` opens a [pull request](#pull-requests) instead of committing to the branch |
 
-Of the app, only `name` and `image` are used. A plan warns about `env`, `secrets`, `port`, `healthPath` and `replicas`: change those in the manifests.
+Of the app, only `name` and `image` are used. A plan warns about `env`, `secrets`, `command`, `port`, `healthPath` and `replicas`: change those in the manifests.
 
 ## Pull requests
 

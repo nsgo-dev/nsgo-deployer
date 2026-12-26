@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -37,6 +38,7 @@ type App struct {
 	Image      string            `json:"image"`                // a digest is best; a tag can move
 	Env        map[string]string `json:"env,omitempty"`        // readable by anyone who can read the deployment
 	Secrets    map[string]Secret `json:"-"`                    // a zero Secret keeps the value already on the platform
+	Command    []string          `json:"command,omitempty"`    // replaces the image's CMD and keeps its ENTRYPOINT, except on Railway, which replaces both; one argument per element, and no shell reads it. Empty leaves it to the image. As readable as Env. A Target that cannot set it has to refuse it or warn
 	Port       int               `json:"port,omitempty"`       // 0 is a worker without a port; otherwise PORT is set too
 	HealthPath string            `json:"healthPath,omitempty"` // the platform's HTTP check on this path must pass; needs Port
 	Replicas   *int              `json:"replicas,omitempty"`   // nil keeps the current count, or 1 on the first deploy; 0 stops the app, except on Railway and with Argo CD, whose Plan then returns an error that is errors.ErrUnsupported
@@ -66,6 +68,15 @@ func (a App) Validate() error {
 	}
 	if a.Image == "" {
 		errs = append(errs, errors.New("image is required"))
+	}
+	if len(a.Command) > 0 && a.Command[0] == "" {
+		errs = append(errs, errors.New("the command starts with an empty argument"))
+	}
+	for i, arg := range a.Command {
+		// A program gets its arguments as C strings, so it would see only the part before the NUL, if it started at all.
+		if strings.ContainsRune(arg, 0) {
+			errs = append(errs, fmt.Errorf("argument %d of the command contains a NUL byte", i+1))
+		}
 	}
 	if a.Port < 0 || a.Port > 65535 {
 		errs = append(errs, fmt.Errorf("port %d is out of range", a.Port))

@@ -52,13 +52,13 @@ fly:
     restart: {policy: on-failure}
 ```
 
-The patch replaces whole lists: to change one setting of `services`, give the complete list. It cannot change the image. A plan never shows the values it sets.
+The patch replaces whole lists: to change one setting of `services`, give the complete list. It cannot change the image, and it cannot set `init.cmd` or `init.exec` if the app has a [`command`](project-file.md#command). A plan never shows the values it sets.
 
 A Machine that the patch lets stop by itself, for example with `autostop` or a `schedule`, is not started for a deploy if it is stopped at that time. The deploy then succeeds without knowing whether the release works, and `releases` does not call it healthy as long as that is unknown.
 
 ## Roll back
 
-A rollback brings back the whole Machine config of an earlier release: image, variables, size, services and checks. Secrets keep today's values, and the number of Machines stays.
+A rollback brings back the whole Machine config of an earlier release: image, command, variables, size, services and checks. Secrets keep today's values, and the number of Machines stays.
 
 The releases come from the versions Fly.io keeps of each Machine. A Machine that is removed takes its history with it, and a release whose image is gone from the registry cannot be restored.
 

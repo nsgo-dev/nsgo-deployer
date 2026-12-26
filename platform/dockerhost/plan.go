@@ -41,7 +41,7 @@ func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, er
 	})
 }
 
-// PlanRollback implements deployer.Target. The image, variables, port and health path come from the release; domains and limits come from today's Config, and secrets keep today's values. It makes a new release with a new ID.
+// PlanRollback implements deployer.Target. The image, command, variables, port and health path come from the release; domains and limits come from today's Config, and secrets keep today's values. It makes a new release with a new ID.
 func (t *Target) PlanRollback(ctx context.Context, name, id string) (*deployer.Plan, error) {
 	if err := deployer.ValidateName(name); err != nil {
 		return nil, err
@@ -134,7 +134,7 @@ func (t *Target) plan(ctx context.Context, h *host, l *live, app deployer.App, p
 		}
 	}
 
-	want := release{Image: app.Image, Env: app.RuntimeEnv(), Port: app.Port, HealthPath: app.HealthPath, Secrets: slices.Sorted(maps.Keys(app.Secrets)), MemoryMB: t.cfg.MemoryMB, CPUs: cpus(nanoCPUs(t.cfg.CPUs))}
+	want := release{Image: app.Image, Env: app.RuntimeEnv(), Command: slices.Clone(app.Command), Port: app.Port, HealthPath: app.HealthPath, Secrets: slices.Sorted(maps.Keys(app.Secrets)), MemoryMB: t.cfg.MemoryMB, CPUs: cpus(nanoCPUs(t.cfg.CPUs))}
 	values := maps.Clone(want.Env)
 	for _, k := range want.Secrets {
 		v, given := app.Secrets[k].Reveal()
@@ -395,6 +395,10 @@ func (b *builder) create(name string, rev int, rel *release, history []release, 
 	spec.Config.Image = rel.Image
 	delete(spec.Config.Labels, labelRelease) // these repeat the variables
 	delete(spec.Config.Labels, labelHistory)
+	spec.Config.Cmd = slices.Clone(spec.Config.Cmd)
+	for i, arg := range spec.Config.Cmd {
+		spec.Config.Cmd[i] = b.h.red.String(arg)
+	}
 	b.change(deployer.Change{Action: deployer.Create, Resource: "Container/" + name, Fields: fields, Native: native(spec)}, func(ctx context.Context, r *run) error {
 		return r.create(ctx, containerSpec(b.l.app, name, rev, *rel, history, values, policy))
 	})
@@ -456,6 +460,7 @@ func (t *Target) routeFree(l *live) error {
 type document struct {
 	Image      string            `json:"image"`
 	Digest     string            `json:"digest,omitempty"`
+	Command    []string          `json:"command,omitempty"`
 	Port       int               `json:"port,omitempty"`
 	HealthPath string            `json:"healthPath,omitempty"`
 	MemoryMB   int               `json:"memoryMB,omitempty"`
@@ -464,7 +469,7 @@ type document struct {
 }
 
 func (r release) document(env map[string]string) document {
-	return document{r.Image, r.imageKey(), r.Port, r.HealthPath, r.MemoryMB, r.CPUs, env}
+	return document{r.Image, r.imageKey(), r.Command, r.Port, r.HealthPath, r.MemoryMB, r.CPUs, env}
 }
 
 // compare returns the fields in which want differs from what runs now. info is nil if nothing does. Values are shown only for variables that are declared in Env now, and only if the old value is one we wrote from Env ourselves: somebody else may have put a password there.
@@ -594,8 +599,9 @@ func containerSpec(app, name string, rev int, rel release, history []release, en
 		restart.MaximumRetryCount = trialRestarts
 	}
 	return client.ContainerCreateOptions{
-		Name:   name,
-		Config: &container.Config{Image: rel.ImageID, Env: envList(env), Labels: map[string]string{labelApp: app, labelRevision: strconv.Itoa(rev), labelRelease: string(relJSON), labelHistory: string(historyJSON)}},
+		Name: name,
+		// Docker takes the ENTRYPOINT from the image as long as none is given here, and the CMD too if that is empty.
+		Config: &container.Config{Image: rel.ImageID, Cmd: rel.Command, Env: envList(env), Labels: map[string]string{labelApp: app, labelRevision: strconv.Itoa(rev), labelRelease: string(relJSON), labelHistory: string(historyJSON)}},
 		HostConfig: &container.HostConfig{
 			NetworkMode:   networkName,
 			RestartPolicy: restart,
@@ -618,7 +624,7 @@ func (t *Target) planRollback(ctx context.Context, h *host, l *live, name, id st
 		return nil, fmt.Errorf("%w: %s is not among the last releases of %s on this server", deployer.ErrNoRelease, id, name)
 	}
 	rel, cur := rels[i], rels[0]
-	app := deployer.App{Name: name, Image: rel.Image, Env: maps.Clone(rel.Env), Secrets: map[string]deployer.Secret{}, Port: rel.Port, HealthPath: rel.HealthPath}
+	app := deployer.App{Name: name, Image: rel.Image, Env: maps.Clone(rel.Env), Secrets: map[string]deployer.Secret{}, Command: rel.Command, Port: rel.Port, HealthPath: rel.HealthPath}
 	for _, k := range cur.Secrets {
 		app.Secrets[k] = deployer.Secret{}
 		delete(app.Env, k)

@@ -45,7 +45,7 @@
 | **Argo CD** | 什么都不创建。它把新镜像提交到 Argo CD 读取的 Git 仓库，或者打开一个拉取请求 | 只有镜像 | 一个部署 Kustomize 文件或普通清单的 Application、kubeconfig，以及能访问仓库的 `git` |
 | **Fly.io** | 一个应用，每个副本一台 Machine，都在同一个区域；需要时分配公网地址 | 整份 Machine 配置，来自 Machine 的历史版本 | 登录或令牌 |
 | **Railway** | 在已有的项目和环境里建一个服务；需要时生成 Railway 域名 | 只有镜像 | 登录或令牌 |
-| **Docker 服务器** | 若干容器，前面是共用的 [kamal-proxy](https://github.com/basecamp/kamal-proxy)，为你列出的域名申请 Let's Encrypt 证书 | 镜像、变量、端口和健康检查路径，最多往前五个版本 | 装有 Docker 25 或更新版本的 Linux；以 root 或有权使用 Docker 的用户通过 SSH 登录；SSH 服务器允许转发（`AllowTcpForwarding` 为 `yes` 或 `local`，Alpine Linux 默认关闭）；80 和 443 端口空闲 |
+| **Docker 服务器** | 若干容器，前面是共用的 [kamal-proxy](https://github.com/basecamp/kamal-proxy)，为你列出的域名申请 Let's Encrypt 证书 | 镜像、启动命令、变量、端口和健康检查路径，最多往前五个版本 | 装有 Docker 25 或更新版本的 Linux；以 root 或有权使用 Docker 的用户通过 SSH 登录；SSH 服务器允许转发（`AllowTcpForwarding` 为 `yes` 或 `local`，Alpine Linux 默认关闭）；80 和 443 端口空闲 |
 
 回滚不会恢复旧的密钥值，用的始终是当前的值。从 Fly.io 或 Railway 删除应用时，别人加上的密钥和变量也会一起删掉，在 Railway 上还包括它的域名。如果应用有存储卷，或者在 Fly.io 上有自定义域名的证书，删除会停下来。
 

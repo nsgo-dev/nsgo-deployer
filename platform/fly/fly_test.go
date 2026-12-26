@@ -2134,3 +2134,145 @@ func TestEnvBecomesSecret(t *testing.T) {
 		})
 	})
 }
+
+// cmd is what a Machine runs after the entrypoint of its image.
+func cmd(m *fakeMachine) string {
+	b, _ := json.Marshal(object(m.config["init"])["cmd"])
+	return string(b)
+}
+
+func TestCommand(t *testing.T) {
+	inBoth(t, func(t *testing.T, f *fake) {
+		target, _ := f.target(nil)
+		with := func(command ...string) deployer.App {
+			return web(func(a *deployer.App) { a.Command = command })
+		}
+		shows := func(p *deployer.Plan, want ...string) {
+			t.Helper()
+			var got []string
+			for _, c := range p.Changes {
+				for _, f := range c.Fields {
+					if strings.HasPrefix(f.Path, "init.") {
+						got = append(got, fmt.Sprintf("%s: %s -> %s %v", f.Path, f.Old, f.New, f.Drift))
+					}
+				}
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("planned %q, want %q", got, want)
+			}
+		}
+		p := deploy(t, target, with("work", "--name=a b"))
+		shows(p, "init.cmd[0]:  -> work false", "init.cmd[1]:  -> --name=a b false")
+		if s := printed(t, p); !strings.Contains(s, `"cmd":["work","--name=a b"]`) {
+			t.Errorf("the plan is %s", s)
+		}
+		m := f.machines("web")[0]
+		if got := cmd(m); got != `["work","--name=a b"]` || object(m.config["init"])["entrypoint"] != nil {
+			t.Errorf("init is %v", m.config["init"])
+		}
+		wantChanges(t, mustPlan(t, target, with("work", "--name=a b")))
+		time.Sleep(lag)
+		first := f.status(target).Release
+
+		p = deploy(t, target, with("serve"))
+		shows(p, "init.cmd[0]: work -> serve false", "init.cmd[1]: --name=a b ->  false")
+		time.Sleep(lag)
+		second := f.status(target).Release
+		p = deploy(t, target, with())
+		shows(p, "init.cmd[0]: serve ->  false")
+		if got := cmd(m); got != "null" {
+			t.Errorf("without a command it runs %s", got)
+		}
+
+		for release, want := range map[string]string{first: `["work","--name=a b"]`, second: `["serve"]`} {
+			p, err := target.PlanRollback(t.Context(), "web", release)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mustApply(t, p)
+			if got := cmd(m); got != want {
+				t.Errorf("rolled back to %s, want %s", got, want)
+			}
+		}
+		// The rolled back command is ours again.
+		deploy(t, target, with())
+		if got := cmd(m); got != "null" {
+			t.Errorf("after the rollback, without a command, it runs %s", got)
+		}
+
+		// One that somebody else set stays and is not shown, as long as the app has none.
+		f.edit(m, func(cfg map[string]any) {
+			cfg["init"] = map[string]any{"cmd": []any{"theirs", "--password=hunter2"}, "exec": []any{"hunter2"}, "tty": true}
+		})
+		wantChanges(t, mustPlan(t, target, with()))
+		p = deploy(t, target, web(func(a *deployer.App) { a.Image, a.Replicas = "example/web:v2", new(2) }))
+		if s := printed(t, p); strings.Contains(s, "hunter2") || strings.Contains(s, "theirs") {
+			t.Errorf("the plan shows it: %s", s)
+		}
+		for _, m := range f.machines("web") {
+			if got := cmd(m); got != `["theirs","--password=hunter2"]` {
+				t.Errorf("%s runs %s", m.name, got)
+			}
+		}
+		p = mustPlan(t, target, web(func(a *deployer.App) { a.Command, a.Replicas = []string{"work"}, new(1) }))
+		shows(p, "init.cmd[0]: [secret] -> work false", "init.cmd[1]: [secret] ->  false", "init.exec[0]: [secret] ->  false")
+		if s := printed(t, p); strings.Contains(s, "hunter2") {
+			t.Errorf("the plan shows it: %s", s)
+		}
+		mustApply(t, p)
+		if init := object(m.config["init"]); cmd(m) != `["work"]` || init["exec"] != nil || init["tty"] != true {
+			t.Errorf("init is %v", init)
+		}
+
+		// Changed behind our back, the old one is hidden too.
+		f.edit(m, func(cfg map[string]any) { object(cfg["init"])["cmd"] = []any{"hunter2"} })
+		shows(mustPlan(t, target, with("work")), "init.cmd[0]: [secret] -> work true")
+
+		// It is often an everyday word, which must stay readable everywhere else.
+		f.edit(m, func(cfg map[string]any) {
+			cfg["init"] = map[string]any{"cmd": []any{"npm", "start"}, "exec": []any{"start"}}
+		})
+		p = mustPlan(t, target, with("npm", "run", "start"))
+		shows(p, "init.cmd[1]: [secret] -> run true", "init.cmd[2]:  -> start false", "init.exec[0]: [secret] ->  true")
+		if got := target.redactor().String("started"); got != "started" || !strings.Contains(printed(t, p), `"cmd":["npm","run","start"]`) {
+			t.Errorf("started is shown as %s, and the plan as %s", got, printed(t, p))
+		}
+
+		// A command may repeat the value of a secret.
+		app := with("work", "--password=swordfish-MARKER")
+		app.Secrets = map[string]deployer.Secret{"PASSWORD": deployer.NewSecret("swordfish-MARKER")}
+		if s := printed(t, mustPlan(t, target, app)); strings.Contains(s, "MARKER") || !strings.Contains(s, "--password=[secret]") {
+			t.Errorf("the plan is %s", s)
+		}
+	})
+}
+
+// A MachinePatch may set the command as long as the app does not, and it can move from one to the other.
+func TestCommandInMachinePatch(t *testing.T) {
+	inFake(t, quirks{}, func(t *testing.T, f *fake) {
+		patched := func(s string) *Target {
+			target, _ := f.target(func(c *Config) { c.MachinePatch = json.RawMessage(s) })
+			return target
+		}
+		app := web(func(a *deployer.App) { a.Command = []string{"work"} })
+		for _, patch := range []string{`{"init": {"cmd": ["serve"]}}`, `{"init": {"cmd": null}}`, `{"init": null}`, `{"init": {"exec": ["serve"]}}`} {
+			if _, err := patched(patch).Plan(t.Context(), app); err == nil || !strings.Contains(err.Error(), "machinePatch must not set init.cmd or init.exec") {
+				t.Errorf("patch %s: %v", patch, err)
+			}
+		}
+		deploy(t, patched(`{"init": {"cmd": ["serve", "--all"]}}`), web(nil))
+		m := f.machines("web")[0]
+		deploy(t, patched(`{"init": {"entrypoint": ["/tini"]}}`), app)
+		if init := object(m.config["init"]); cmd(m) != `["work"]` || init["entrypoint"] == nil {
+			t.Errorf("init is %v", init)
+		}
+		deploy(t, patched(`{"init": {"cmd": ["serve"]}}`), web(nil))
+		if got := cmd(m); got != `["serve"]` {
+			t.Errorf("it runs %s", got)
+		}
+		deploy(t, patched(`{}`), web(nil))
+		if got := cmd(m); got != "null" {
+			t.Errorf("it runs %s", got)
+		}
+	})
+}

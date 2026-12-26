@@ -192,7 +192,8 @@ type deployConfig struct {
 	HealthcheckPath     string                   `json:"healthcheckPath"`
 	HealthcheckType     string                   `json:"healthcheckType"`
 	HealthcheckTimeout  int                      `json:"healthcheckTimeout"` // seconds
-	NumReplicas         *int                     `json:"numReplicas"`        // the older, region-free form the CLI still reads
+	StartCommand        string                   `json:"startCommand"`
+	NumReplicas         *int                     `json:"numReplicas"` // the older, region-free form the CLI still reads
 	MultiRegionConfig   map[string]*regionConfig `json:"multiRegionConfig"`
 	RegistryCredentials *struct {
 		Username string `json:"username"`
