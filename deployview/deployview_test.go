@@ -1361,6 +1361,49 @@ func TestFitsAPhone(t *testing.T) {
 	}
 }
 
+// TestEventsShowEveryLineOnAPhone reports a message that wraps there: the box of events makes room for all of its lines.
+func TestEventsShowEveryLineOnAPhone(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.apply = func(ctx context.Context, emit func(deployer.Event)) error {
+		emit(deployer.Event{Message: "create Job/web-release-command"})
+		emit(deployer.Event{Message: "release command: " + strings.Repeat("a long line of its output ", 4)})
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	app := start(t, f, nsgotest.Size(402, 812))
+	openPlan(t, app)
+	app.Press("id:apply")
+	app.WaitFor("text:create Job/web-release-command", wait)
+	var heights []core.Points
+	for _, width := range []core.Points{402, 900} { // upright, then turned
+		app.Resize(width, 812)
+		app.Settle()
+		box, first := app.Find("id:events").Bounds(), app.Find("text:create Job/web-release-command").Bounds()
+		if above := first.Origin.Y - box.Origin.Y; above < 9 || above > 14 {
+			t.Errorf("%v wide: the first event starts %v below the top of the box, want its padding of 10", width, above)
+		}
+		heights = append(heights, box.Size.Height)
+	}
+	if heights[0] <= heights[1] {
+		t.Errorf("the box is %v high where the message wraps and %v where it does not", heights[0], heights[1])
+	}
+}
+
+// TestPathsBreakAtTheirSeparators keeps the names in a field's path whole where the path takes more than one line.
+func TestPathsBreakAtTheirSeparators(t *testing.T) {
+	t.Parallel()
+	for path, want := range map[string]string{
+		"kind": "kind",
+		"metadata.labels.app.kubernetes.io/managed-by": "metadata.|labels.|app.|kubernetes.|io/|managed-by",
+		"spec.ports[http].targetPort":                  "spec.|ports[http].|targetPort",
+	} {
+		if got := strings.ReplaceAll(pathBreaks.Replace(path), "\u200b", "|"); got != want {
+			t.Errorf("%s breaks as %s, want %s", path, got, want)
+		}
+	}
+}
+
 // TestDestroyFitsANarrowPanel asks for the app's name in a window as narrow as the app allows.
 func TestDestroyFitsANarrowPanel(t *testing.T) {
 	t.Parallel()
