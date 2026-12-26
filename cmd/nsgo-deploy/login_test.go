@@ -25,18 +25,18 @@ func TestSignsInWithTheTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, want := range map[string]string{"fly": "run fly auth login, or set FLY_API_TOKEN", "rail": "run railway login, or set RAILWAY_TOKEN"} {
-		if _, _, err := f.Open(name); err == nil || !strings.Contains(err.Error(), want) {
+		if _, _, err := f.Open(name, ""); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: got %v", name, err)
 		}
 	}
 	if err := os.WriteFile(filepath.Join(dir, "config.yml"), []byte("access_token: from-the-tool\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := f.Open("fly"); err != nil {
+	if _, _, err := f.Open("fly", ""); err != nil {
 		t.Error(err)
 	}
 	t.Setenv("RAILWAY_TOKEN", "from-the-environment")
-	if _, _, err := f.Open("rail"); err != nil {
+	if _, _, err := f.Open("rail", ""); err != nil {
 		t.Error(err)
 	}
 }

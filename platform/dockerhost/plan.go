@@ -67,6 +67,7 @@ type builder struct {
 	changes  []deployer.Change
 	warnings []string
 	steps    []step
+	lost     []deployer.FieldChange // settings of the foreign container that its replacement will not have
 }
 
 type step struct {
@@ -107,6 +108,9 @@ func (t *Target) plan(ctx context.Context, h *host, l *live, app deployer.App, p
 	cur := l.current()
 	if l.foreign != nil {
 		if err := t.adoptable(l.foreign, app.Name); err != nil {
+			return nil, err
+		}
+		if err := b.adopt(ctx); err != nil {
 			return nil, err
 		}
 	}
@@ -313,7 +317,7 @@ func (b *builder) finish(final []string, rel *release, rev int, obsolete []repli
 	}
 	b.remove(obsolete)
 	if f := b.l.foreign; f != nil {
-		b.change(deployer.Change{Action: deployer.Delete, Resource: "Container/" + b.l.app}, func(ctx context.Context, r *run) error { return r.h.remove(ctx, f.ID) })
+		b.change(deployer.Change{Action: deployer.Delete, Resource: "Container/" + b.l.app, Fields: b.lost}, func(ctx context.Context, r *run) error { return r.h.remove(ctx, f.ID) })
 	}
 }
 
@@ -431,16 +435,6 @@ func native(spec client.ContainerCreateOptions) json.RawMessage {
 	return out
 }
 
-func (t *Target) adoptable(c *container.InspectResponse, name string) error {
-	if !t.cfg.Adopt {
-		return fmt.Errorf("%w: container %s", deployer.ErrNotOwned, name)
-	}
-	if len(c.Mounts) > 0 {
-		return fmt.Errorf("container %s cannot be adopted: it has a volume or directory at %s, and containers of this library keep no data", name, c.Mounts[0].Destination)
-	}
-	return nil
-}
-
 // routeFree reports an error if another app already serves one of our domains.
 func (t *Target) routeFree(l *live) error {
 	for _, d := range t.wantRoute(nil).Hosts {
@@ -485,6 +479,9 @@ func compare(old release, info *container.InspectResponse, env map[string]string
 		return diff.Fields(nil, want.document(values), show)
 	}
 	live := old
+	if old.ID == "" {
+		live.Image = info.Config.Image // a container of someone else
+	}
 	live.MemoryMB, live.CPUs = int(info.HostConfig.Memory>>20), cpus(info.HostConfig.NanoCPUs)
 	fields, err := diff.Fields(live.document(env), want.document(values), show)
 	if err != nil {

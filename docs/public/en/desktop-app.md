@@ -45,6 +45,12 @@ The credentials stay in the keychain on macOS, the Credential Manager on Windows
 
 To deploy another image, change it in the project file; the app has no field for it.
 
+## Take over an app
+
+If something else created the app, such as `kubectl` or `fly deploy`, the plan fails and says so. Press **Take over…** to see what a deploy would change and what the app would lose. Nothing changes until you press **Apply**, and from then on the app is like any other. The button is only there where taking over is possible; [Take over an app](command-line.md#take-over-an-app) says what each platform keeps.
+
+It counts for that one plan. If the apply stops half way, choose **Plan again** and, if the app is still refused, **Take over…** once more.
+
 ## Roll back or remove
 
 - Press **Roll back** beside a release, or choose **Roll back to the last healthy release** in the menu. With Argo CD the menu item works only [after a failed sync](argo-cd.md#roll-back), because nobody knows which earlier release was healthy; choose one from the list.

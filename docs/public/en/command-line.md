@@ -33,6 +33,7 @@ They may stand before or after the target.
 | --- | --- | --- |
 | `-f <file>` | All | Another project file |
 | `-image <image>` | `plan`, `apply` | Deploy this image instead of the one in the file |
+| `-adopt <app>` | `plan`, `apply` | [Take over an app](#take-over-an-app) that something else created |
 | `-yes` | `apply`, `rollback`, `destroy` | Do not ask |
 | `-follow` | `logs` | Keep printing new lines |
 | `-since <duration>` | `logs` | Only lines newer than this, such as `10m` |
@@ -61,6 +62,22 @@ nsgo-deploy rollback production <release>  # this one
 If the newest release failed and an older one still serves, `rollback` without a name brings that one back in full. Secrets keep today's values. What else goes back depends on the platform: [Kubernetes](kubernetes.md#roll-back), [Argo CD](argo-cd.md#roll-back), [Fly.io](fly.md#roll-back), [Railway](railway.md#roll-back), [Docker server](docker-server.md#roll-back).
 
 With Argo CD nobody knows which earlier release was healthy, so there you name one, except [after a failed sync](argo-cd.md#roll-back). Without a name, `rollback` lists the newest ones and changes nothing.
+
+## Take over an app
+
+A deploy is refused if something else created the app, such as `kubectl`, `fly deploy` or `docker run`. To deploy it from now on with `nsgo-deploy`, name it once:
+
+```sh
+nsgo-deploy plan production -adopt web   # shows what the app would lose, and changes nothing
+nsgo-deploy apply production -adopt web
+```
+
+- The name has to be the one the app has on that target. Otherwise the command ends with an error, so a flag left in a script never takes over an app of another name.
+- Read the plan field by field. It names every setting that is changed or removed. Values that may be secret show as `[secret]`.
+- Once the plan is applied, the app is like any other: leave the flag out, and `rollback` and `destroy` work. If the apply stopped half way, run it again with the flag.
+- `-adopt` works only with `plan` and `apply`. `destroy` never removes an app that was not taken over first.
+
+What stays and what goes depends on the platform: [Kubernetes](kubernetes.md#take-over-an-app), [Fly.io](fly.md#take-over-an-app), [Railway](railway.md#take-over-an-app), [Docker server](docker-server.md#take-over-an-app). With Argo CD there is [nothing to take over](argo-cd.md).
 
 ## Deploy from CI
 

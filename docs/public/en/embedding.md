@@ -67,6 +67,20 @@ When the scope you bind in ends, so does every call to the target, a running app
 
 `Resume` is for a target of your own that hands its plans to a server. It shows `plan` as already confirmed and calls its `Apply` at once, so make it with `deployer.NewPlan` and let its function follow the running apply instead of starting one.
 
+## Let the user take over an app
+
+A deploy is refused if something else created the app. Set `TakeOver` to offer a **Take over…** button there:
+
+```go
+model.TakeOver = func(context.Context) (deployer.Target, error) {
+	adopting := cfg // the fly.Config the target was made from
+	adopting.Adopt = true
+	return fly.New(adopting)
+}
+```
+
+The button changes nothing. The model plans its app on the target you return and shows that plan, which the user applies like any other. Return a target for that purpose only: the model drops it after the apply, so that a later destroy still refuses what others made. Without `TakeOver` there is no button.
+
 ## Show the state in a list
 
 `deployview.Dot{Model: model}` is the app's state as a small colored mark, for a list of apps beside the panel.

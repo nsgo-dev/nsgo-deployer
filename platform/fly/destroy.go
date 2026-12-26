@@ -29,7 +29,7 @@ func (t *Target) planDestroy(ctx context.Context, app string) (*deployer.Plan, e
 		return deployer.NewPlan(nil, nil, func(context.Context, func(deployer.Event)) error { return nil }), nil
 	}
 	if len(s.foreign) > 0 && !t.cfg.Adopt {
-		return nil, fmt.Errorf("%w: app %s also has %s", deployer.ErrNotOwned, app, names(s.foreign))
+		return nil, fmt.Errorf("%w: app %s also has %s; delete the app on Fly, or set Config.Adopt in Go", deployer.ErrNotOwned, app, names(s.foreign))
 	}
 	if len(s.ours) == 0 && !t.cfg.Adopt {
 		return nil, fmt.Errorf("%w: app %s has no Machines, so nothing shows that this library made it; delete it on Fly, or set Config.Adopt in Go", deployer.ErrNotOwned, app)

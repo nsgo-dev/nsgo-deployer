@@ -290,7 +290,7 @@ func refuse(u *unstructured.Unstructured, app string, adopt bool) error {
 		return err
 	}
 	if !adopt && !isOurs(u, app) {
-		return fmt.Errorf("%s: %w", name, deployer.ErrNotOwned)
+		return fmt.Errorf("%s: %w", name, deployer.ErrAdoptable)
 	}
 	return nil
 }

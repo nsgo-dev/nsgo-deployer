@@ -189,11 +189,11 @@ func (s *session) open(path string) {
 			return
 		}
 		t, about, err := a.backend.Open(ctx, s.p.file, s.target.Name, with)
-		cx.Post(func() { s.opened(t, about, err) })
+		cx.Post(func() { s.opened(t, about, with, err) })
 	}()
 }
 
-func (s *session) opened(t deployer.Target, about deployer.App, err error) {
+func (s *session) opened(t deployer.Target, about deployer.App, with connection, err error) {
 	var helper *helperQuestion
 	var hostKey *hostKeyQuestion
 	switch {
@@ -206,6 +206,11 @@ func (s *session) opened(t deployer.Target, about deployer.App, err error) {
 	default:
 		model := deployview.Bind(s.cx, t, about)
 		model.Destination = s.to
+		with.Adopt = about.Name
+		model.TakeOver = func(ctx context.Context) (deployer.Target, error) {
+			t, _, err := s.a.backend.Open(ctx, s.p.file, s.target.Name, with)
+			return t, err
+		}
 		s.show(sessionView{phase: connected, model: model})
 	}
 }

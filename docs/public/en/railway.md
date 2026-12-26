@@ -57,9 +57,19 @@ A release with the image that is set now cannot be chosen, because nothing would
 
 If changes made in the dashboard are waiting to be deployed in the environment, a deploy is refused, because Railway could ship them together with yours. Deploy or discard them there first.
 
+## Take over an app
+
+`nsgo-deploy plan <target> -adopt <app>` shows what [taking over](command-line.md#take-over-an-app) a service made in the dashboard would change:
+
+- The image, the health check, your variables and your `command`, if the app has one, are set. Everything else stays, such as other variables and the region.
+- A service built from a repository runs your image instead, and a push no longer deploys it.
+- With `public`, a Railway domain that points to another port is moved to yours. Other domains keep the port they point to, and the plan names them.
+
+Afterwards `destroy` deletes the whole service, as with any other.
+
 ## What it leaves alone
 
-- A service that something else created, or that another Railway configuration owns, is refused.
+- A service that something else created is refused until you [take it over](#take-over-an-app). One that another Railway configuration owns is always refused.
 - A service that takes its settings from a file in a repository is refused until you remove that setting.
 - Variables that others set stay on a deploy.
 - `destroy` deletes the whole service, with those variables and all its domains. It refuses a service with a volume.

@@ -19,7 +19,7 @@ No version is released yet. [Install](install.md) says how to get it today.
 
 - **Plan first.** A deploy, a rollback and a removal each start as a list of resources with their old and new values. Nothing changes until you apply it.
 - **State stays on the platform.** There is no state file, so any machine can plan the next deploy. After a failed or interrupted one, plan again to continue.
-- **It stops rather than guess.** If the app changed on the platform after the plan was made, applying stops. An app that something else created is refused, not taken over.
+- **It stops rather than guess.** If the app changed on the platform after the plan was made, applying stops. An app that something else created is refused until you [take it over](command-line.md#take-over-an-app).
 - **Nothing to install on the platform.** It calls each platform's own API, and reaches a Docker server over SSH. For Argo CD it uses your own `git`.
 
 ## Ways to use it

@@ -26,6 +26,9 @@ type Model struct {
 	// Destination says where the target deploys to, in words for a person to check. It is shown beside the button that confirms a plan. Set it before the first Panel shows the model.
 	Destination string
 
+	// TakeOver opens the target once more with the Adopt setting of its Config on. If it is set, a deploy refused with [deployer.ErrAdoptable] offers to take the app over: the model then plans on the target it returns, and that plan is shown and confirmed like any other. It runs on a goroutine of its own, and its target is used for that plan and its apply only, so that a later destroy cannot remove what others made. Set it before the first Panel shows the model; without it there is no such button.
+	TakeOver func(context.Context) (deployer.Target, error)
+
 	cx       *core.Scope
 	target   deployer.Target
 	app      deployer.App
@@ -258,6 +261,7 @@ type review struct {
 	// made and err are set before the phase that shows them.
 	made   *deployer.Plan
 	err    error
+	adopt  bool // the plan takes over an app that something else created
 	done   *core.Signal[[]bool]
 	events *core.Signal[[]deployer.Event]
 	typed  *core.Signal[string] // the app's name, typed to allow a destroy
@@ -276,20 +280,36 @@ func (r *review) context() (ctx context.Context) {
 }
 
 // make asks the target for the plan.
-func (r *review) make(ctx context.Context) (*deployer.Plan, error) {
-	switch r.kind {
-	case Rollback:
+func (r *review) make(ctx context.Context, adopt bool) (*deployer.Plan, error) {
+	switch {
+	case adopt:
+		target, err := r.m.TakeOver(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return target.Plan(ctx, r.m.app)
+	case r.kind == Rollback:
 		return r.m.target.PlanRollback(ctx, r.m.app.Name, r.release.ID)
-	case Destroy:
+	case r.kind == Destroy:
 		return r.m.target.PlanDestroy(ctx, r.m.app.Name)
 	default:
 		return r.m.target.Plan(ctx, r.m.app)
 	}
 }
 
-// plan asks the target for the changes.
-func (r *review) plan() {
-	r.made, r.err = nil, nil
+// plan asks the target for the changes. It never takes an app over, not even after a plan that did: that is asked for each time.
+func (r *review) plan() { r.ask(false) }
+
+// takeOver asks for the changes of a deploy that takes over the app.
+func (r *review) takeOver() { r.ask(true) }
+
+// adoptable reports whether the plan failed only because something else created the app, and the host lets the user take it over.
+func (r *review) adoptable() bool {
+	return r.kind == Deploy && r.m.TakeOver != nil && errors.Is(r.err, deployer.ErrAdoptable)
+}
+
+func (r *review) ask(adopt bool) {
+	r.made, r.err, r.adopt = nil, nil, adopt
 	r.typed.Set("")
 	r.unknown.Set(false)
 	r.done.Set(nil)
@@ -298,7 +318,7 @@ func (r *review) plan() {
 	ctx, cancel := context.WithCancel(r.context())
 	r.cancel = cancel
 	r.m.start(func() {
-		p, err := r.make(ctx)
+		p, err := r.make(ctx, adopt)
 		cancel()
 		r.cx.Post(func() {
 			if err != nil {

@@ -59,6 +59,7 @@ var Parameters = map[string][]string{
 	"Ready":        {"ready", "wanted"},
 	"ReleaseTime":  {"time_"},
 	"PlanDeploy":   {"app"},
+	"PlanTakeOver": {"app"},
 	"PlanRollback": {"app", "release"},
 	"PlanDestroy":  {"app"},
 	"ChangeCount":  {"count"},
@@ -76,6 +77,7 @@ type Translation struct {
 	Ready        func(ready int, wanted int) string
 	ReleaseTime  func(hc string, time_ time.Time) string
 	PlanDeploy   func(app string) string
+	PlanTakeOver func(app string) string
 	PlanRollback func(app string, release string) string
 	PlanDestroy  func(app string) string
 	ChangeCount  func(count int) string
@@ -108,6 +110,7 @@ const (
 	textDestroy
 	textDestroyMenu
 	textTryAgain
+	textTakeOver
 	textCancel
 	textClose
 	textReleases
@@ -185,6 +188,7 @@ var keyOfText = [numTexts]string{
 	"destroy",
 	"destroyMenu",
 	"tryAgain",
+	"takeOver",
 	"cancel",
 	"close",
 	"releases",
@@ -241,23 +245,23 @@ var keyOfText = [numTexts]string{
 }
 
 // textsEn are the messages without arguments in en.
-var textsEn = i18n.NewTexts("Not deployedUpdatingRunningStoppedFailingImageReleaseAddressProblemsLoading…RefreshMore actionsReview changesRoll backRoll back to the last healthy releaseDestroyDestroy…Try againCancelCloseReleasesLogsReleases or logsNo releases yetCurrentHealthyNot verifiedLast healthyWorking out what would change…Could not planAlready up to dateNothing to change, not running yetWait until healthyIt is not known whether this release was healthy.WarningsCreateUpdateDeleteremovedChanged outsideCopyStopStopping…ApplyingWaiting until healthyDoneNot doneDeployed and healthyRolled back and healthyDestroyedNot deployed yetStoppedChanges already made stay, and the platform may go on with the rollout. Plan again to complete it.The live state changed after this plan was madeNothing more was changed. Plan again to see what is different now.The new release did not become healthyCould not finishPlan againFollowTime rangeLast 15 minutesLast hourLast 24 hoursEverythingNo log linesWaiting for log linesThe log stream brokeReloadCopy all linesCould not read what is runningCould not read the releases",
+var textsEn = i18n.NewTexts("Not deployedUpdatingRunningStoppedFailingImageReleaseAddressProblemsLoading…RefreshMore actionsReview changesRoll backRoll back to the last healthy releaseDestroyDestroy…Try againTake over…CancelCloseReleasesLogsReleases or logsNo releases yetCurrentHealthyNot verifiedLast healthyWorking out what would change…Could not planAlready up to dateNothing to change, not running yetWait until healthyIt is not known whether this release was healthy.WarningsCreateUpdateDeleteremovedChanged outsideCopyStopStopping…ApplyingWaiting until healthyDoneNot doneDeployed and healthyRolled back and healthyDestroyedNot deployed yetStoppedChanges already made stay, and the platform may go on with the rollout. Plan again to complete it.The live state changed after this plan was madeNothing more was changed. Plan again to see what is different now.The new release did not become healthyCould not finishPlan againFollowTime rangeLast 15 minutesLast hourLast 24 hoursEverythingNo log linesWaiting for log linesThe log stream brokeReloadCopy all linesCould not read what is runningCould not read the releases",
 	[]uint16{
 		12, 8, 7, 7, 7, 5, 7, 7, 8, 10, 7, 12, 14, 9, 37, 7,
-		10, 9, 6, 5, 8, 4, 16, 15, 7, 7, 12, 12, 32, 14, 18, 34,
-		18, 49, 8, 6, 6, 6, 7, 15, 4, 4, 11, 8, 21, 4, 8, 20,
-		23, 9, 16, 7, 98, 47, 66, 38, 16, 10, 6, 10, 15, 9, 13, 10,
-		12, 21, 20, 6, 14, 30, 27,
+		10, 9, 12, 6, 5, 8, 4, 16, 15, 7, 7, 12, 12, 32, 14, 18,
+		34, 18, 49, 8, 6, 6, 6, 7, 15, 4, 4, 11, 8, 21, 4, 8,
+		20, 23, 9, 16, 7, 98, 47, 66, 38, 16, 10, 6, 10, 15, 9, 13,
+		10, 12, 21, 20, 6, 14, 30, 27,
 	})
 
 // textsZhHans are the messages without arguments in zh-Hans.
-var textsZhHans = i18n.NewTexts("未部署更新中运行中已停止异常镜像版本地址问题加载中…刷新更多操作查看变更回滚回滚到上一个健康版本销毁销毁…重试取消关闭版本日志版本或日志还没有版本当前健康未验证上一个健康版本正在计算变更…无法生成计划已是最新无需变更，但尚未运行等待健康不清楚这个版本是否健康过。注意创建更新删除已移除外部修改复制停止正在停止…正在应用等待健康完成未完成已部署，运行健康已回滚，运行健康已销毁尚未部署已停止已做的变更会保留，平台可能会继续发布。重新计划即可接着完成。生成计划后，线上状态发生了变化没有再做任何变更。重新计划即可看到现在的差异。新版本未能达到健康状态未能完成重新计划跟随时间范围最近 15 分钟最近 1 小时最近 24 小时全部没有日志等待日志日志流中断重新加载复制全部日志无法读取运行状态无法读取版本",
+var textsZhHans = i18n.NewTexts("未部署更新中运行中已停止异常镜像版本地址问题加载中…刷新更多操作查看变更回滚回滚到上一个健康版本销毁销毁…重试接管…取消关闭版本日志版本或日志还没有版本当前健康未验证上一个健康版本正在计算变更…无法生成计划已是最新无需变更，但尚未运行等待健康不清楚这个版本是否健康过。注意创建更新删除已移除外部修改复制停止正在停止…正在应用等待健康完成未完成已部署，运行健康已回滚，运行健康已销毁尚未部署已停止已做的变更会保留，平台可能会继续发布。重新计划即可接着完成。生成计划后，线上状态发生了变化没有再做任何变更。重新计划即可看到现在的差异。新版本未能达到健康状态未能完成重新计划跟随时间范围最近 15 分钟最近 1 小时最近 24 小时全部没有日志等待日志日志流中断重新加载复制全部日志无法读取运行状态无法读取版本",
 	[]uint16{
 		9, 9, 9, 9, 6, 6, 6, 6, 6, 12, 6, 12, 12, 6, 30, 6,
-		9, 6, 6, 6, 6, 6, 15, 15, 6, 6, 9, 21, 21, 18, 12, 30,
-		12, 39, 6, 6, 6, 6, 9, 12, 6, 6, 15, 12, 12, 6, 9, 24,
-		24, 9, 12, 9, 90, 45, 69, 33, 12, 12, 6, 12, 16, 15, 16, 6,
-		12, 12, 15, 12, 18, 24, 18,
+		9, 6, 9, 6, 6, 6, 6, 15, 15, 6, 6, 9, 21, 21, 18, 12,
+		30, 12, 39, 6, 6, 6, 6, 9, 12, 6, 6, 15, 12, 12, 6, 9,
+		24, 24, 9, 12, 9, 90, 45, 69, 33, 12, 12, 6, 12, 16, 15, 16,
+		6, 12, 12, 15, 12, 18, 24, 18,
 	})
 
 // texts returns the messages without arguments in lang, nil for a
@@ -333,6 +337,7 @@ func init() {
 		i18n.MessageSpec{Key: "ready", Params: []i18n.Param{{Name: "ready", Kind: i18n.ParamInt}, {Name: "wanted", Kind: i18n.ParamInt}}},
 		i18n.MessageSpec{Key: "releaseTime", Params: []i18n.Param{{Name: "time", Kind: i18n.ParamTime}}},
 		i18n.MessageSpec{Key: "planDeploy", Params: []i18n.Param{{Name: "app", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "planTakeOver", Params: []i18n.Param{{Name: "app", Kind: i18n.ParamString}}},
 		i18n.MessageSpec{Key: "planRollback", Params: []i18n.Param{{Name: "app", Kind: i18n.ParamString}, {Name: "release", Kind: i18n.ParamString}}},
 		i18n.MessageSpec{Key: "planDestroy", Params: []i18n.Param{{Name: "app", Kind: i18n.ParamString}}},
 		i18n.MessageSpec{Key: "changeCount", Params: []i18n.Param{{Name: "count", Kind: i18n.ParamInt}}},
@@ -380,6 +385,9 @@ func Supply(lang string, t Translation) {
 	}
 	if t.PlanDeploy != nil {
 		s.PlanDeploy = t.PlanDeploy
+	}
+	if t.PlanTakeOver != nil {
+		s.PlanTakeOver = t.PlanTakeOver
 	}
 	if t.PlanRollback != nil {
 		s.PlanRollback = t.PlanRollback
@@ -586,6 +594,15 @@ func TryAgain(cx *core.Scope) string { return textFor(cx, textTryAgain) }
 // TryAgain is the package's TryAgain in the language of msgs.
 func (msgs Messages) TryAgain() string { return msgs.text(textTryAgain) }
 
+// TakeOver says "Take over…"
+// in the language the app shows under cx.
+//
+// A button beside "Try again" when something else created the app; it opens the plan of a deploy that takes the app over and changes nothing yet.
+func TakeOver(cx *core.Scope) string { return textFor(cx, textTakeOver) }
+
+// TakeOver is the package's TakeOver in the language of msgs.
+func (msgs Messages) TakeOver() string { return msgs.text(textTakeOver) }
+
 // Cancel says "Cancel"
 // in the language the app shows under cx.
 func Cancel(cx *core.Scope) string { return textFor(cx, textCancel) }
@@ -749,6 +766,49 @@ func (msgs Messages) PlanDeploy(app string) string {
 			return "Deploy " + msgs.arg(app)
 		case "zh-Hans":
 			return "部署 " + app
+		}
+	}
+}
+
+// PlanTakeOver says "Take over {app}"
+// in the language the app shows under cx.
+func PlanTakeOver(cx *core.Scope, app string) string { return For(cx).PlanTakeOver(app) }
+
+// PlanTakeOver is the package's PlanTakeOver in the language of msgs.
+func (msgs Messages) PlanTakeOver(app string) string {
+	if i18n.IsPseudo(msgs.lang) {
+		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.PlanTakeOver(app))
+	}
+	s := supplied.Load()
+	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "planTakeOver", app); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].PlanTakeOver; f != nil {
+					return f(app)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "planTakeOver", app); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].PlanTakeOver; f != nil {
+					return f(app)
+				}
+			}
+		}
+		switch lang {
+		case "", "en":
+			return "Take over " + msgs.arg(app)
+		case "zh-Hans":
+			return "接管 " + app
 		}
 	}
 }

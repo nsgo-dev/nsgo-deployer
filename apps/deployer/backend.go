@@ -119,6 +119,7 @@ type connection struct {
 	Kubeconfig  string                     // empty is kubectl's own choice
 	Helpers     map[string]bool            // the digests of the helper programs the user allowed
 	HostKeys    map[string]string          // the accepted key by server
+	Adopt       string                     // the app that may be taken over although something else created it, "" for none
 }
 
 // helperQuestion says that the kubeconfig signs in with a program the user has not allowed, or allowed in another form.

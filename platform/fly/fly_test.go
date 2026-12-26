@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os/exec"
 	"slices"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
 
 // web is the app most tests deploy, with changes on top.
@@ -761,6 +763,9 @@ func TestNotOurs(t *testing.T) {
 		f.foreign("acme", map[string]any{"fly_process_group": "app"})
 		target, w := f.target(nil)
 		refused(t, target)
+		if _, err := target.Plan(t.Context(), web(nil)); !errors.Is(err, deployer.ErrAdoptable) {
+			t.Errorf("got %v, want ErrAdoptable", err)
+		}
 		if len(w.writes) > 0 {
 			t.Errorf("refusing wrote %q", w.writes)
 		}
@@ -777,6 +782,9 @@ func TestNotOurs(t *testing.T) {
 			f.apps["web"] = &fakeApp{name: "web", org: "acme-staging"}
 			target, _ := f.target(func(c *Config) { c.Adopt = true })
 			refused(t, target)
+			if _, err := target.Plan(t.Context(), web(nil)); errors.Is(err, deployer.ErrAdoptable) {
+				t.Errorf("Adopt does not help here, but the error says it does: %v", err)
+			}
 		})
 	})
 	t.Run("only a secret in it", func(t *testing.T) {
@@ -786,7 +794,7 @@ func TestNotOurs(t *testing.T) {
 			time.Sleep(lag)
 			target, _ := f.target(nil)
 			_, err := target.Plan(t.Context(), web(nil))
-			wantError(t, err, deployer.ErrNotOwned, "THEIRS")
+			wantError(t, err, deployer.ErrAdoptable, "THEIRS")
 		})
 	})
 }
@@ -830,6 +838,91 @@ func TestAdopt(t *testing.T) {
 		}
 		_, err := target.PlanDestroy(t.Context(), "web")
 		wantError(t, err, deployer.ErrNotOwned, "volume vol_1")
+	})
+}
+
+// TestAdoptNamesWhatGoes checks that the plan of an adoption lists what a foreign Machine loses, also when the Machine itself is replaced.
+func TestAdoptNamesWhatGoes(t *testing.T) {
+	t.Parallel()
+	add := func(f *fake, name, region string, more map[string]any) {
+		cfg := map[string]any{
+			"image": "example/other:v1", "env": map[string]any{"THEIRS": "their-value", "GREETING": "their-greeting"}, "metadata": map[string]any{"fly_process_group": "app"},
+			"guest":    map[string]any{"cpu_kind": "shared", "cpus": 2, "memory_mb": 1024},
+			"services": []any{map[string]any{"protocol": "tcp", "internal_port": 9090, "ports": []any{map[string]any{"port": 9090}}}},
+		}
+		maps.Copy(cfg, more)
+		f.request(http.MethodPost, "/apps/web/machines", map[string]any{"name": name, "region": region, "config": cfg})
+		time.Sleep(lag)
+	}
+	start := func(t *testing.T, f *fake) *Target {
+		f.push2("example/other:v1")
+		f.apps["web"] = &fakeApp{name: "web", org: "acme", secrets: map[string]fakeSecret{}}
+		target, _ := f.target(func(c *Config) { c.Adopt = true })
+		return target
+	}
+	wantGone := func(t *testing.T, c deployer.Change, want map[string]string) {
+		t.Helper()
+		fields := fieldsOf(c)
+		for path, old := range want {
+			if f, ok := fields[path]; !ok || f.Old != old || f.New != "" {
+				t.Errorf("%s: field %s is %+v, want it to lose %q", c.Resource, path, f, old)
+			}
+		}
+		for _, f := range c.Fields {
+			if strings.Contains(f.Old, "their-") {
+				t.Errorf("%s shows a value of someone else: %+v", c.Resource, f)
+			}
+		}
+	}
+	t.Run("the service", func(t *testing.T) {
+		inFake(t, quirks{}, func(t *testing.T, f *fake) {
+			target := start(t, f)
+			add(f, "sun", "nrt", nil)
+			p := mustPlan(t, target, web(nil))
+			wantChanges(t, p, "update Machine/sun")
+			wantGone(t, p.Changes[0], map[string]string{"services[0].internal_port": "9090", "services[0].protocol": "tcp", "services[0].ports[0].port": "9090"})
+			if g := fieldsOf(p.Changes[0])["env.GREETING"]; g.Old != redact.Mask || g.New != "hello" {
+				t.Errorf("GREETING is %+v", g)
+			}
+		})
+	})
+	t.Run("a Machine too many", func(t *testing.T) {
+		inFake(t, quirks{}, func(t *testing.T, f *fake) {
+			target := start(t, f)
+			add(f, "sun-1", "nrt", nil)
+			add(f, "sun-2", "nrt", map[string]any{"schedule": "daily"})
+			p := mustPlan(t, target, web(func(a *deployer.App) { a.Replicas = new(1) }))
+			wantChanges(t, p, "update Machine/sun-1", "delete Machine/sun-2")
+			wantGone(t, p.Changes[1], map[string]string{"region": "nrt", "image": "example/other:v1", "schedule": redact.Mask, "services[0].internal_port": "9090"})
+			// Theirs is kept by the Machine that stays, so nothing is lost with this one.
+			if f, listed := fieldsOf(p.Changes[1])["env.THEIRS"]; listed {
+				t.Errorf("THEIRS is listed as lost: %+v", f)
+			}
+			mustApply(t, p)
+			f.wantMachines("web", "sun-1 started")
+		})
+	})
+	t.Run("a Machine in another region", func(t *testing.T) {
+		inFake(t, quirks{}, func(t *testing.T, f *fake) {
+			target := start(t, f)
+			add(f, "sun", "fra", nil)
+			p := mustPlan(t, target, web(nil))
+			wantChanges(t, p, "create Machine/web-1", "delete Machine/sun")
+			wantGone(t, p.Changes[1], map[string]string{"region": "fra", "image": "example/other:v1", "services[0].internal_port": "9090"})
+		})
+	})
+	t.Run("containers", func(t *testing.T) {
+		inFake(t, quirks{}, func(t *testing.T, f *fake) {
+			target := start(t, f)
+			add(f, "sun", "nrt", map[string]any{"containers": []any{map[string]any{"name": "app", "image": "example/other:v1"}}})
+			without, _ := f.target(nil)
+			for _, target := range []*Target{without, target} {
+				_, err := target.Plan(t.Context(), web(nil))
+				if wantError(t, err, deployer.ErrNotOwned, "Machine/sun runs several containers"); errors.Is(err, deployer.ErrAdoptable) {
+					t.Errorf("Adopt does not help here, but the error says it does: %v", err)
+				}
+			}
+		})
 	})
 }
 
@@ -1852,6 +1945,27 @@ func TestMixedMachines(t *testing.T) {
 			}
 		})
 	})
+	t.Run("the rest of an adoption", func(t *testing.T) {
+		inFake(t, quirks{}, func(t *testing.T, f *fake) {
+			f.apps["web"] = &fakeApp{name: "web", org: "acme"}
+			add(f, "sun-1", "app")
+			adopting, _ := f.target(func(c *Config) { c.Adopt = true })
+			deploy(t, adopting, web(nil))
+			add(f, "sun-2", "app")
+			add(f, "theirs", "cron")
+			target, _ := f.target(nil)
+			_, err := target.Plan(t.Context(), web(nil))
+			wantError(t, err, deployer.ErrAdoptable, "Machine/sun-2")
+			p := deploy(t, adopting, web(nil))
+			wantChanges(t, p, "update Machine/sun-2")
+			for _, want := range []string{"adopting Machine/sun-2;", "did not create them: Machine/theirs"} {
+				if !slices.ContainsFunc(p.Warnings, func(s string) bool { return strings.Contains(s, want) }) {
+					t.Errorf("no warning has %q: %q", want, p.Warnings)
+				}
+			}
+			wantChanges(t, mustPlan(t, target, web(nil)))
+		})
+	})
 	t.Run("a console does not make the app theirs", func(t *testing.T) {
 		inFake(t, quirks{}, func(t *testing.T, f *fake) {
 			f.apps["web"] = &fakeApp{name: "web", org: "acme"}
@@ -1865,9 +1979,12 @@ func TestMixedMachines(t *testing.T) {
 			f.apps["web"] = &fakeApp{name: "web", org: "acme"}
 			add(f, "a", "app")
 			add(f, "b", "worker")
-			target, _ := f.target(func(c *Config) { c.Adopt = true })
-			if _, err := target.Plan(t.Context(), web(nil)); err == nil || !strings.Contains(err.Error(), "app, worker") {
-				t.Errorf("got %v", err)
+			for _, adopt := range []bool{false, true} {
+				target, _ := f.target(func(c *Config) { c.Adopt = adopt })
+				_, err := target.Plan(t.Context(), web(nil))
+				if wantError(t, err, deployer.ErrNotOwned, "app, worker"); errors.Is(err, deployer.ErrAdoptable) {
+					t.Errorf("Adopt %v does not help here, but the error says it does: %v", adopt, err)
+				}
 			}
 		})
 	})

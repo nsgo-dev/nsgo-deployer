@@ -222,7 +222,11 @@ func (j *job) build(ctx context.Context, replicas *int) error {
 			j.warnings = append(j.warnings, fmt.Sprintf("the volume of %s stays when the Machine goes", m.resource()))
 		}
 		st := &step{action: deployer.Delete, machine: m, name: m.Name}
-		st.change = j.change(deployer.Change{Action: deployer.Delete, Resource: m.resource()})
+		lost, err := j.lost(ctx, m)
+		if err != nil {
+			return err
+		}
+		st.change = j.change(deployer.Change{Action: deployer.Delete, Resource: m.resource(), Fields: lost})
 		j.steps = append(j.steps, st)
 	}
 	j.planDrop()
@@ -238,6 +242,28 @@ func (j *job) build(ctx context.Context, replicas *int) error {
 		j.warnings = append(j.warnings, "one Machine: the app is down for a few seconds while it is updated")
 	}
 	return nil
+}
+
+// lost lists the settings that go with a Machine that is deleted, unless this library made it: ours are all alike, but nobody has seen what someone else's had.
+func (j *job) lost(ctx context.Context, m *machine) (out []deployer.FieldChange, err error) {
+	if m.meta(metaApp) == j.app {
+		return nil, nil
+	}
+	fields, err := compare(m.Config, j.sample, j.show())
+	if err != nil {
+		return nil, err
+	}
+	if err := j.markDrift(ctx, m, j.sample, fields); err != nil {
+		return nil, err
+	}
+	out = append(out, deployer.FieldChange{Path: "region", Old: m.Region})
+	for _, f := range fields {
+		if f.Old != "" {
+			f.New = ""
+			out = append(out, f)
+		}
+	}
+	return out, nil
 }
 
 var trailingNumber = regexp.MustCompile(`-(\d+)$`)

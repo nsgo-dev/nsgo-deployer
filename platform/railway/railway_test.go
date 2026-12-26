@@ -588,6 +588,42 @@ func TestServiceOfSomeoneElse(t *testing.T) {
 	}
 }
 
+// TestAdoptARepository takes over a service that is built from source and has domains.
+func TestAdoptARepository(t *testing.T) {
+	t.Parallel()
+	f := newFake(t)
+	unlock := f.lock()
+	f.services["svc-web"] = "web"
+	f.envs[prod].config["services"].(map[string]any)["svc-web"] = map[string]any{
+		"source":    map[string]any{"repo": "acme/web"},
+		"deploy":    map[string]any{"healthcheckPath": "/up", "multiRegionConfig": map[string]any{"us-west2": map[string]any{"numReplicas": 2}}},
+		"variables": map[string]any{},
+	}
+	f.envs[prod].domains["svc-web"] = []map[string]any{{"id": "dom-1", "domain": "web.up.railway.app", "targetPort": 3000}, {"id": "dom-2", "domain": "admin.up.railway.app", "targetPort": 9000}}
+	f.envs[prod].domains["custom"] = []map[string]any{{"domain": "www.example.com"}}
+	unlock()
+	_, err := f.target().Plan(testContext(t), webApp())
+	wantError(t, err, deployer.ErrAdoptable)
+
+	target := f.target(func(c *Config) { c.Adopt, c.Public = true, true })
+	p := plan(t, target, webApp())
+	fields := asJSON(p.Changes)
+	for _, want := range []string{"repository acme/web", `"/up"`} {
+		if !strings.Contains(fields, want) {
+			t.Errorf("the changes do not name %s: %s", want, fields)
+		}
+	}
+	for _, want := range []string{"will be taken over", "a push to the repository no longer deploys it", "keep the port they point to: admin.up.railway.app (9000), www.example.com"} {
+		if !warned(p, want) {
+			t.Errorf("no warning has %q: %q", want, p.Warnings)
+		}
+	}
+	apply(t, p)
+	if p := wantEmpty(t, f.target(func(c *Config) { c.Public = true }), webApp()); warned(p, "taken over") {
+		t.Errorf("the service is ours now, but the plan warns %q", p.Warnings)
+	}
+}
+
 func TestRenamedService(t *testing.T) {
 	t.Parallel()
 	f := newFake(t)

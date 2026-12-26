@@ -63,8 +63,8 @@ var errPending = errors.New("pending")
 // project is what the commands need from a project file.
 type targets interface {
 	Targets() []string
-	// Open returns the target called name and the app as it should run there.
-	Open(name string) (deployer.Target, deployer.App, error)
+	// Open returns the target called name and the app as it should run there. adopt names an app that may be taken over there, and is empty if none may.
+	Open(name, adopt string) (deployer.Target, deployer.App, error)
 	// Destination says in words where the opened target called name deploys to.
 	Destination(name string, opened deployer.Target) string
 }
@@ -85,6 +85,7 @@ func (c command) run(ctx context.Context, args []string) (err error) {
 	var (
 		file   = flags.String("f", "nsgo-deployer.yaml", "project `file`")
 		image  = flags.String("image", "", "deploy this `image` instead of the one in the project file")
+		adopt  = flags.String("adopt", "", "with plan and apply: take over the `app` of this name, which something else created")
 		yes    = flags.Bool("yes", false, "do not ask before changing anything")
 		follow = flags.Bool("follow", false, "keep printing new log lines")
 		since  = flags.Duration("since", 0, "only logs newer than this `duration`, such as 10m")
@@ -139,10 +140,19 @@ func (c command) run(ctx context.Context, args []string) (err error) {
 	}
 
 	// A script passes an empty image when the step that built it gave none. The one in the file may be older than what is running.
-	noImage := false
-	flags.Visit(func(f *flag.Flag) { noImage = noImage || f.Name == "image" && *image == "" })
-	if noImage {
+	given := map[string]bool{}
+	flags.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	if given["image"] && *image == "" {
 		fmt.Fprintln(c.err, "-image is empty: name an image, or leave the flag out to deploy the one in the project file")
+		return errUsage
+	}
+	// With destroy it would delete what others made, and nothing else needs it.
+	if given["adopt"] && verb != "plan" && verb != "apply" {
+		fmt.Fprintf(c.err, "-adopt works only with plan and apply, not with %s\n", verb)
+		return errUsage
+	}
+	if given["adopt"] && *adopt == "" {
+		fmt.Fprintln(c.err, "-adopt is empty: name the app to take over, or leave the flag out")
 		return errUsage
 	}
 
@@ -156,7 +166,7 @@ func (c command) run(ctx context.Context, args []string) (err error) {
 		}
 		return nil
 	}
-	target, app, err := p.Open(pos[0])
+	target, app, err := p.Open(pos[0], *adopt)
 	if err != nil {
 		return err
 	}
@@ -178,13 +188,13 @@ func (c command) run(ctx context.Context, args []string) (err error) {
 	case "plan":
 		plan, err := target.Plan(ctx, app)
 		if err != nil {
-			return err
+			return howToAdopt(err, app.Name)
 		}
 		c.show(plan, destination)
 		return nil
 	case "apply":
 		plan, err := target.Plan(ctx, app)
-		return c.apply(ctx, plan, err, destination, *yes, "Changes already made stay, and the platform may go on with the rollout; run the same command again to complete it", "")
+		return c.apply(ctx, plan, howToAdopt(err, app.Name), destination, *yes, "Changes already made stay, and the platform may go on with the rollout; run the same command again to complete it", "")
 	case "rollback":
 		release, pending := "", ""
 		if len(pos) == 2 {
@@ -217,6 +227,14 @@ func (c command) run(ctx context.Context, args []string) (err error) {
 		}
 		return nil
 	}
+}
+
+// howToAdopt adds the flag to an error that says that something else created the app, unless the flag would not help.
+func howToAdopt(err error, app string) error {
+	if errors.Is(err, deployer.ErrAdoptable) {
+		return fmt.Errorf("%w\nTo take it over, add -adopt %s, and read the plan before you apply it", err, app)
+	}
+	return err
 }
 
 // lastHealthy picks the release a person means by "go back": the newest one that worked before the current one. If a newer one failed and the current one still serves, it is the current one.

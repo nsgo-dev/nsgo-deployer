@@ -237,7 +237,7 @@ func openTarget(ctx context.Context, file, name string, with connection) (deploy
 		has[account] = true
 	}
 	with.SignIn = signIn(needs(f, t), with.SignIn, has)
-	creds := projectfile.Credentials{Kubeconfig: with.Kubeconfig, Secret: func(name string) (string, bool) { return with.Secrets[name].Reveal() }}
+	creds := projectfile.Credentials{Kubeconfig: with.Kubeconfig, Adopt: with.Adopt, Secret: func(name string) (string, bool) { return with.Secrets[name].Reveal() }}
 	if r, ok := registryOf(f, t); ok {
 		creds.RegistryPassword, creds.RegistryServer = with.Secrets[r.account], r.server
 	}

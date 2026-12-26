@@ -67,6 +67,20 @@ go run ./examples/embed
 
 `Resume` 适用于你自己写的、把计划交给服务器执行的目标。它把 `plan` 当作已经确认过的计划显示，并立即调用它的 `Apply`，所以请用 `deployer.NewPlan` 创建这个计划，让其中的函数去跟踪正在进行的部署，而不是重新开始一次。
 
+## 让用户接管应用
+
+如果应用是由别的工具创建的，部署会被拒绝。设置 `TakeOver`，那里就会出现**接管…**按钮：
+
+```go
+model.TakeOver = func(context.Context) (deployer.Target, error) {
+	adopting := cfg // 创建 target 时用的 fly.Config
+	adopting.Adopt = true
+	return fly.New(adopting)
+}
+```
+
+按钮本身不做任何改动。模型会在你返回的目标上为它的应用生成计划并显示出来，用户像执行其他计划一样执行它。请专门为此返回一个目标：执行之后模型就不再用它，所以之后的销毁仍会拒绝别人创建的内容。不设置 `TakeOver` 就没有这个按钮。
+
 ## 在列表里显示状态
 
 `deployview.Dot{Model: model}` 用一个彩色小标记显示应用的状态，适合放在面板旁边的应用列表里。

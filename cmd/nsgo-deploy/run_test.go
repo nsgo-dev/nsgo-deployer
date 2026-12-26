@@ -29,6 +29,8 @@ type fakeTarget struct {
 	releases []deployer.Release
 	status   deployer.Status
 	says     string // progress of an apply
+	foreign  error  // what a plan fails with until the app is adopted
+	adopt    string // the app that Open was told may be adopted
 }
 
 func (f *fakeTarget) Status(context.Context, string) (deployer.Status, error) {
@@ -49,16 +51,22 @@ func (f *fakeTarget) plan() *deployer.Plan {
 		return f.fail
 	})
 }
+func (f *fakeTarget) err() error {
+	if f.foreign != nil && f.adopt != "web" {
+		return fmt.Errorf("%w: Thing/web", f.foreign)
+	}
+	return nil
+}
 func (f *fakeTarget) Plan(_ context.Context, app deployer.App) (*deployer.Plan, error) {
 	f.planned = app
-	return f.plan(), nil
+	return f.plan(), f.err()
 }
 func (f *fakeTarget) PlanRollback(_ context.Context, _, release string) (*deployer.Plan, error) {
 	f.rollback = release
-	return f.plan(), nil
+	return f.plan(), f.err()
 }
 func (f *fakeTarget) PlanDestroy(context.Context, string) (*deployer.Plan, error) {
-	return f.plan(), nil
+	return f.plan(), f.err()
 }
 func (f *fakeTarget) Releases(context.Context, string) ([]deployer.Release, error) {
 	return f.releases, nil
@@ -77,7 +85,8 @@ func (p fakeProject) Targets() []string { return []string{"prod", "staging"} }
 func (p fakeProject) Destination(name string, _ deployer.Target) string {
 	return "the " + name + " place"
 }
-func (p fakeProject) Open(name string) (deployer.Target, deployer.App, error) {
+func (p fakeProject) Open(name, adopt string) (deployer.Target, deployer.App, error) {
+	p.t.adopt = adopt
 	if name != "prod" {
 		return nil, deployer.App{}, errors.New("no target " + name)
 	}
@@ -161,6 +170,39 @@ func TestEmptyImageFlag(t *testing.T) {
 		if !errors.Is(err, errUsage) || !strings.Contains(out, "-image is empty") || f.applied || f.planned.Name != "" {
 			t.Errorf("%q: applied %v, planned %q, error %v, output %q", args, f.applied, f.planned.Name, err, out)
 		}
+	}
+}
+
+func TestAdoptFlag(t *testing.T) {
+	const hint = "To take it over, add -adopt web, and read the plan before you apply it"
+	for _, args := range [][]string{{"plan", "prod"}, {"apply", "prod", "-yes"}} {
+		f := &fakeTarget{foreign: deployer.ErrAdoptable}
+		if _, err := runWith(t, f, false, "", args...); !errors.Is(err, deployer.ErrNotOwned) || !strings.HasSuffix(err.Error(), "\n"+hint) || f.applied {
+			t.Errorf("%q: applied %v, error %v", args, f.applied, err)
+		}
+		out, err := runWith(t, f, false, "", append(args, "-adopt", "web")...)
+		if err != nil || f.applied != (args[0] == "apply") || !strings.Contains(out, "warning: careful") {
+			t.Errorf("%q: applied %v, error %v, output %q", args, f.applied, err, out)
+		}
+		// The flag cannot help here, so nobody should be told to try it.
+		f = &fakeTarget{foreign: deployer.ErrNotOwned}
+		if _, err := runWith(t, f, false, "", args...); !errors.Is(err, deployer.ErrNotOwned) || strings.Contains(err.Error(), "-adopt") {
+			t.Errorf("%q: %v", args, err)
+		}
+	}
+	// On Fly.io adopting also allows deleting the app of someone else, so only what deploys may do it, and nothing else speaks of it.
+	for _, args := range [][]string{{"destroy", "prod", "-yes"}, {"rollback", "prod", "r1", "-yes"}, {"status", "prod"}, {"releases", "prod"}, {"logs", "prod"}, {"targets"}} {
+		f := &fakeTarget{foreign: deployer.ErrAdoptable}
+		out, err := runWith(t, f, false, "", append(args, "-adopt", "web")...)
+		if !errors.Is(err, errUsage) || !strings.Contains(out, "-adopt works only with plan and apply, not with "+args[0]) || f.applied || f.adopt != "" {
+			t.Errorf("%q: applied %v, error %v, output %q", args, f.applied, err, out)
+		}
+		if out, err := runWith(t, f, false, "", args...); strings.Contains(out+fmt.Sprint(err), "-adopt") {
+			t.Errorf("%q: error %v, output %q", args, err, out)
+		}
+	}
+	if out, err := runWith(t, &fakeTarget{}, false, "", "apply", "prod", "-yes", "-adopt", ""); !errors.Is(err, errUsage) || !strings.Contains(out, "-adopt is empty") {
+		t.Errorf("error %v, output %q", err, out)
 	}
 }
 
@@ -388,7 +430,7 @@ func TestKeepsYourCredentialsFromTheApp(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := (file{p}).Open("prod"); err == nil || !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), "s3cr3t") {
+		if _, _, err := (file{p}).Open("prod", ""); err == nil || !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), "s3cr3t") {
 			t.Errorf("%s: error %v", name, err)
 		}
 	}

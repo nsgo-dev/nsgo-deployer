@@ -864,6 +864,10 @@ func (f *fake) update(env *fakeEnv, id string, svc map[string]any, field string,
 		block = map[string]any{}
 		svc[field] = block
 	}
+	// Source: diff_top_level_field in the CLI's src/iac/change_set.rs names only the image when a service leaves its repository, so the kind of source decides.
+	if field == "source" && after["type"] == "image" {
+		delete(block, "repo")
+	}
 	n, short := after["numReplicas"]
 	delete(after, "numReplicas")
 	merge(block, after)

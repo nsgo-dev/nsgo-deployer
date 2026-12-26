@@ -54,6 +54,7 @@ func platforms() backend {
 		{Name: "staging", Platform: "Kubernetes", App: "web", Destination: "Kubernetes context arn:aws:eks:eu-central-1:123456789012:cluster/staging-main at https://0123456789ABCDEF0123456789ABCDEF.gr7.eu-central-1.eks.amazonaws.com, namespace acme-storefront-staging", Needs: []need{{Kind: needKubeconfig, Account: "kubeconfig", Optional: true}, {Kind: needAppSecret, Account: "DATABASE_URL", Optional: true}}},
 		{Name: "office", Platform: "Docker", App: "web", Destination: "Docker on deploy@192.0.2.10:22", Needs: []need{{Kind: needKeyFile, Account: "ssh/deploy@192.0.2.10:22/key", Or: true}, {Kind: needPassphrase, Account: "ssh/deploy@192.0.2.10:22/passphrase", Optional: true}, {Kind: needPassword, Account: "ssh/deploy@192.0.2.10:22/password", Or: true}}},
 		{Name: "canary", Platform: "Kubernetes", App: "web", Destination: "Kubernetes context acme-canary at https://canary.k8s.example.com, namespace web"},
+		{Name: "legacy", Platform: "Kubernetes", App: "web", Destination: "Kubernetes context acme-prod at https://prod.k8s.example.com, namespace web"},
 		{Name: "cluster", Platform: "Argo CD", App: "web", Destination: "Argo CD application argocd/web, Kubernetes context acme-prod at https://prod.k8s.example.com, repository github.com/acme/deploy", Needs: []need{{Kind: needKubeconfig, Account: "kubeconfig", Optional: true}}},
 	}
 	helper := &helperQuestion{Destination: targets[1].Destination, Kubeconfig: "~/.kube/config", Command: "aws", Args: []string{"--region", "eu-central-1", "eks", "get-token", "--cluster-name", "staging-main", "--output", "json"}, Env: []string{"AWS_PROFILE=staging"}}
@@ -98,6 +99,9 @@ func platforms() backend {
 				if name == "cluster" {
 					t.UseGit()
 				}
+				if name == "legacy" {
+					t.Foreign()
+				}
 				open[file+name] = t
 			}
 			app := next
@@ -109,6 +113,9 @@ func platforms() backend {
 			}
 			if name == "production" || name == "staging" {
 				app.Secrets = map[string]deployer.Secret{"DATABASE_URL": with.Secrets["DATABASE_URL"]}
+			}
+			if with.Adopt != "" {
+				return t.Adopt(), app, nil
 			}
 			return t, app, nil
 		},

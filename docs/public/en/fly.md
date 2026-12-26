@@ -75,9 +75,22 @@ A rollback brings back the whole Machine config of an earlier release: image, co
 
 The releases come from the versions Fly.io keeps of each Machine. A Machine that is removed takes its history with it, and a release whose image is gone from the registry cannot be restored.
 
+## Take over an app
+
+`nsgo-deploy plan <target> -adopt <app>` shows what [taking over](command-line.md#take-over-an-app) an app of `fly deploy` would change:
+
+- The Machines are updated in place, one after another. They get your image, variables, health check and, with `public`, a service on ports 80 and 443. All other services go.
+- The size, the volumes and variables you do not declare stay. So do the app's secrets.
+- A Machine in another region is replaced by a new one, and a second Machine beyond `replicas` is removed. The plan lists what only that Machine had. One with a volume cannot move.
+- An app with several process groups, or with Machines that run several containers, cannot be taken over.
+- `fly deploy` still works on the app and would put its own version back, so stop using it there.
+
+Afterwards `destroy` deletes the whole app, as with any other.
+
 ## What it leaves alone
 
-- An app whose Machines something else created, such as `fly deploy`, is refused. An existing app that is empty is used.
+- An app whose Machines something else created, such as `fly deploy`, is refused until you [take it over](#take-over-an-app). An existing app that is empty is used.
+- After that, a new Machine of someone else in the same process group stops a deploy, until you take it over in the same way. Machines in other process groups, or in none, are left alone, and the plan names them. So if taking over Machines without a process group stops half way, remove the ones it did not reach yourself.
 - Secrets and variables that others set stay on a deploy.
 - `destroy` deletes the whole app, with those too. It refuses an app with volumes, certificates or Machines of others.
 
