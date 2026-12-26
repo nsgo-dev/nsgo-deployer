@@ -101,11 +101,14 @@ func errDeployment(name string) error {
 	return fmt.Errorf("deployment %q must be 1 to 40 lowercase letters, digits or hyphens, start with a letter and not end with a hyphen", name)
 }
 
-// Destination names the Application, the cluster and the repository this target is bound to. As with Kubernetes, the context may come from the kubeconfig, so this is what to show a person, and not the Config. It makes no request.
+// Destination names the Application, its Deployment if the Config does, the cluster and the repository this target is bound to. As with Kubernetes, the context may come from the kubeconfig, so this is what to show a person, and not the Config. It makes no request.
 func (t *Target) Destination() string {
 	application := "of the app in namespace " + t.cfg.ApplicationNamespace
 	if t.cfg.Application != "" {
 		application = t.cfg.ApplicationNamespace + "/" + t.cfg.Application
+	}
+	if t.cfg.Deployment != "" {
+		application += ", Deployment " + t.cfg.Deployment
 	}
 	server := t.server
 	if i := strings.LastIndex(server, "@"); i >= 0 { // a password in the address
