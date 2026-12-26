@@ -47,17 +47,25 @@ const (
 	// listScript prints the highest revision the app was switched to, then all routes.
 	listScript = `cat "$1/revisions/$2" 2>/dev/null || echo 0; exec kamal-proxy list --json`
 
+	// saveRoutes makes the proxy write all its routes to disk once more, by resuming an app that cannot exist. Up to version 0.10.5 the proxy lets two commands write them at the same moment, and the older list can win: an app is then gone after the next restart. The last script to get here has the disk to itself, because every other command has ended.
+	saveRoutes = `(flock -w 90 8 && kamal-proxy resume _) 8>"$d/.lock" >/dev/null 2>&1`
+
 	// switchScript changes the route of one app, unless a newer release already did. The proxy cannot refuse an older deploy that finishes late, so the revision is checked here, under a lock on the server. The lock does not outlive the script, and the script ends by itself when our connection breaks.
 	switchScript = `d=$1/revisions app=$2 rev=$3; shift 3
 mkdir -p "$d" && exec 9>"$d/$app.lock" && flock -w 90 9 || exit 1
 [ "$rev" -ge "$(cat "$d/$app" 2>/dev/null || echo 0)" ] || exit 75
-kamal-proxy "$@" && echo "$rev" >"$d/$app"`
+kamal-proxy "$@"; code=$?
+[ $code -ne 0 ] || echo "$rev" >"$d/$app" || code=1
+` + saveRoutes + `
+exit $code`
 	exitSuperseded = 75
 
 	// forgetScript removes every trace of an app from the proxy.
 	forgetScript = `d=$1/revisions app=$2; mkdir -p "$d" && exec 9>"$d/$app.lock" && flock -w 90 9 || exit 1
 out=$(kamal-proxy remove "$app" 2>&1) || case $out in *"service not found"*) ;; *) echo "$out"; exit 1;; esac
-rm -f "$d/$app" "$d/$app.lock"`
+rm -f "$d/$app" "$d/$app.lock"
+` + saveRoutes + `
+exit 0`
 )
 
 // exec runs a script in the proxy container and returns its output and exit code. If ctx ends, the script keeps running.

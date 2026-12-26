@@ -464,9 +464,9 @@ func TestCommand(t *testing.T) {
 	f, err := Parse([]byte(`app: {name: web, image: nginx, command: [bundle, exec, "a b", "8080"]}
 targets:
   same: {fly: {org: acme, region: nrt}}
-  blank: {fly: {org: acme, region: nrt}, command: }
-  own: {fly: {org: acme, region: nrt}, command: [migrate]}
-  image: {fly: {org: acme, region: nrt}, command: []}`))
+  blank: {name: web-blank, fly: {org: acme, region: nrt}, command: }
+  own: {name: web-own, fly: {org: acme, region: nrt}, command: [migrate]}
+  image: {name: web-image, fly: {org: acme, region: nrt}, command: []}`))
 	if err != nil {
 		t.Fatal(err)
 	}
