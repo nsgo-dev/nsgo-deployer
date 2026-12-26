@@ -2,6 +2,7 @@ package dockerhost
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -158,6 +159,30 @@ func testFirstAndLastApp(t *testing.T) {
 	y.settled(y.app())
 	x.serves("v1 first")
 	y.serves("v1 first")
+
+	// However often two apps change their routes at the same moment, the proxy keeps both on disk.
+	both := func(do func(*tester) error) {
+		wg.Go(func() { errs[0] = do(x) })
+		wg.Go(func() { errs[1] = do(y) })
+		wg.Wait()
+		if err := errors.Join(errs...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	routes, _, err := x.h.routes(t.Context(), x.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 40 {
+		both(func(z *tester) error { return z.h.forget(t.Context(), z.name) })
+		both(func(z *tester) error {
+			return z.h.switchTo(t.Context(), z.name, 1, z.deployArgs(z.name, routes[z.name].Targets, release{HealthPath: "/healthz"}))
+		})
+		saved, _, err := x.h.exec(t.Context(), `cat "$1/kamal-proxy.state"`)
+		if err != nil || !json.Valid([]byte(saved)) || !strings.Contains(saved, x.domain) || !strings.Contains(saved, y.domain) {
+			t.Fatalf("round %d: %v, the proxy saved %q", i, err, saved)
+		}
+	}
 
 	// The proxy remembers everything over a restart, and it stays while an app needs it.
 	if _, err := x.h.docker.ContainerRestart(t.Context(), proxyName, client.ContainerRestartOptions{}); err != nil {
