@@ -241,6 +241,9 @@ func (c change) Render(cx *core.Scope) core.Node {
 	return core.View{TestID: "change-" + c.c.Resource, Style: style, StyleFunc: c.hairline, Children: children}
 }
 
+// pathBreaks lets a field's path wrap after its separators, with zero-width spaces, and not inside a name.
+var pathBreaks = strings.NewReplacer(".", ".\u200b", "/", "/\u200b")
+
 // field is one value that differs, the old one struck through before the new one.
 func (v *view) field(f deployer.FieldChange) core.Node {
 	before, after := printable.Text(f.Old, ""), printable.Text(f.New, "")
@@ -262,7 +265,7 @@ func (v *view) field(f deployer.FieldChange) core.Node {
 		value = append(value, ui.Badge{Text: v.msgs.Drift(), Variant: ui.BadgeWarn})
 	}
 	return core.View{Style: core.Style{Direction: core.Row, Gap: 12, Padding: core.Edges{Left: 22}}, Children: []core.Node{
-		core.Text{Content: printable.Text(f.Path, ""), Style: ui.TypeCode.Merge(core.Style{Width: core.Pct(34), FlexShrink: core.NoShrink, Color: core.ColorTextMuted})},
+		core.Text{Content: pathBreaks.Replace(printable.Text(f.Path, "")), Style: ui.TypeCode.Merge(core.Style{Width: core.Pct(34), FlexShrink: core.NoShrink, Color: core.ColorTextMuted})},
 		core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Direction: core.Row, Wrap: core.Wrap, AlignItems: core.AlignCenter, Gap: 8}, Children: value},
 	}}
 }
@@ -339,12 +342,24 @@ func (v *view) progress(r *review) []core.Node {
 		core.View{TestID: "steps", Style: core.Style{Padding: core.Symmetric(6, 0)}, StyleFunc: v.card, Children: steps},
 		core.Show{
 			When: func() bool { return len(r.events.Get()) > 0 },
-			Then: func(*core.Scope) core.Node {
+			Then: func(cx *core.Scope) core.Node {
+				// Messages that wrap need more than a line each. The list says how high its content is, but never less than itself, so another width starts anew once everything fits.
+				content, width := core.NewSignal(cx, core.Points(0)), core.Points(0)
+				height := func() core.Points {
+					return min(200, max(content.Get(), 20+18*core.Points(len(r.events.Get()))))
+				}
 				return core.List{TestID: "events", Alignment: core.ListAlignEnd, EstimatedSize: 18,
+					OnContentSizeChange: func(s core.Size) {
+						if s.Width != width && s.Height <= height() {
+							s.Height = 0
+						}
+						width = s.Width
+						content.Set(s.Height)
+					},
 					Style: core.Style{CornerRadius: 8, Padding: core.Symmetric(10, 14)},
 					// It grows with the first lines, then keeps the newest in view.
 					StyleFunc: func() core.Style {
-						return core.Style{Background: v.colors.Inset(), Height: core.Pt(min(200, 20+18*core.Points(len(r.events.Get()))))}
+						return core.Style{Background: v.colors.Inset(), Height: core.Pt(height())}
 					},
 					Count: func() int { return len(r.events.Get()) },
 					Row: func(_ *core.Scope, row core.ListRow) core.Node {
