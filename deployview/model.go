@@ -263,7 +263,7 @@ type review struct {
 	made   *deployer.Plan
 	err    error
 	seen   string // the image that ran when made was first shown, if the host does not say which image it deploys
-	adopt  bool // the plan takes over an app that something else created
+	adopt  bool   // the plan takes over an app that something else created
 	done   *core.Signal[[]bool]
 	events *core.Signal[[]deployer.Event]
 	typed  *core.Signal[string] // the app's name, typed to allow a destroy
