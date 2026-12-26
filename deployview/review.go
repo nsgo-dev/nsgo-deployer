@@ -241,8 +241,8 @@ func (c change) Render(cx *core.Scope) core.Node {
 	return core.View{TestID: "change-" + c.c.Resource, Style: style, StyleFunc: c.hairline, Children: children}
 }
 
-// pathBreaks lets a field's path wrap after its separators, with zero-width spaces, and not inside a name.
-var pathBreaks = strings.NewReplacer(".", ".\u200b", "/", "/\u200b")
+// pathBreaks lets a field's path wrap at its separators, with zero-width spaces, and not inside a name.
+var pathBreaks = strings.NewReplacer(".", ".\u200b", "/", "/\u200b", "[", "\u200b[")
 
 // field is one value that differs, the old one struck through before the new one.
 func (v *view) field(f deployer.FieldChange) core.Node {

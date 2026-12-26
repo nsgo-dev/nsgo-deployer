@@ -1298,7 +1298,7 @@ func TestShowsHiddenCharacters(t *testing.T) {
 	f.logs = []deployer.LogLine{{Instance: "i" + sent, Text: "l" + sent}, {Instance: "other", Text: "x"}}
 	app := start(t, f)
 	openPlan(t, app)
-	mustShow(t, app, "R"+shown, "p"+shown, "o"+shown, "n"+shown, "w"+shown)
+	mustShow(t, app, "R"+shown, pathBreaks.Replace("p"+shown), "o"+shown, "n"+shown, "w"+shown)
 	app.Press("id:native-R" + sent)
 	mustShow(t, app, `n\u202en`)
 	app.Press("id:apply")
@@ -1396,7 +1396,7 @@ func TestPathsBreakAtTheirSeparators(t *testing.T) {
 	for path, want := range map[string]string{
 		"kind": "kind",
 		"metadata.labels.app.kubernetes.io/managed-by": "metadata.|labels.|app.|kubernetes.|io/|managed-by",
-		"spec.ports[http].targetPort":                  "spec.|ports[http].|targetPort",
+		"spec.ports[http].targetPort":                  "spec.|ports|[http].|targetPort",
 	} {
 		if got := strings.ReplaceAll(pathBreaks.Replace(path), "\u200b", "|"); got != want {
 			t.Errorf("%s breaks as %s, want %s", path, got, want)
