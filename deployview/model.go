@@ -382,8 +382,17 @@ func (r *review) progress(e deployer.Event) {
 		r.done.Set(done)
 	}
 	if e.Message = printable.Text(r.m.hidden.String(e.Message), "\t"); e.Message != "" {
-		events := append(r.events.GetUntracked(), e)
-		r.events.Set(events[max(0, len(events)-maxEvents):])
+		events := r.events.GetUntracked()
+		if len(events) >= maxEvents {
+			drop := len(events) - maxEvents + 1
+			copy(events, events[drop:])
+			clear(events[maxEvents:])
+			events = events[:maxEvents]
+			events[maxEvents-1] = e
+		} else {
+			events = append(events, e)
+		}
+		r.events.Set(events)
 	}
 }
 

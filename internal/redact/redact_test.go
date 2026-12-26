@@ -40,4 +40,19 @@ func TestRedact(t *testing.T) {
 	if none.String("x") != "x" || New().String("x") != "x" || none.Error(nil) != nil {
 		t.Error("an empty Redactor changed something")
 	}
+	// Many secrets exercise the bucketed prefix index path (>8 patterns).
+	many := make([]string, 0, 15)
+	for i := range 15 {
+		many = append(many, fmt.Sprintf("secret-token-%02d/val", i))
+	}
+	mr := New(many...)
+	if got := mr.String("ordinary log line without secrets"); got != "ordinary log line without secrets" {
+		t.Errorf("changed clean line: %q", got)
+	}
+	if got := mr.String("leaked secret-token-14/val here"); got != "leaked [secret] here" {
+		t.Errorf("did not redact match: %q", got)
+	}
+	if got := mr.String("short"); got != "short" {
+		t.Errorf("short string changed: %q", got)
+	}
 }

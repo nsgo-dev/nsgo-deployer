@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strings"
 	"time"
 
@@ -277,6 +276,7 @@ type native struct {
 func (n native) Render(cx *core.Scope) core.Node {
 	text := string(n.c.Native)
 	var out bytes.Buffer
+	out.Grow(len(n.c.Native) * 2)
 	if json.Indent(&out, n.c.Native, "", "  ") == nil {
 		text = out.String()
 	}
@@ -362,7 +362,17 @@ func clock(t time.Time) string {
 	if t.IsZero() {
 		return ""
 	}
-	return t.Local().Format(time.TimeOnly)
+	h, m, s := t.Local().Clock()
+	var buf [8]byte
+	buf[0] = byte('0' + h/10)
+	buf[1] = byte('0' + h%10)
+	buf[2] = ':'
+	buf[3] = byte('0' + m/10)
+	buf[4] = byte('0' + m%10)
+	buf[5] = ':'
+	buf[6] = byte('0' + s/10)
+	buf[7] = byte('0' + s%10)
+	return string(buf[:])
 }
 
 // step is change i while it is applied, or the wait after the last one.
@@ -386,7 +396,8 @@ func (v *view) step(r *review, i int, word, resource string) core.Node {
 		return glyph(lucide.Circle, ui.ColorFaint, v.msgs.NotDone())
 	})
 	text := []core.Node{mark, core.Text{Content: word, Style: core.Style{FontSize: 13, FontWeight: ui.Regular}, StyleFunc: func() core.Style {
-		if r.step() == i && r.phase.Get() == applying && !r.unknown.Get() || slices.Contains(r.done.Get(), true) && i < r.step() {
+		step := r.step()
+		if step == i && r.phase.Get() == applying && !r.unknown.Get() || i < step {
 			return core.Style{Color: core.ColorText}
 		}
 		return core.Style{Color: core.ColorTextMuted}

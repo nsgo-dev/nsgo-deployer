@@ -140,6 +140,9 @@ func secretRef(e corev1.EnvVar) *corev1.SecretKeySelector {
 
 // escape writes the value of a plain variable, or an argument of the command, so that the container gets it unchanged: Kubernetes replaces $(NAME) and turns $$ into $. It leaves the value of a secret alone. Before 1.36 it also breaks the letter after a $ if that is not ASCII. A single $ before anything else means itself and stays, so an app that has one does not change.
 func escape(v string) string {
+	if strings.IndexByte(v, '$') < 0 {
+		return v
+	}
 	return special.ReplaceAllStringFunc(v, func(s string) string { return strings.ReplaceAll(s, "$", "$$") })
 }
 
@@ -147,8 +150,12 @@ var special = regexp.MustCompile(`\$\$+|\$\(|\$[^\x00-\x7F]`)
 
 // literal returns what the container gets for the value of a plain variable or an argument. ok is false if that depends on other variables.
 func literal(v string) (out string, ok bool) {
+	if strings.IndexByte(v, '$') < 0 {
+		return v, true
+	}
 	ok = true
 	var b strings.Builder
+	b.Grow(len(v))
 	for i := 0; i < len(v); i++ {
 		b.WriteByte(v[i])
 		if rest := v[i:]; strings.HasPrefix(rest, "$$") {
@@ -989,13 +996,19 @@ func (t *Target) fields(o *object, l *live, preview *unstructured.Unstructured, 
 		return nil, err
 	}
 	// The name of a new or removed list element is in its path already, unless it is all there is to show.
-	var out []deployer.FieldChange
-	for _, f := range all {
-		element, isName := strings.CutSuffix(f.Path, "].name")
-		if isName && slices.ContainsFunc(all, func(g deployer.FieldChange) bool { return g.Path != f.Path && strings.HasPrefix(g.Path, element+"].") }) {
+	// diff.Fields emits all fields of a named element contiguously, so checking neighbors suffices in O(1).
+	hasSibling := func(i int, element string) bool {
+		match := func(path string) bool {
+			return len(path) > len(element)+2 && path[len(element)] == ']' && path[len(element)+1] == '.' && strings.HasPrefix(path, element)
+		}
+		return i > 0 && match(all[i-1].Path) || i+1 < len(all) && match(all[i+1].Path)
+	}
+	out := make([]deployer.FieldChange, 0, len(all))
+	for i, f := range all {
+		if element, isName := strings.CutSuffix(f.Path, "].name"); isName && hasSibling(i, element) {
 			continue
 		}
-		if name, isValue := strings.CutSuffix(f.Path, "].value"); isValue && !slices.ContainsFunc(all, func(g deployer.FieldChange) bool { return g.Path != f.Path && strings.HasPrefix(g.Path, name+"].") }) {
+		if name, isValue := strings.CutSuffix(f.Path, "].value"); isValue && !hasSibling(i, name) {
 			// The API server leaves out an empty value. Nothing else about the variable changes, so it is there before and after.
 			f.Old, f.New = diff.Shown(f.Old), diff.Shown(f.New)
 		}

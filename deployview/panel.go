@@ -1,7 +1,7 @@
 package deployview
 
 import (
-	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/nsgo-dev/nsgo-deployer"
@@ -34,6 +34,19 @@ type statusShown struct {
 	err   string
 }
 
+func statusShownEqual(a, b statusShown) bool {
+	return a.State == b.State &&
+		a.Release == b.Release &&
+		a.Image == b.Image &&
+		a.Ready == b.Ready &&
+		a.Wanted == b.Wanted &&
+		a.NewerFailed == b.NewerFailed &&
+		a.known == b.known &&
+		a.err == b.err &&
+		(a.URLs == nil) == (b.URLs == nil) && slices.Equal(a.URLs, b.URLs) &&
+		(a.Problems == nil) == (b.Problems == nil) && slices.Equal(a.Problems, b.Problems)
+}
+
 // Render implements core.Node.
 func (p Panel) Render(cx *core.Scope) core.Node {
 	m := p.Model
@@ -57,7 +70,7 @@ func (p Panel) Render(cx *core.Scope) core.Node {
 	status := core.NewMemoFunc(cx, func() statusShown {
 		s, ok := m.status.Get()
 		return statusShown{s, ok, m.errorText(m.status.Err())}
-	}, func(a, b statusShown) bool { return reflect.DeepEqual(a, b) })
+	}, statusShownEqual)
 	return core.Dynamic(func(cx *core.Scope) core.Node {
 		// Everything is built again when the language changes, and only then.
 		msgs := locales.For(cx)

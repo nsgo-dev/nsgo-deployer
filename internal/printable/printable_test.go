@@ -25,6 +25,9 @@ func TestLogLine(t *testing.T) {
 		"\x1b[32m INFO\x1b[0m Starting\tinit": " INFO Starting\tinit",
 		"\x1b[1;38;5;9mred\x1b[m":             "red",
 		"a\x1b[2Kb\x1b[1Ac\r":                 `a\x1b[2Kb\x1b[1Ac\r`,
+		"\x1b\x1b[32mhi\x1b[0m":               `\x1bhi`,
+		"plain log line\tno color":            "plain log line\tno color",
+		"broken\x1b[32":                       `broken\x1b[32`,
 	} {
 		if got := LogLine(in); got != want {
 			t.Errorf("LogLine(%q) = %q, want %q", in, got, want)

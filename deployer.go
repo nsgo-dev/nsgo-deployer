@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"iter"
 	"maps"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -46,17 +45,46 @@ type App struct {
 	Replicas       *int     `json:"replicas,omitempty"`   // nil keeps the current count, or 1 on the first deploy; 0 stops the app, except on Railway and with Argo CD, whose Plan then returns an error that is errors.ErrUnsupported
 }
 
-var (
-	appName = regexp.MustCompile(`^[a-z]([a-z0-9-]*[a-z0-9])?$`)
-	envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-)
-
 // maxNameLen leaves room for the suffixes targets add within the 63 characters a DNS label allows.
 const maxNameLen = 40
 
+func validAppName(name string) bool {
+	n := len(name)
+	if n == 0 || n > maxNameLen {
+		return false
+	}
+	if name[0] < 'a' || name[0] > 'z' || name[n-1] == '-' {
+		return false
+	}
+	for i := 1; i < n; i++ {
+		c := name[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func validEnvName(name string) bool {
+	if len(name) == 0 {
+		return false
+	}
+	c := name[0]
+	if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		c := name[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 // ValidateName reports whether name can be used for an app on every platform.
 func ValidateName(name string) error {
-	if len(name) > maxNameLen || !appName.MatchString(name) {
+	if !validAppName(name) {
 		return fmt.Errorf("app name %q must be 1 to %d lowercase letters, digits or hyphens, start with a letter and not end with a hyphen", name, maxNameLen)
 	}
 	return nil
@@ -71,7 +99,12 @@ func (a App) Validate() error {
 	if a.Image == "" {
 		errs = append(errs, errors.New("image is required"))
 	}
-	errs = append(errs, checkCommand("command", a.Command), checkCommand("release command", a.ReleaseCommand))
+	if err := checkCommand("command", a.Command); err != nil {
+		errs = append(errs, err)
+	}
+	if err := checkCommand("release command", a.ReleaseCommand); err != nil {
+		errs = append(errs, err)
+	}
 	if a.Port < 0 || a.Port > 65535 {
 		errs = append(errs, fmt.Errorf("port %d is out of range", a.Port))
 	}
@@ -86,22 +119,51 @@ func (a App) Validate() error {
 	if a.Replicas != nil && *a.Replicas < 0 {
 		errs = append(errs, fmt.Errorf("replicas %d is negative", *a.Replicas))
 	}
-	for _, k := range slices.Sorted(maps.Keys(a.Env)) {
-		if !envName.MatchString(k) {
-			errs = append(errs, fmt.Errorf("env name %q is not valid", k))
+	envBad := false
+	for k := range a.Env {
+		if !validEnvName(k) {
+			envBad = true
+			break
 		}
 	}
-	for _, k := range slices.Sorted(maps.Keys(a.Secrets)) {
-		if !envName.MatchString(k) {
-			errs = append(errs, fmt.Errorf("secret name %q is not valid", k))
+	if envBad {
+		for _, k := range slices.Sorted(maps.Keys(a.Env)) {
+			if !validEnvName(k) {
+				errs = append(errs, fmt.Errorf("env name %q is not valid", k))
+			}
+		}
+	}
+	secretBad := false
+	for k, s := range a.Secrets {
+		if !validEnvName(k) {
+			secretBad = true
+			break
 		}
 		if _, dup := a.Env[k]; dup {
-			errs = append(errs, fmt.Errorf("%s is both an env variable and a secret", k))
+			secretBad = true
+			break
 		}
-		// An unset variable in the caller's environment must not blank a live secret.
-		if v, ok := a.Secrets[k].Reveal(); ok && v == "" {
-			errs = append(errs, fmt.Errorf("secret %s is empty; leave its value out to keep the one on the platform", k))
+		if v, ok := s.Reveal(); ok && v == "" {
+			secretBad = true
+			break
 		}
+	}
+	if secretBad {
+		for _, k := range slices.Sorted(maps.Keys(a.Secrets)) {
+			if !validEnvName(k) {
+				errs = append(errs, fmt.Errorf("secret name %q is not valid", k))
+			}
+			if _, dup := a.Env[k]; dup {
+				errs = append(errs, fmt.Errorf("%s is both an env variable and a secret", k))
+			}
+			// An unset variable in the caller's environment must not blank a live secret.
+			if v, ok := a.Secrets[k].Reveal(); ok && v == "" {
+				errs = append(errs, fmt.Errorf("secret %s is empty; leave its value out to keep the one on the platform", k))
+			}
+		}
+	}
+	if len(errs) == 0 {
+		return nil
 	}
 	return errors.Join(errs...)
 }
@@ -114,9 +176,12 @@ func checkCommand(name string, args []string) error {
 	}
 	for i, arg := range args {
 		// A program gets its arguments as C strings, so it would see only the part before the NUL, if it started at all.
-		if strings.ContainsRune(arg, 0) {
+		if strings.IndexByte(arg, 0) >= 0 {
 			errs = append(errs, fmt.Errorf("argument %d of the %s contains a NUL byte", i+1, name))
 		}
+	}
+	if len(errs) == 0 {
+		return nil
 	}
 	return errors.Join(errs...)
 }

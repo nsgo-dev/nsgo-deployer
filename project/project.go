@@ -124,10 +124,7 @@ func Load(path string) (*File, error) {
 
 // Parse reads and checks the contents of a project file. An unknown key is an error, so a typo cannot silently drop a setting.
 func Parse(b []byte) (*File, error) {
-	if err := envIsText(b); err != nil {
-		return nil, err
-	}
-	if err := namesAreGiven(b); err != nil {
+	if err := checkRawYAML(b); err != nil {
 		return nil, err
 	}
 	var f File
@@ -137,12 +134,15 @@ func Parse(b []byte) (*File, error) {
 	return &f, f.validate()
 }
 
-// envIsText refuses a variable, a secret or an argument of a command whose name or value YAML does not read as text. Decoded into a string it would arrive changed: 1.10 as 1.1, 0022 as 18, NO as false.
-func envIsText(b []byte) error {
+// checkRawYAML validates YAML-level typing and empty target names in a single YAML pass:
+// - refuses a variable, a secret or an argument of a command whose name or value YAML did not read as text (1.10 -> 1.1, 0022 -> 18, NO -> false);
+// - refuses a target whose name is written but empty, as a template leaves it when its variable is not set.
+func checkRawYAML(b []byte) error {
 	type part struct {
-		Env            map[string]any `json:"env"`
-		Command        any            `json:"command"`
-		ReleaseCommand any            `json:"releaseCommand"`
+		Name           json.RawMessage `json:"name"`
+		Env            map[string]any  `json:"env"`
+		Command        any             `json:"command"`
+		ReleaseCommand any             `json:"releaseCommand"`
 	}
 	var file struct {
 		App struct {
@@ -157,15 +157,28 @@ func envIsText(b []byte) error {
 	var errs []error
 	check := func(where string, p part) {
 		env := p.Env
-		for _, name := range slices.Sorted(maps.Keys(env)) {
-			// The decoder has turned names into text already. Numbers fail as names later; Y, N, ON and the like became these two, which nobody calls a variable.
+		envBad := false
+		for name, val := range env {
 			if name == "true" || name == "false" {
-				errs = append(errs, fmt.Errorf("%s: env has a name that YAML reads as %s, such as Y, N, ON or NO: put the name in quotes", where, name))
-			} else if _, ok := env[name].(string); !ok {
-				errs = append(errs, fmt.Errorf("%s: env %s is not text: put the value in quotes", where, name))
+				envBad = true
+				break
+			}
+			if _, ok := val.(string); !ok {
+				envBad = true
+				break
 			}
 		}
-		for _, c := range []struct {
+		if envBad {
+			for _, name := range slices.Sorted(maps.Keys(env)) {
+				// The decoder has turned names into text already. Numbers fail as names later; Y, N, ON and the like became these two, which nobody calls a variable.
+				if name == "true" || name == "false" {
+					errs = append(errs, fmt.Errorf("%s: env has a name that YAML reads as %s, such as Y, N, ON or NO: put the name in quotes", where, name))
+				} else if _, ok := env[name].(string); !ok {
+					errs = append(errs, fmt.Errorf("%s: env %s is not text: put the value in quotes", where, name))
+				}
+			}
+		}
+		for _, c := range [2]struct {
 			key, name, example string
 			value              any
 		}{
@@ -189,29 +202,25 @@ func envIsText(b []byte) error {
 			errs = append(errs, fmt.Errorf("app: secrets has a name that YAML reads as %v: put the name in quotes", name))
 		}
 	}
-	for _, name := range slices.Sorted(maps.Keys(file.Targets)) {
-		check("target "+name, file.Targets[name])
+	var targetNames []string
+	if len(file.Targets) > 0 {
+		targetNames = slices.Sorted(maps.Keys(file.Targets))
+		for _, name := range targetNames {
+			check("target "+name, file.Targets[name])
+		}
 	}
-	return errors.Join(errs...)
-}
-
-// namesAreGiven refuses a target whose name is written but empty, as a template leaves it when its variable is not set. Read as no name at all, the target would act on the app that has the file's own name.
-func namesAreGiven(b []byte) error {
-	var file struct {
-		Targets map[string]struct {
-			Name json.RawMessage `json:"name"`
-		} `json:"targets"`
+	if len(errs) > 0 {
+		return errors.Join(errs...)
 	}
-	if err := yaml.Unmarshal(b, &file); err != nil {
-		return err
-	}
-	var errs []error
-	for _, target := range slices.Sorted(maps.Keys(file.Targets)) {
+	for _, target := range targetNames {
 		if name := string(file.Targets[target].Name); name == "null" || name == `""` {
 			errs = append(errs, fmt.Errorf("target %s: name is empty: leave it out to use the app's name", target))
 		}
 	}
-	return errors.Join(errs...)
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
 }
 
 // Marshal writes the file as YAML.

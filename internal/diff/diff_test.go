@@ -42,4 +42,23 @@ func TestFields(t *testing.T) {
 	if all, _ := Fields(nil, before, func(string) bool { return true }); len(all) == 0 {
 		t.Error("a created object has no fields")
 	}
+	// Typed-nil containers, integer types, escaped keys, and >10 indexed elements match JSON normalization semantics.
+	var nilMap map[string]any
+	var nilSlice []any
+	got, err = Fields(
+		m{"nilM": nilMap, "nilS": nilSlice, "n": int64(42), "[k]": "a", "": "x", "arr": []any{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}},
+		m{"nilM": m{}, "nilS": []any{}, "n": float64(42), "[k]": "b", "": "y", "arr": []any{0, 1, 22, 3, 4, 5, 6, 7, 8, 9, 100}},
+		func(string) bool { return true },
+	)
+	want = []deployer.FieldChange{
+		{Path: `[""]`, Old: "x", New: "y"},
+		{Path: `["[k]"]`, Old: "a", New: "b"},
+		{Path: "arr[10]", Old: "10", New: "100"},
+		{Path: "arr[2]", Old: "2", New: "22"},
+		{Path: "nilM", New: "{}"},
+		{Path: "nilS", New: "[]"},
+	}
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("edge cases:\ngot  %+v, %v\nwant %+v", got, err, want)
+	}
 }

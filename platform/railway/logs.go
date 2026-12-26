@@ -220,6 +220,7 @@ func (t *Target) streamLogs(ctx context.Context, c client, env, id string, since
 type seenLines struct {
 	has   map[logKey]bool
 	order []logKey
+	head  int
 }
 
 type logKey struct {
@@ -237,10 +238,13 @@ func (s *seenLines) add(line logEntry) bool {
 		return false
 	}
 	s.has[k] = true
-	s.order = append(s.order, k)
-	if len(s.order) > 2*maxLogLines {
-		delete(s.has, s.order[0])
-		s.order = s.order[1:]
+	const maxSeen = 2 * maxLogLines
+	if len(s.order) < maxSeen {
+		s.order = append(s.order, k)
+	} else {
+		delete(s.has, s.order[s.head])
+		s.order[s.head] = k
+		s.head = (s.head + 1) % maxSeen
 	}
 	return true
 }
