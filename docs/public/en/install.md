@@ -47,4 +47,6 @@ They will be on [GitHub Releases](https://github.com/nsgo-dev/nsgo-deployer/rele
 
 The Windows setup will not be signed, so SmartScreen will warn about it.
 
+The app [updates itself](desktop-app.md#updates), except version 0.1.0, which you replace once by hand. The command line tool does not: download the newer archive. `THIRD-PARTY-NOTICES.txt` in the archive has the licenses of the modules in the tool.
+
 Continue with [Getting Started](getting-started.md).

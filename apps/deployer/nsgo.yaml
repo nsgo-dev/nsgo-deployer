@@ -12,3 +12,13 @@ dev:
 build:
   output: dist
   targets: [macos_arm64, macos_x64, windows_arm64, windows_x64, linux_arm64, linux_x64]
+
+# Where installed copies look for updates. Named here, so that a build without a Git remote, or of a fork, looks there as well.
+release:
+  github: nsgo-dev/nsgo-deployer
+
+updates:
+  # The secret half is the repository's Actions secret NSGO_UPDATES_KEY. Installed copies accept no other key, so without it they can never be updated again.
+  key: 2aSq6joHfJOBFrzJndEEdikTkMwexNLBcXPxscfPVmk=
+  # They serve copies built with NSGo 0.6, and there are none.
+  legacy_appcasts: false

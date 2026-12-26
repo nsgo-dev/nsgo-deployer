@@ -1,0 +1,2 @@
+# Only for go tool nsgo licenses, which writes the license notices for the archives of a release and needs a project. The tool itself is built with go build.
+name: nsgo-deploy

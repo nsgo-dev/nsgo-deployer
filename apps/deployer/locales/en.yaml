@@ -2,6 +2,10 @@ menuFile: "File"
 menuEdit: "Edit"
 menuView: "View"
 menuWindow: "Window"
+checkForUpdates: "Check for Updates…"
+checkAutomatically:
+  message: "Check for Updates Automatically"
+  description: A menu item with a check mark that switches the daily check for a new version on or off.
 showSidebar: "Show Sidebar"
 toggleSidebar: "Toggle Sidebar"
 resizeSidebar: "Resize Sidebar"
