@@ -24,6 +24,7 @@ import (
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/internal/diff"
 	"github.com/nsgo-dev/nsgo-deployer/internal/kube"
+	"github.com/nsgo-dev/nsgo-deployer/internal/oneoff"
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
 
@@ -262,17 +263,18 @@ func portEntry(ports []map[string]any, key string, port int) map[string]any {
 
 // want is the complete state a plan aims for.
 type want struct {
-	app        string
-	deployment map[string]any
-	service    map[string]any // nil: none
-	secret     string         // name of the Secret to use, "" for none
-	secretData map[string][]byte
-	env        map[string]string // the plain variables that come from an App, escaped
-	args       []string          // the command that comes from an App, escaped
-	healthPath string
-	replicas   *int // nil: leave alone
-	port       int
-	warnings   []string
+	app         string
+	deployment  map[string]any
+	service     map[string]any // nil: none
+	secret      string         // name of the Secret to use, "" for none
+	secretData  map[string][]byte
+	env         map[string]string // the plain variables that come from an App, escaped
+	args        []string          // the command that comes from an App, escaped
+	releaseArgs []string          // the release command, escaped
+	healthPath  string
+	replicas    *int // nil: leave alone
+	port        int
+	warnings    []string
 }
 
 // Plan implements deployer.Target.
@@ -307,6 +309,9 @@ func (t *Target) plan(ctx context.Context, app deployer.App, given []string) (*d
 	}
 	for _, arg := range app.Command {
 		w.args = append(w.args, escape(arg))
+	}
+	for _, arg := range app.ReleaseCommand {
+		w.releaseArgs = append(w.releaseArgs, escape(arg))
 	}
 
 	var missing []string
@@ -386,6 +391,9 @@ func (t *Target) PlanRollback(ctx context.Context, app, release string) (*deploy
 	}
 
 	w := &want{app: app, secretData: l.currentData()}
+	if slices.ContainsFunc(history[:i], func(e entry) bool { return e.record["releaseCommand"] == true }) {
+		w.warnings = append(w.warnings, oneoff.Stays)
+	}
 	if l.current != nil {
 		w.secret = l.current.Name
 	}
@@ -406,7 +414,7 @@ func (t *Target) PlanRollback(ctx context.Context, app, release string) (*deploy
 	w.healthPath, _ = template["healthPath"].(string)
 	w.env, w.args = plainEnv(template, container), plainArgs(template, container)
 	maps.DeleteFunc(w.env, func(name, _ string) bool { _, secret := w.secretData[name]; return secret })
-	for _, k := range []string{"port", "healthPath", "env", "command"} {
+	for _, k := range []string{"port", "healthPath", "env", "command", "releaseCommand"} {
 		delete(template, k)
 	}
 	c["env"] = append(env, secretEnv(w.secret, w.secretData)...)
@@ -754,18 +762,26 @@ func (t *Target) finish(ctx context.Context, l *live, w *want, given []string) (
 		sent["command"] = true // left out otherwise, so that the record of an app without one stays the same
 	}
 	sent["port"], sent["healthPath"], sent["env"] = w.port, w.healthPath, slices.Sorted(maps.Keys(w.env))
-	record, err := json.Marshal(sent)
-	if err != nil {
-		return nil, err
-	}
 	set := func(value string, path ...string) error {
 		return unstructured.SetNestedField(w.deployment, value, path...)
 	}
-	if err := set(string(record), "metadata", "annotations", templateAnnotation); err != nil {
+	// ran says whether the release ran a release command, which a later rollback warns about.
+	setRecord := func(ran bool) error {
+		if delete(sent, "releaseCommand"); ran {
+			sent["releaseCommand"] = true
+		}
+		record, err := json.Marshal(sent)
+		if err != nil {
+			return err
+		}
+		return set(string(record), "metadata", "annotations", templateAnnotation)
+	}
+	if err := setRecord(l.record["releaseCommand"] == true); err != nil {
 		return nil, err
 	}
 	release, _, _ := unstructured.NestedString(objectOf(l.deployment), "spec", "template", "metadata", "annotations", releaseAnnotation)
 	fresh := release == ""
+	starts := fresh // whether there will be new pods
 	if fresh {
 		release = newRelease()
 	}
@@ -802,7 +818,7 @@ func (t *Target) finish(ctx context.Context, l *live, w *want, given []string) (
 			return nil, err
 		}
 		if o == deployment && !fresh && slices.ContainsFunc(fields, func(f deployer.FieldChange) bool { return strings.HasPrefix(f.Path, "spec.template.") }) {
-			release = newRelease()
+			release, starts = newRelease(), true
 			if err := errors.Join(setRelease(), unstructured.SetNestedField(preview.Object, release, "spec", "template", "metadata", "annotations", releaseAnnotation)); err != nil {
 				return nil, err
 			}
@@ -835,6 +851,40 @@ func (t *Target) finish(ctx context.Context, l *live, w *want, given []string) (
 			changed = append(changed, deletion(secrets, &unstructured.Unstructured{Object: map[string]any{"metadata": map[string]any{"name": s.Name, "uid": string(s.UID)}}}))
 		}
 	}
+	if starts {
+		if err := setRecord(len(w.releaseArgs) > 0); err != nil {
+			return nil, err
+		}
+	}
+	earlier, err := t.releaseJobs(ctx, w.app, starts && len(w.releaseArgs) > 0)
+	if err != nil {
+		return nil, shown.red.Error(err)
+	}
+	for _, o := range earlier {
+		busy, err := t.underWay(ctx, o.live)
+		if err != nil {
+			return nil, shown.red.Error(err)
+		}
+		if busy {
+			w.warnings = append(w.warnings, fmt.Sprintf("%s/%s still runs the release command of another deploy, or of one that was interrupted; this plan can be applied when it has ended", jobs.name, o.name))
+		}
+	}
+	if starts && len(w.releaseArgs) > 0 {
+		step, err := t.releaseStep(ctx, w, l.container, shown, earlier)
+		if err != nil {
+			return nil, err
+		}
+		// Right after the Secret, which it reads.
+		at := 0
+		if changed[0].kind == secrets {
+			at = 1
+		}
+		changed = slices.Insert(changed, at, step)
+		if containerOf(podTemplate(w.deployment), l.container)["command"] != nil {
+			w.warnings = append(w.warnings, "deploymentPatch sets the command of the container, and Kubernetes runs that one with the release command as its arguments")
+		}
+	}
+	changed = append(earlier, changed...)
 
 	w.warnings = append(w.warnings, l.warnings(w, after)...)
 	run := &rollout{t: t, app: w.app, objects: changed, guard: []*object{deployment}, release: release, secret: w, hide: hide, red: shown.red}
@@ -1132,6 +1182,11 @@ func (t *Target) PlanDestroy(ctx context.Context, app string) (*deployer.Plan, e
 	if err != nil {
 		return nil, t.redactor(own).Error(err)
 	}
+	commands, err := t.releaseJobs(ctx, app, false)
+	if err != nil {
+		return nil, t.redactor(known).Error(err)
+	}
+	objects = append(objects, commands...)
 	run := &rollout{t: t, app: app, objects: objects, guard: guard, destroy: true, red: t.redactor(known)}
 	return deployer.NewPlan(changes(objects), warnings, run.apply), nil
 }

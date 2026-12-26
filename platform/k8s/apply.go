@@ -64,12 +64,29 @@ func (r *rollout) run(ctx context.Context, emit func(deployer.Event)) error {
 		emit(deployer.Event{Change: i, Done: true, Message: fmt.Sprintf("%s %s: done", c.Action, c.Resource)})
 		return nil
 	}
+	var job *unstructured.Unstructured // of a release command that has succeeded
+	tidy := func() {
+		if job == nil {
+			return
+		}
+		if err := r.t.dropJob(ctx, job, metav1.DeletePropagationBackground); err != nil {
+			emit(deployer.Event{Change: -1, Message: fmt.Sprintf("%s/%s could not be removed after its work was done; the next deploy does it: %v", jobs.name, job.GetName(), err)})
+		}
+		job = nil
+	}
+	defer tidy()
 	for i, o := range r.objects {
-		if o.want == nil && !r.destroy {
+		if o.want == nil && !r.destroy && o.kind != jobs {
 			continue // clean up last
 		}
-		err := step(i, func() error {
-			if o.want == nil {
+		err := step(i, func() (err error) {
+			switch {
+			case o.kind == jobs && o.want == nil:
+				return r.removeJob(ctx, o)
+			case o.kind == jobs:
+				job, err = r.runJob(ctx, o, func(text string) { emit(deployer.Event{Change: i, Message: text}) })
+				return err
+			case o.want == nil:
 				return r.t.remove(ctx, o, r.app)
 			}
 			return r.t.write(ctx, o, r.app)
@@ -79,6 +96,7 @@ func (r *rollout) run(ctx context.Context, emit func(deployer.Event)) error {
 			return err
 		}
 		if o.kind == deployments && !r.destroy {
+			tidy()
 			if err := r.restoreSecret(ctx); err != nil {
 				return err
 			}
@@ -91,7 +109,7 @@ func (r *rollout) run(ctx context.Context, emit func(deployer.Event)) error {
 		return err
 	}
 	for i, o := range r.objects {
-		if o.want == nil {
+		if o.want == nil && o.kind != jobs {
 			if err := step(i, func() error { return r.t.remove(ctx, o, r.app) }); err != nil {
 				return err
 			}
@@ -556,9 +574,13 @@ func (r *rollout) waitGone(ctx context.Context, emit func(deployer.Event)) error
 	said := -1
 	moved := time.Now()
 	for {
-		left, err := list[corev1.Pod](ctx, r.t, pods, metav1.ListOptions{LabelSelector: appLabel + "=" + r.app})
-		if err != nil {
-			return err
+		var left []corev1.Pod
+		for _, label := range []string{appLabel, releaseLabel} {
+			more, err := list[corev1.Pod](ctx, r.t, pods, metav1.ListOptions{LabelSelector: label + "=" + r.app})
+			if err != nil {
+				return err
+			}
+			left = append(left, more...)
 		}
 		if len(left) == 0 {
 			return nil

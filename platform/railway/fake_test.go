@@ -34,6 +34,7 @@ type fake struct {
 	seq      int
 	clock    time.Time
 	requests []fakeRequest
+	commands []string // every run of a pre-deploy command, as "image: command"
 	conns    map[*fakeConn]bool
 
 	// Faults, by operation name; each is used up as it happens.
@@ -64,6 +65,7 @@ type fake struct {
 	keepClaim    bool                  // Undecided: deleting a service may leave its owner recorded
 	echo         bool                  // errors, reasons and logs repeat every variable's value
 	refs         map[string]string     // what references resolve to
+	noEvents     bool                  // Undecided: whether Railway tells about the steps of a deployment
 	allowStaging bool                  // the test changes staging on purpose
 }
 
@@ -102,6 +104,8 @@ type fakeDeployment struct {
 	slow                            int
 	logs                            []logEntry
 	diagnosis, eventError           string
+	events                          []map[string]any
+	stop                            chan struct{} // closed when it is cancelled
 }
 
 type fakeInstance struct{ status, region string }
@@ -159,6 +163,12 @@ func newFake(t *testing.T) *fake {
 func (f *fake) checkRequest(r fakeRequest) {
 	if env, ok := r.vars["environment"]; ok && env != prod {
 		f.t.Errorf("%s names environment %v", r.op, env)
+	}
+	if r.op == "CancelDeployment" { // which takes nothing but an ID
+		if d := f.deployment(r.vars["id"].(string)); d.env != prod || f.services[d.service] == "other" {
+			f.t.Errorf("cancelled deployment %s of %s", d.id, d.env)
+		}
+		return
 	}
 	if strings.HasPrefix(r.query, "mutation") && r.vars["environment"] != prod {
 		f.t.Errorf("%s changes something without naming production", r.op)
@@ -479,7 +489,7 @@ func (f *fake) run(op string, vars map[string]any) (data any, msg string) {
 			}
 		}
 		return map[string]any{"service": map[string]any{"serviceInstances": edges(in, func(id string) any { return map[string]any{"environmentId": id} })}}, ""
-	case "Deployment", "Failure", "Logs":
+	case "Deployment", "Failure", "Logs", "Steps", "CancelDeployment":
 		d := f.deployment(str("id"))
 		if d == nil {
 			return nil, "Deployment not found"
@@ -504,6 +514,18 @@ func (f *fake) run(op string, vars map[string]any) (data any, msg string) {
 				}
 			}
 			return map[string]any{"deploymentLogs": lines}, ""
+		}
+		if op == "CancelDeployment" {
+			close(d.stop)
+			f.setStatus(d, "REMOVED") // Undecided: which status a cancelled deployment gets
+			return map[string]any{"deploymentCancel": true}, ""
+		}
+		steps := edges(d.events, func(e map[string]any) any { return e })
+		if op == "Steps" {
+			return map[string]any{"deploymentEvents": steps, "deploymentLogs": append([]logEntry{}, d.logs...)}, ""
+		}
+		if op == "Failure" && d.eventError == "" {
+			return map[string]any{"deployment": map[string]any{"diagnosis": nil}, "deploymentEvents": steps, "deploymentLogs": append([]logEntry{}, d.logs...)}, ""
 		}
 		if op == "Failure" {
 			return map[string]any{
@@ -905,11 +927,16 @@ func (f *fake) placed(svc map[string]any) (out []fakeInstance) {
 // deploy starts a deployment that goes through f.script by itself.
 func (f *fake) deploy(env *fakeEnv, service string) *fakeDeployment {
 	svc := env.service(service)
-	d := &fakeDeployment{id: f.next("dep"), service: service, env: env.id, image: svc["source"].(map[string]any)["image"].(string), created: f.tick()}
+	d := &fakeDeployment{id: f.next("dep"), service: service, env: env.id, image: svc["source"].(map[string]any)["image"].(string), created: f.tick(), stop: make(chan struct{})}
 	env.deployments = append(env.deployments, d)
 	script := slices.Clone(f.script)
 	f.setStatus(d, script[0])
+	command, _ := object(svc["deploy"])["preDeployCommand"].([]any)
 	go func() {
+		// Source: production_argv and predeploy_step_key in the CLI's src/commands/stack_engine: it runs for every new deployment, with the new image, in a container of its own.
+		if len(command) > 0 && !f.release(d, command[0].(string)) {
+			return
+		}
 		for _, status := range script[1:] {
 			time.Sleep(2 * time.Millisecond)
 			f.mu.Lock()
@@ -918,6 +945,43 @@ func (f *fake) deploy(env *fakeEnv, service string) *fakeDeployment {
 		}
 	}()
 	return d
+}
+
+// release runs the pre-deploy command of a deployment and reports whether the deployment goes on. A command that begins with "fail" fails, "hang" runs until the deployment is cancelled, and any other succeeds.
+func (f *fake) release(d *fakeDeployment, command string) bool {
+	step := func(change map[string]any) {
+		e := map[string]any{"step": stepRelease, "createdAt": f.tick(), "completedAt": nil, "payload": nil}
+		if len(d.events) > 0 {
+			e = maps.Clone(d.events[0])
+		}
+		maps.Copy(e, change)
+		if d.events = []map[string]any{e}; f.noEvents {
+			d.events = nil
+			return
+		}
+		f.publish("WatchEvents", d.id, map[string]any{"deploymentEvents": e})
+	}
+	f.mu.Lock()
+	f.commands = append(f.commands, d.image+": "+command)
+	f.setStatus(d, "DEPLOYING")
+	step(nil)
+	f.write(d.id, "one table changed"+f.echoed(f.envs[d.env], d, ""))
+	f.mu.Unlock()
+	if strings.HasPrefix(command, "hang") {
+		<-d.stop
+		return false
+	}
+	time.Sleep(5 * time.Millisecond)
+	defer f.lock()()
+	if !strings.HasPrefix(command, "fail") {
+		step(map[string]any{"completedAt": f.tick()})
+		f.write(d.id, "the app has started")
+		return true
+	}
+	step(map[string]any{"completedAt": f.tick(), "payload": map[string]any{"error": "Pre-deploy command failed with exit code 3"}})
+	d.status = "FAILED"
+	f.publish("WatchDeployment", d.id, map[string]any{"deployment": f.show(d)})
+	return false
 }
 
 // setStatus moves a deployment on. When one succeeds, the one before it is removed: docs.railway.com/deployments/reference#deployment-states.
@@ -1100,6 +1164,12 @@ func (f *fake) subscribed(c *fakeConn, id string, r fakeRequest) {
 		return
 	}
 	data := map[string]any{"deployment": f.show(d)}
+	if r.op == "WatchEvents" {
+		if len(d.events) == 0 {
+			return
+		}
+		data = map[string]any{"deploymentEvents": d.events[0]}
+	}
 	if r.op == "WatchLogs" {
 		data = map[string]any{"deploymentLogs": append([]logEntry{}, d.logs...)}
 	}

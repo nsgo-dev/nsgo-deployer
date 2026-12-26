@@ -14,12 +14,13 @@ import (
 
 // snapshot is an app as one plan saw it.
 type snapshot struct {
-	name    string
-	exists  bool
-	ours    []*machine
-	foreign []*machine
-	secrets map[string]string // digest by name
-	ips     []flaps.IPAssignment
+	name     string
+	exists   bool
+	ours     []*machine
+	foreign  []*machine
+	commands []*machine        // left behind by earlier release commands of ours
+	secrets  map[string]string // digest by name
+	ips      []flaps.IPAssignment
 }
 
 // look reads everything a plan needs. It writes nothing.
@@ -51,9 +52,12 @@ func (t *Target) look(ctx context.Context, app string) (*snapshot, error) {
 		return nil, err
 	}
 	for _, m := range all {
-		if m.meta(metaApp) == app {
+		switch {
+		case m.meta(metaOneOff) == app:
+			s.commands = append(s.commands, m)
+		case m.meta(metaApp) == app:
 			s.ours = append(s.ours, m)
-		} else {
+		default:
 			s.foreign = append(s.foreign, m)
 		}
 	}
@@ -125,6 +129,9 @@ func (t *Target) claim(ctx context.Context, s *snapshot, declared []string) (war
 		}
 		s.ours = lasting
 		return []string{adopting(lasting)}, nil
+	}
+	if len(s.commands) > 0 {
+		return nil, nil // a first deploy of ours got as far as its release command
 	}
 	held, err := t.holdings(ctx, s.name)
 	if err != nil {

@@ -395,6 +395,9 @@ func TestCutAfterEachWrite(t *testing.T) {
 		"update": {[]deployer.App{first}, web(func(a *deployer.App) {
 			a.Image, a.Replicas, a.Env["GREETING"], a.Secrets = "example/web:v2", new(2), "hi", secret("second-value")
 		}), "nrt", []string{"web-1 started", "web-2 started"}},
+		"release command": {[]deployer.App{first}, web(func(a *deployer.App) {
+			a.Image, a.Replicas, a.Secrets, a.ReleaseCommand = "example/web:v2", new(2), secret("second-value"), []string{"migrate"}
+		}), "nrt", []string{"web-1 started", "web-2 started"}},
 		"drop a secret and scale up": {[]deployer.App{first}, web(func(a *deployer.App) { a.Replicas = new(3) }), "nrt", []string{"web-1 started", "web-2 started", "web-3 started"}},
 		"scale down":                 {[]deployer.App{first}, web(func(a *deployer.App) { a.Replicas, a.Secrets = new(1), keep("API_KEY") }), "nrt", []string{"web-1 started"}},
 		"stop":                       {[]deployer.App{first}, web(func(a *deployer.App) { a.Replicas, a.Secrets = new(0), keep("API_KEY") }), "nrt", []string{"web-1 stopped", "web-2 stopped"}},

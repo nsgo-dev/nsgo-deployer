@@ -721,7 +721,8 @@ func TestEveryWriteNamesOneEnvironment(t *testing.T) {
 	for _, m := range regexp.MustCompile("(?s)operation\\{name: \"\\w+\",( write: true,)? query: `mutation \\w+\\(([^)]*)\\) \\{\\s+(\\w+)\\(([^)]*)").FindAllStringSubmatch(string(source), -1) {
 		write, params, field, args := m[1] != "", m[2], m[3], m[4]
 		fields = append(fields, field)
-		if !strings.Contains(params, "$environment: String!") || !strings.Contains(args, "environmentId: $environment") {
+		// A deployment belongs to one environment, and its ID is all that this one takes.
+		if field != "deploymentCancel" && (!strings.Contains(params, "$environment: String!") || !strings.Contains(args, "environmentId: $environment")) {
 			t.Errorf("%s does not have to name an environment", field)
 		}
 		if write == (field == "environmentPreviewChangeSet") {
@@ -729,7 +730,7 @@ func TestEveryWriteNamesOneEnvironment(t *testing.T) {
 		}
 	}
 	slices.Sort(fields)
-	want := []string{"environmentApplyChangeSet", "environmentIacPartialRelease", "environmentPreviewChangeSet", "serviceDelete", "serviceDomainCreate", "serviceDomainUpdate", "serviceInstanceDeployV2"}
+	want := []string{"deploymentCancel", "environmentApplyChangeSet", "environmentIacPartialRelease", "environmentPreviewChangeSet", "serviceDelete", "serviceDomainCreate", "serviceDomainUpdate", "serviceInstanceDeployV2"}
 	if !slices.Equal(fields, want) || strings.Count(string(source), "`mutation ") != len(want) {
 		t.Errorf("the mutations are %v", fields)
 	}
@@ -1354,10 +1355,10 @@ func TestFailedIsNotRemembered(t *testing.T) {
 
 func TestRecord(t *testing.T) {
 	t.Parallel()
-	r := record{created: true, env: []string{"A", "B"}, secrets: []string{"C"}, command: true, ports: []int{80, 81}, deploys: true, previous: "dep-1", worked: []string{"dep-0", "dep-1"}}
+	r := record{created: true, env: []string{"A", "B"}, secrets: []string{"C"}, command: true, release: true, ran: true, before: "dep-9", ports: []int{80, 81}, deploys: true, previous: "dep-1", worked: []string{"dep-0", "dep-1"}}
 	message := r.message("web", "Deploy web: nginx:1")
 	got, ok := parseRecord(message, "web")
-	if !ok || asJSON([]any{got.created, got.env, got.secrets, got.command, got.ports, got.deploys, got.previous, got.worked}) != asJSON([]any{true, r.env, r.secrets, true, r.ports, true, "dep-1", r.worked}) {
+	if !ok || asJSON([]any{got.created, got.env, got.secrets, got.command, got.release, got.ran, got.before, got.ports, got.deploys, got.previous, got.worked}) != asJSON([]any{true, r.env, r.secrets, true, true, true, "dep-9", r.ports, true, "dep-1", r.worked}) {
 		t.Errorf("%q became %+v, %t", message, got, ok)
 	}
 	for _, m := range []string{message[:len(message)-1], message + "x", "", "Deploy web"} {
@@ -1545,12 +1546,12 @@ func TestStartCommand(t *testing.T) {
 		`sh -c 'run --url "$URL"' 'C:\dir' '` + "`date`'": {"sh", "-c", `run --url "$URL"`, `C:\dir`, "`date`"},
 		`echo "你好"`: {"echo", "你好"},
 	} {
-		if got, err := startCommand(args); err != nil || got != want {
+		if got, err := startCommand("command", args); err != nil || got != want {
 			t.Errorf("%q becomes %s, want %s (%v)", args, got, want, err)
 		}
 	}
 	for why, arg := range map[string]string{"is empty": "", "has a line break": "a\nb", "has ${{": "${{X.Y}}", "has a single quote together": `it's "it"`} {
-		_, err := startCommand([]string{"echo", arg})
+		_, err := startCommand("command", []string{"echo", arg})
 		wantError(t, err, errors.ErrUnsupported, "argument 2 of the command "+why)
 	}
 }

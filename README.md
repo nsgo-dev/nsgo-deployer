@@ -34,6 +34,7 @@
 - **One plan for every platform:** a deploy, a rollback and a removal are each a plan first: the resources, the old and new values, and warnings. Nothing changes until you apply it.
 - **No state file:** what was deployed is recorded on the platform itself, so any machine can plan the next deploy, and planning again is how to recover from a failed one.
 - **Refuses to guess:** if someone deployed the app or changed its settings after the plan was made, applying stops. It takes over an app it did not create only when you ask for it by name, after a plan that shows what the app would lose.
+- **Migrates before it switches:** a command such as a database migration runs once with the new image, and if it fails, the old version keeps running. Not with Argo CD.
 - **No server, no agent:** it talks to each platform's own API, and to a Docker server over SSH. For Argo CD it uses your own `git`.
 - **Four ways to use it:** a command line tool for terminals and CI, a desktop app in English and Simplified Chinese, a Go library, and a view for your own app.
 

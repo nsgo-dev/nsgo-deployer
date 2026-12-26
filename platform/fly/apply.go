@@ -48,9 +48,13 @@ func (j *job) run(ctx context.Context) error {
 		}
 		j.done(a.change, "assigned %s", cmp.Or(ip, string(a.kind)))
 	}
+	if err := j.dropLeft(ctx); err != nil {
+		return err
+	}
 	if err := j.writeSecrets(ctx); err != nil {
 		return err
 	}
+	defer j.commandOver(ctx)
 	if err := j.roll(ctx); err != nil {
 		return err
 	}
@@ -96,6 +100,12 @@ func (j *job) begin(ctx context.Context) error {
 	}
 	live := map[string]string{}
 	for _, m := range all {
+		if m.meta(metaOneOff) == j.app && !j.destroys {
+			if !slices.ContainsFunc(j.left, func(l leftover) bool { return l.machine.ID == m.ID }) || !over(m) {
+				return fmt.Errorf("%w: %s runs the release command of another deploy, or of one that was interrupted; wait until it has ended, or destroy that Machine if that deploy is gone", deployer.ErrStale, m.resource())
+			}
+			continue
+		}
 		// A Machine of someone else is no concern of ours, unless the plan rested on there being none.
 		if _, known := planned[m.ID]; known || j.destroys || m.meta(metaApp) == j.app || len(j.snap.ours) == 0 && len(j.snap.foreign) == 0 {
 			live[m.ID] = m.version()
@@ -179,11 +189,21 @@ func (j *job) roll(ctx context.Context) error {
 	// Machines that already match are the release we are completing, for example after a crash halfway. Starting, stopping and adding replicas do not make a new one.
 	for _, st := range append(slices.Clone(settled), steps...) {
 		if (st.same || slices.Contains(settled, st)) && j.current(st.machine) {
-			j.release = max(j.release, st.machine.meta(metaRelease))
+			if r := st.machine.meta(metaRelease); r > j.release {
+				j.release, j.ran = r, st.machine.meta(metaRan)
+			}
 		}
 	}
-	if j.release == "" {
+	started := j.release != ""
+	if !started {
 		j.release = uuid.NewV7().String()
+	}
+	if j.oneOff != nil {
+		if started {
+			j.done(j.once, "the release command is not needed, because no secret value is new")
+		} else if err := j.runCommand(ctx); err != nil {
+			return err
+		}
 	}
 	var made []*step
 	for _, st := range steps {
@@ -193,6 +213,7 @@ func (j *job) roll(ctx context.Context) error {
 		if err := j.apply(ctx, st); err != nil {
 			return err
 		}
+		j.commandOver(ctx)
 		made = append(made, st)
 		if len(made) == 1 {
 			if err := j.yield(ctx, st); err != nil {
@@ -228,6 +249,7 @@ func (j *job) roll(ctx context.Context) error {
 		if err := j.apply(ctx, st); err != nil {
 			return err
 		}
+		j.commandOver(ctx)
 		if err := j.await(ctx, st); err != nil {
 			return err
 		}
@@ -285,6 +307,7 @@ func (j *job) apply(ctx context.Context, st *step) error {
 	setMeta(cfg, metaRelease, j.release)
 	setMeta(cfg, metaWrite, writeID)
 	setMeta(cfg, metaHealthy, record(j.healthy()))
+	setMeta(cfg, metaRan, j.ran)
 	started, set := map[string]string{}, map[string]string{}
 	for _, k := range j.declared {
 		started[k] = j.digests[k]
@@ -422,6 +445,10 @@ func (j *job) strangers(ctx context.Context, known []*step) ([]*machine, error) 
 	}), nil
 }
 
+func older(a, b *machine) bool {
+	return cmp.Or(a.created().Compare(b.created()), cmp.Compare(a.ID, b.ID)) < 0
+}
+
 // yield settles two first deploys that both got as far as creating a Machine. There was no Machine to lease and Fly enforces unique names only as far as it can, so both may succeed. The older Machine wins, and the other deploy removes its own and stops.
 func (j *job) yield(ctx context.Context, mine *step) error {
 	others, err := j.strangers(ctx, []*step{mine})
@@ -429,7 +456,7 @@ func (j *job) yield(ctx context.Context, mine *step) error {
 		return err
 	}
 	for _, m := range others {
-		if cmp.Or(m.created().Compare(mine.machine.created()), cmp.Compare(m.ID, mine.machine.ID)) < 0 {
+		if older(m, mine.machine) {
 			err := fmt.Errorf("%w: another deploy created %s first", deployer.ErrStale, m.resource())
 			if removeErr := j.remove(ctx, mine.machine); removeErr != nil {
 				return errors.Join(err, removeErr)

@@ -20,22 +20,24 @@ import (
 
 // Our record of what we did lives in the Machine's metadata, inside the config, because Fly keeps that with every version. It holds names and Fly's digests, never a value.
 const (
-	metaApp     = "nsgo_deployer"    // the app name; marks a Machine as ours
-	metaRelease = "nsgo_release"     // the release ID
-	metaWrite   = "nsgo_write"       // one random ID per create or update, to find it again when the answer was lost
-	metaEnv     = "nsgo_env"         // names of the env variables we set
-	metaPatch   = "nsgo_patch"       // paths MachinePatch set, so they can be removed again
-	metaCommand = "nsgo_command"     // present if the command is from the app, so that it can be removed again
-	metaSecrets = "nsgo_secrets"     // digests of the declared secrets the Machine started with
-	metaSet     = "nsgo_secrets_set" // digests of the secrets we wrote; only these are ever deleted
-	metaHealthy = "nsgo_healthy"     // releases that were healthy at least once
-	metaPaused  = "nsgo_paused"      // present while stopped by Replicas 0; the services whose autostart we turned off
-	healthCheck = "nsgo_deployer"    // our check in config.checks, for apps without a public service
-	maxHealthy  = 50                 // releases remembered in metaHealthy
+	metaApp     = "nsgo_deployer"        // the app name; marks a Machine as ours
+	metaRelease = "nsgo_release"         // the release ID
+	metaWrite   = "nsgo_write"           // one random ID per create or update, to find it again when the answer was lost
+	metaEnv     = "nsgo_env"             // names of the env variables we set
+	metaPatch   = "nsgo_patch"           // paths MachinePatch set, so they can be removed again
+	metaCommand = "nsgo_command"         // present if the command is from the app, so that it can be removed again
+	metaSecrets = "nsgo_secrets"         // digests of the declared secrets the Machine started with
+	metaSet     = "nsgo_secrets_set"     // digests of the secrets we wrote; only these are ever deleted
+	metaHealthy = "nsgo_healthy"         // releases that were healthy at least once
+	metaRan     = "nsgo_ran_command"     // present if the release began with a release command
+	metaOneOff  = "nsgo_release_command" // the app name; marks the Machine of a release command, which is no replica
+	metaPaused  = "nsgo_paused"          // present while stopped by Replicas 0; the services whose autostart we turned off
+	healthCheck = "nsgo_deployer"        // our check in config.checks, for apps without a public service
+	maxHealthy  = 50                     // releases remembered in metaHealthy
 )
 
 // recordKeys change with every write and say nothing about how the Machine runs, so they are never a reason for an update.
-var recordKeys = []string{metaRelease, metaWrite, metaEnv, metaPatch, metaCommand, metaSecrets, metaSet, metaHealthy, metaPaused}
+var recordKeys = []string{metaRelease, metaWrite, metaEnv, metaPatch, metaCommand, metaSecrets, metaSet, metaHealthy, metaRan, metaOneOff, metaPaused}
 
 func metaOf(cfg map[string]any, key string) string {
 	meta, _ := cfg["metadata"].(map[string]any)

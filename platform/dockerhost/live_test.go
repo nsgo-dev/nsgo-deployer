@@ -39,7 +39,7 @@ func TestIntegration(t *testing.T) {
 			"Lifecycle": testLifecycle, "NoFailedRequests": testNoFailedRequests, "BrokenRelease": testBrokenRelease, "Crash": testCrash,
 			"TwoAtOnce": testTwoAtOnce, "Superseded": testSuperseded, "Cancel": testCancel, "Frozen": testFrozen, "Rollback": testRollback, "History": testHistory,
 			"TwoApps": testTwoApps, "Worker": testWorker, "ScaleAndStop": testScaleAndStop, "Logs": testLogs, "HostKey": testHostKey,
-			"StrictServer": testStrictServer, "Adopt": testAdopt, "Drift": testDrift, "Restarts": testRestarts, "LostRelease": testLostRelease, "Registry": testRegistry, "TLS": testTLS,
+			"StrictServer": testStrictServer, "Adopt": testAdopt, "Drift": testDrift, "Restarts": testRestarts, "LostRelease": testLostRelease, "ReleaseCommand": testReleaseCommand, "Registry": testRegistry, "TLS": testTLS,
 		} {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
@@ -620,6 +620,50 @@ func testCancel(t *testing.T) {
 	x.serves("v1 first")
 	x.deploy(next)
 	x.serves("v2 first")
+	x.destroy()
+}
+
+func testReleaseCommand(t *testing.T) {
+	x := newTester(t, "migrates")
+	runs := func(build, note string, command ...string) app {
+		return x.app(func(a *app) { a.Image, a.Env["NOTE"], a.ReleaseCommand = image(build), note, command })
+	}
+	left := func() int {
+		t.Helper()
+		res, err := x.h.docker.ContainerList(context.WithoutCancel(t.Context()), client.ContainerListOptions{All: true, Filters: client.Filters{}.Add("label", labelCommand+"="+x.name)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(res.Items)
+	}
+	x.deploy(runs("v1", "first", "1s", "0"))
+	x.serves("v1 first")
+	before := x.containers()
+
+	err := x.apply(x.plan(runs("v2", "second", "0s", "3")))
+	if !errors.Is(err, deployer.ErrReleaseCommand) || !strings.Contains(err.Error(), "exit code 3") || !strings.Contains(err.Error(), "migrating to v2 with [secret]") {
+		t.Errorf("a command that fails: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err = x.plan(runs("v2", "second", "1h", "0")).Apply(ctx, func(e deployer.Event) {
+		if x.record(e); strings.Contains(e.Message, "migrating to v2") {
+			cancel()
+		}
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("a command that is stopped: %v", err)
+	}
+	if after := x.containers(); !slices.Equal(after, before) || left() != 0 {
+		t.Errorf("%v became %v, and %d containers of release commands are left", before, after, left())
+	}
+	x.serves("v1 first")
+
+	x.deploy(runs("v2", "second", "1s", "0"))
+	x.serves("v2 second")
+	if left() != 0 {
+		t.Error("the container of the release command is left")
+	}
 	x.destroy()
 }
 

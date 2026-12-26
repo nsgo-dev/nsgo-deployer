@@ -47,6 +47,12 @@ type work struct {
 
 	redeployIndex int
 
+	// The release command, which runs as a part of the deployment.
+	args         []string
+	values       *redact.Redactor // see edits
+	releaseIndex int
+	releases     bool // the service has a pre-deploy command, ours or somebody else's
+
 	// Which deployment to wait for: any newer than previous if expect is set, otherwise the newest.
 	expect   bool
 	previous string
@@ -73,7 +79,7 @@ func (t *Target) newWork(l *live, c client) *work {
 			limit = max(limit, seconds)
 		}
 	}
-	return &work{regions: regions, limit: limit + beforeHealthcheck, c: c, env: l.env, app: l.app, id: l.id, etag: l.Environment.ConfigEtag, owner: l.Environment.IacPartials[address(l.app)], references: l.references(), setIndex: notPlanned, domainIndex: notPlanned, redeployIndex: notPlanned}
+	return &work{regions: regions, limit: limit + beforeHealthcheck, c: c, env: l.env, app: l.app, id: l.id, etag: l.Environment.ConfigEtag, owner: l.Environment.IacPartials[address(l.app)], references: l.references(), setIndex: notPlanned, domainIndex: notPlanned, redeployIndex: notPlanned, releaseIndex: notPlanned}
 }
 
 func (w *work) add(c deployer.Change) int {
@@ -100,7 +106,7 @@ type edits struct {
 
 	notes []string // for the plan's warnings
 
-	values *redact.Redactor // the values of the app's secrets, for the start command, which may repeat one
+	values *redact.Redactor // the values of the app's secrets, for the two commands, which may repeat one
 }
 
 func (e *edits) note(format string, args ...any) {
@@ -154,6 +160,9 @@ func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, er
 		// Somebody may have put a password there, and Railway may quote what is replaced. Otherwise it is not hidden, because the app's logs often repeat it.
 		secrets = append(secrets, l.svc.Deploy.StartCommand)
 	}
+	if len(app.ReleaseCommand) > 0 && !l.ourRelease() {
+		secrets = append(secrets, l.liveRelease()...)
+	}
 	w := t.newWork(l, t.api.withSecrets(secrets))
 	w.port = app.Port
 
@@ -163,7 +172,7 @@ func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, er
 	}
 	e.values = secretValues(app, l)
 	for i, f := range e.fields {
-		if f.Path == "deploy.startCommand" {
+		if f.Path == "deploy.startCommand" || f.Path == "deploy.preDeployCommand" {
 			e.fields[i].Old, e.fields[i].New = e.values.String(f.Old), e.values.String(f.New)
 		}
 	}
@@ -172,6 +181,8 @@ func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, er
 			w.references = append(w.references, name)
 		}
 	}
+	w.args, w.values = app.ReleaseCommand, e.values
+	w.releases = len(w.args) > 0 || len(l.liveRelease()) > 0 && !l.ourRelease()
 	w.title = "Deploy " + app.Name + ": " + app.Image
 	w.rec = newRecord(app, env, l, e.unset)
 	w.replicas, w.unchecked = wantedReplicas(app, l), app.HealthPath == ""
@@ -269,6 +280,8 @@ func newRecord(app deployer.App, env map[string]string, l *live, unset []string)
 	}
 	r.secrets = append(r.secrets, unset...)
 	r.command = len(app.Command) > 0 || l.svc != nil && l.svc.Deploy.StartCommand != "" && l.ourCommand()
+	r.release = len(app.ReleaseCommand) > 0 || len(l.liveRelease()) > 0 && l.ourRelease()
+	r.ran, r.before = l.past.last.ran, l.past.last.before
 	if app.Port != 0 {
 		r.ports = []int{app.Port}
 		for _, d := range l.state.Domains.Service {
@@ -309,6 +322,9 @@ func (t *Target) compare(app deployer.App, env map[string]string, l *live) (*edi
 		e.field("deploy.healthcheckType", kind, "HTTP")
 	}
 	if err := compareCommand(e, app, l); err != nil {
+		return nil, err
+	}
+	if err := compareRelease(e, app, l); err != nil {
 		return nil, err
 	}
 	if err := t.compareReplicas(e, app, svc.Deploy, l.svc == nil); err != nil {
@@ -368,7 +384,7 @@ func (l *live) ourCommand() bool { return l.past.last.command && !l.past.theirCo
 
 // compareCommand leaves a start command alone that somebody else set, unless the app has one.
 func compareCommand(e *edits, app deployer.App, l *live) error {
-	want, err := startCommand(app.Command)
+	want, err := startCommand("command", app.Command)
 	if err != nil {
 		return err
 	}
@@ -397,14 +413,14 @@ func compareCommand(e *edits, app deployer.App, l *live) error {
 // plainArg matches an argument that every way of splitting a command line reads as itself.
 var plainArg = regexp.MustCompile(`^[A-Za-z0-9_@%+,./:=-]+$`)
 
-// startCommand writes a command as the one line Railway takes, in a form that Railway splits into the same arguments again. For an image it runs them in exec form, without a shell and without filling in variables: docs.railway.com/deployments/start-command.
+// startCommand writes the command called name as the one line Railway takes, in a form that Railway splits into the same arguments again. For an image it runs them in exec form, without a shell and without filling in variables: docs.railway.com/deployments/start-command.
 //
 // How it splits is not documented beyond the example there, /bin/sh -c "exec python main.py --port $PORT", where double quotes keep spaces together and leave a $ alone. Single quotes around double ones are what others use for images in their railway.json. In neither kind of quotes is anything escaped here, because nothing says how Railway reads a backslash, so an argument that would need it is refused.
-func startCommand(args []string) (string, error) {
+func startCommand(name string, args []string) (string, error) {
 	out := make([]string, len(args))
 	for i, arg := range args {
 		no := func(why string) (string, error) {
-			return "", fmt.Errorf("railway: %w: argument %d of the command %s, and Railway takes the command as one line, for which it does not say how to write that; put the command into a script in the image", errors.ErrUnsupported, i+1, why)
+			return "", fmt.Errorf("railway: %w: argument %d of the %s %s, and Railway takes the command as one line, for which it does not say how to write that; put the command into a script in the image", errors.ErrUnsupported, i+1, name, why)
 		}
 		switch {
 		case plainArg.MatchString(arg):
@@ -782,6 +798,13 @@ func (t *Target) finish(w *work, l *live) (*deployer.Plan, error) {
 			})
 		}
 	}
+	w.planRelease()
+	if w.releases {
+		w.limit += releaseWait
+		if l.svc != nil && l.svc.Deploy.PreDeployTimeout > 0 {
+			w.limit += l.svc.Deploy.PreDeployTimeout - releaseWait
+		}
+	}
 	if l.Staged.waiting() {
 		if len(w.changes) > 0 {
 			return nil, l.stagedError()
@@ -836,13 +859,19 @@ func (t *Target) PlanRollback(ctx context.Context, app, release string) (*deploy
 		e.dropCredentials(false)
 		e.note("Railway will have no password for %s; if %s is private, deploy it with its password instead of rolling back", registry(image), image)
 	}
+	undoRelease(w, e, l, d)
+	w.releases = len(l.liveRelease()) > 0 && !l.ourRelease()
 	w.warnings = append(w.warnings, e.notes...)
 	w.title = "Roll back " + app + " to " + image
 	theirs := func(name string) bool { return !l.recorded(name) }
-	w.rec = record{env: slices.DeleteFunc(slices.Clone(l.past.last.env), theirs), secrets: slices.DeleteFunc(slices.Clone(l.past.last.secrets), theirs), command: l.ourCommand(), ports: l.past.last.ports}
+	w.rec = record{env: slices.DeleteFunc(slices.Clone(l.past.last.env), theirs), secrets: slices.DeleteFunc(slices.Clone(l.past.last.secrets), theirs), command: l.ourCommand(), release: l.ourRelease(), ran: l.past.last.ran, before: l.past.last.before, ports: l.past.last.ports}
 	w.replicas, _ = l.svc.Deploy.replicas()
 	w.unchecked = l.svc.Deploy.HealthcheckPath == ""
-	w.warn("only the image goes back: variables and settings, secrets included, stay as they are today")
+	what := "only the image goes back"
+	if _, cleared := e.deploy["preDeployCommand"]; cleared {
+		what = "only the image goes back, and the release command is taken away so that it does not run"
+	}
+	w.warn("%s: variables and settings, secrets included, stay as they are today", what)
 	if !strings.Contains(image, "@sha256:") {
 		w.warn("image %s is a tag, which may have moved since %s ran", image, release)
 	}

@@ -67,6 +67,8 @@ type fake struct {
 	entries   []logEntry
 	serial    int
 	throttles int
+	commands  []ranCommand
+	logDelay  time.Duration // how long a line takes until it can be read
 	// answer, if set, can replace the answer to a request: with after unset the request is not carried out.
 	answer func(pattern string, r *http.Request) (err *apiError, after bool)
 }
@@ -121,6 +123,14 @@ type fakeVersion struct {
 type fakeLease struct {
 	nonce, owner, description string
 	expires                   time.Time
+}
+
+// ranCommand is what the fake wrote down when it started a Machine for a release command.
+type ranCommand struct {
+	image  string
+	config map[string]any
+	sees   map[string]string
+	beside []string // the other Machines, as "name image state"
 }
 
 type logEntry struct {
@@ -653,6 +663,10 @@ func (f *fake) boot(a *fakeApp, m *fakeMachine) {
 			m.sees[k] = s.value
 		}
 		f.entries = append(f.entries, logEntry{a.name, m.id, "started " + m.sees["GREETING"], m.now()})
+		if args, _ := object(m.config["init"])["cmd"].([]any); len(args) > 0 && str(object(m.config["restart"])["policy"]) == "no" {
+			f.command(a, m, str(args[0]))
+			return
+		}
 		if f.behaviour[f.digest(m.config)] == "crash" {
 			m.after(time.Second, func() { f.exited(a, m, 1) })
 		}
@@ -663,6 +677,29 @@ func (f *fake) boot(a *fakeApp, m *fakeMachine) {
 			m.after(time.Second, func() { f.exited(a, m, 0) })
 		}
 	})
+}
+
+// command models a container that runs a command once: "fail" ends with code 3, "oom" is killed for its memory, "hang" does not end, and any other works for two seconds and succeeds.
+func (f *fake) command(a *fakeApp, m *fakeMachine, what string) {
+	ran := ranCommand{image: str(m.config["image"]), config: m.config, sees: m.sees}
+	for _, o := range a.machines {
+		if o != m && o.state != "destroyed" {
+			ran.beside = append(ran.beside, o.name+" "+str(o.config["image"])+" "+o.state)
+		}
+	}
+	f.commands = append(f.commands, ran)
+	f.entries = append(f.entries, logEntry{a.name, m.id, "one table changed", m.now().Add(time.Millisecond)})
+	switch what {
+	case "hang":
+	case "fail":
+		m.after(2*time.Second, func() { f.exited(a, m, 3) })
+	case "oom":
+		m.after(2*time.Second, func() {
+			m.event(f, "exit", "stopped", map[string]any{"exit_event": map[string]any{"exit_code": 137, "oom_killed": true}})
+		})
+	default:
+		m.after(2*time.Second, func() { f.exited(a, m, 0) })
+	}
 }
 
 // vmNoise is what Fly itself logs around a crash, under the same provider "app" as the container's own output. [live]
@@ -1013,7 +1050,7 @@ func (f *fake) logs(w http.ResponseWriter, r *http.Request) {
 	for i, e := range f.entries {
 		at := e.at.UnixNano()
 		old := at < token || at == token && !f.repeatedLogs
-		if e.app != r.PathValue("app") || instance != "" && instance != e.instance || old || len(data) == 10 {
+		if time.Since(e.at) < f.logDelay || e.app != r.PathValue("app") || instance != "" && instance != e.instance || old || len(data) == 10 {
 			continue
 		}
 		last = at

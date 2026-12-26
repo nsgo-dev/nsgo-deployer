@@ -98,7 +98,7 @@ Exit code 3 says that the change is made and [waits for something](#when-a-deplo
 | `deployment` | The Deployment that runs the app; when left out, the one with the app's name, or the only one |
 | `pullRequest` | `true` opens a [pull request](#pull-requests) instead of committing to the branch |
 
-Of the app, only `name` and `image` are used. A plan warns about `env`, `secrets`, `command`, `port`, `healthPath` and `replicas`: change those in the manifests.
+Of the app, only `name` and `image` are used. A plan warns about `env`, `secrets`, `command`, `releaseCommand`, `port`, `healthPath` and `replicas`: change those in the manifests. For a release command, add a Job there with the annotation `argocd.argoproj.io/hook: PreSync`.
 
 Two targets for the same Deployment of one Application are refused. If one Application runs several, say `deployment` in each target. Staging and production in one cluster are two Applications, so say `application` in each target.
 

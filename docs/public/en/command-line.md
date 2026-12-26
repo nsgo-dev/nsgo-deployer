@@ -113,4 +113,5 @@ To review changes before they ship, run `nsgo-deploy plan production` in the pul
 | You interrupted `apply` or `destroy` | Run it again. Nothing is undone. On Kubernetes and Railway a rollout that started goes on by itself; on Fly.io and a Docker server the remaining steps wait for the next run. With Argo CD a commit that was pushed stays, and Argo CD deploys it |
 | You interrupted `rollback` | Run it again with the release's name, which the message prints |
 | It printed `Not deployed yet:` and ended with 3 | Do what the message says, such as merging the pull request. Then run the same command again, after `rollback` without a release with the name it printed: it changes nothing more and waits until the app is healthy |
+| The release command failed | The old version still runs. Read the command's last lines in the message, fix the cause and apply again, which [runs it again](project-file.md#release-command) |
 | The new release did not become healthy | Read the reason in the message, then fix the app and apply, or roll back. [Limits](limits.md#a-release-that-fails) says what runs until then |

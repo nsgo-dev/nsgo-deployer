@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nsgo-dev/nsgo-deployer"
@@ -87,6 +88,9 @@ func (t *Target) send(ctx context.Context, w *work, emit func(deployer.Event)) e
 			return err
 		}
 		w.previous = s.latest().ID
+	}
+	if w.releaseIndex != notPlanned {
+		w.rec.ran, w.rec.before = true, w.previous
 	}
 	// A change set that starts nothing passes on that a deployment is still on its way.
 	w.rec.deploys = w.rec.deploys || w.expect
@@ -352,30 +356,66 @@ func (t *Target) wait(ctx context.Context, w *work, emit func(deployer.Event)) e
 	if err != nil {
 		return err
 	}
-	said := ""
+	// The listener of the release command reports from a goroutine of its own.
+	var mu sync.Mutex
+	tell := emit
+	emit = func(e deployer.Event) {
+		mu.Lock()
+		defer mu.Unlock()
+		tell(e)
+	}
+	last := ""
 	say := func(d deployment) {
-		if d.Status != said {
-			said = d.Status
-			emit(deployer.Event{Change: -1, Message: "deployment " + strings.ToLower(said)})
+		if d.Status != last {
+			last = d.Status
+			emit(deployer.Event{Change: -1, Message: "deployment " + strings.ToLower(last)})
 		}
 	}
 	// Without a limit of its own, a deployment stuck in Railway's queue would keep a caller without a deadline forever.
-	limited, cancel := context.WithTimeout(ctx, time.Duration(w.limit)*w.c.unit)
+	limited, cancel := context.WithCancel(ctx)
 	defer cancel()
+	limit := time.Duration(w.limit) * w.c.unit
+	clock := time.AfterFunc(limit, cancel)
+	defer clock.Stop()
+	released := false
 	for {
 		id := d.ID
+		heard := &overheard{seen: newSeen(), during: func(running bool) {
+			// Nobody knows how long a migration takes, so its time does not count.
+			if clock.Stop(); !running {
+				clock.Reset(limit)
+			}
+		}}
+		stop := func() {}
+		if w.releases {
+			if c, err := t.discreet(ctx, w); err == nil {
+				heard.line = func(text string) { emit(deployer.Event{Change: w.releaseIndex, Message: said(c, text)}) }
+				stop = t.overhear(limited, c, id, heard)
+			}
+		}
 		// The first state that ends the wait, one way or the other.
 		d, err = t.follow(limited, w.c, w.env, id, func(d deployment) bool {
 			say(d)
 			return d.up() || d.ended() || d.Status == "NEEDS_APPROVAL"
 		})
+		stop()
+		if err != nil && ctx.Err() != nil && w.releaseIndex != notPlanned && heard.running() {
+			return t.cancelRelease(ctx, w, id, ctx.Err())
+		}
+		if heard.running() { // Railway did not say that it has ended
+			clock.Reset(limit)
+		}
 		if err != nil {
 			if limited.Err() != nil && ctx.Err() == nil {
-				return fmt.Errorf("railway: %w: deployment %s was still %s after %d seconds; Railway may finish it yet, and a new plan waits for it again", deployer.ErrUnhealthy, id, strings.ToLower(said), w.limit)
+				return fmt.Errorf("railway: %w: deployment %s was still %s after %d seconds; Railway may finish it yet, and a new plan waits for it again", deployer.ErrUnhealthy, id, strings.ToLower(last), w.limit)
 			}
 			return err
 		}
 		if d.up() {
+			if w.releaseIndex != notPlanned && !released {
+				released = true
+				emit(deployer.Event{Change: w.releaseIndex, Done: true, Message: "the release command has succeeded"})
+			}
 			if d, err = t.settleIn(ctx, w, d, emit); err != nil || d.up() {
 				return err
 			}
@@ -549,8 +589,9 @@ func (t *Target) missing(d deployment, w *work, running int) string {
 func (t *Target) failure(ctx context.Context, w *work, d deployment, what string) error {
 	c, err := t.discreet(ctx, w)
 	var reasons []string
+	atRelease := false
 	if err == nil {
-		reasons, err = t.reasons(ctx, c, d)
+		reasons, atRelease, err = t.reasons(ctx, c, d)
 	}
 	switch {
 	case err != nil:
@@ -561,26 +602,25 @@ func (t *Target) failure(ctx context.Context, w *work, d deployment, what string
 	case len(reasons) == 0:
 		reasons = []string{"Railway gives no reason"}
 	}
-	return fmt.Errorf("railway: %w: deployment %s %s", deployer.ErrUnhealthy, d.ID, strings.Join(append([]string{what}, reasons...), ": "))
+	text := fmt.Sprintf("deployment %s %s", d.ID, strings.Join(append([]string{what}, reasons...), ": "))
+	if atRelease {
+		return fmt.Errorf("railway: %w; nothing of the new release was started: %s", deployer.ErrReleaseCommand, text)
+	}
+	return fmt.Errorf("railway: %w: %s", deployer.ErrUnhealthy, text)
 }
 
-func (t *Target) reasons(ctx context.Context, c client, d deployment) ([]string, error) {
+// reasons says why a deployment failed, and whether its pre-deploy command did.
+func (t *Target) reasons(ctx context.Context, c client, d deployment) (reasons []string, atRelease bool, err error) {
 	var out struct {
 		Deployment struct {
 			Diagnosis any `json:"diagnosis"`
 		} `json:"deployment"`
-		Events connection[struct {
-			Step    string `json:"step"`
-			Payload *struct {
-				Error string `json:"error"`
-			} `json:"payload"`
-		}] `json:"deploymentEvents"`
-		Logs []logEntry `json:"deploymentLogs"`
+		Events connection[deploymentEvent] `json:"deploymentEvents"`
+		Logs   []logEntry                  `json:"deploymentLogs"`
 	}
 	if err := c.do(ctx, opFailure, map[string]any{"id": d.ID}, &out); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	var reasons []string
 	switch diagnosis := out.Deployment.Diagnosis.(type) {
 	case nil:
 	case string:
@@ -590,8 +630,8 @@ func (t *Target) reasons(ctx context.Context, c client, d deployment) ([]string,
 		reasons = append(reasons, string(text))
 	}
 	for _, e := range out.Events.nodes() {
-		if e.Payload != nil && e.Payload.Error != "" {
-			reasons = append(reasons, strings.ToLower(strings.ReplaceAll(e.Step, "_", " "))+": "+e.Payload.Error)
+		if text := e.err(); text != "" {
+			reasons = append(reasons, strings.ToLower(strings.ReplaceAll(e.Step, "_", " "))+": "+text)
 		}
 	}
 	slices.SortStableFunc(out.Logs, func(a, b logEntry) int { return a.Timestamp.Compare(b.Timestamp) })
@@ -605,7 +645,7 @@ func (t *Target) reasons(ctx context.Context, c client, d deployment) ([]string,
 	for i, r := range reasons {
 		reasons[i] = c.red.String(r)
 	}
-	return reasons, nil
+	return reasons, stoppedAtRelease(out.Events.nodes()), nil
 }
 
 // destroy removes the service from this environment and then gives up its name.

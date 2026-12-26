@@ -113,4 +113,5 @@ nsgo-deploy apply production -yes -image "ghcr.io/acme/web@$DIGEST"
 | 你中断了 `apply` 或 `destroy` | 再运行一次。已做的变更不会撤销。在 Kubernetes 和 Railway 上，已经开始的发布会自己继续；在 Fly.io 和 Docker 服务器上，剩下的步骤要等再次运行时才会执行。使用 Argo CD 时，已经推送的提交会保留，Argo CD 会部署它 |
 | 你中断了 `rollback` | 写上版本的名字再运行一次，提示信息里有这个名字 |
 | 打印了 `Not deployed yet:`，退出码是 3 | 按提示处理，例如合并拉取请求。然后再运行同一条命令（`rollback` 没有写版本时，写上它打印的版本），它不会再改动什么，只等到应用健康 |
+| 发布命令失败了 | 旧版本仍在运行。看提示信息里命令的最后几行输出，解决问题后再执行，它会[再次运行](project-file.md#发布命令) |
 | 新版本没有变健康 | 看提示信息里的原因，然后修好应用再执行，或者回滚。在那之前运行的是什么，见[限制](limits.md#失败的版本) |

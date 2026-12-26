@@ -3,6 +3,7 @@ package dockerhost
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,13 +24,16 @@ import (
 	"github.com/nsgo-dev/nsgo-deployer"
 )
 
-// fakeServer is an SSH server in front of as much of Docker as an app without a port needs. Its containers run until told otherwise.
+// fakeServer is an SSH server in front of as much of Docker as an app without a port needs. Its containers run until told otherwise, except those of a release command, whose first argument says how they end.
 type fakeServer struct {
 	mu         sync.Mutex
 	registry   map[string]string // digest by name
 	images     map[string]string // ID by name
 	containers []*container.InspectResponse
-	config     map[string]any // what every image sets by itself
+	config     map[string]any    // what every image sets by itself
+	commands   []string          // for each release command that was started, its image and the names of the containers beside it
+	created    func(name string) // called without the lock before a container is made
+	frozen     bool              // it answers no question about a container and stops none
 }
 
 const sha = "sha256:"
@@ -97,6 +101,27 @@ func serveSSH(conn net.Conn, conf *ssh.ServerConfig, addr string) {
 		go ssh.DiscardRequests(reqs)
 		go func() { _, _ = io.Copy(out, in); _ = out.Close() }()
 		go func() { _, _ = io.Copy(in, out); _ = in.Close() }()
+	}
+}
+
+// command is what becomes of a release command that was just started.
+func (f *fakeServer) command(c *container.InspectResponse) {
+	beside := c.Image
+	for _, other := range f.containers {
+		if other != c {
+			beside += " " + other.Name
+		}
+	}
+	f.commands = append(f.commands, beside)
+	switch c.Config.Cmd[0] {
+	case "hang":
+	case "fail":
+		stop(c, 3)
+	case "missing":
+		stop(c, 127)
+		c.State.Error = "exec: \"missing\": executable file not found in $PATH"
+	default:
+		stop(c, 0)
 	}
 }
 
@@ -182,6 +207,22 @@ func interrupted(t *testing.T, target *Target, app deployer.App) {
 
 func (f *fakeServer) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	f.mu.Lock()
+	created, frozen := f.created, f.frozen
+	f.mu.Unlock()
+	if frozen && strings.Contains(req.URL.Path, "/containers/") {
+		switch {
+		case strings.HasSuffix(req.URL.Path, "/json"):
+			<-req.Context().Done()
+			return
+		case strings.HasSuffix(req.URL.Path, "/stop"):
+			http.Error(w, `{"message":"cannot stop it"}`, http.StatusInternalServerError)
+			return
+		}
+	}
+	if created != nil && strings.HasSuffix(req.URL.Path, "/containers/create") {
+		created(req.URL.Query().Get("name"))
+	}
+	f.mu.Lock()
 	defer f.mu.Unlock()
 	answer := func(code int, v any) {
 		w.Header().Set("Content-Type", "application/json")
@@ -266,6 +307,10 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			fail(http.StatusBadRequest, err.Error())
 			return
 		}
+		if slices.ContainsFunc(f.containers, func(c *container.InspectResponse) bool { return c.Name == "/"+req.URL.Query().Get("name") }) {
+			fail(http.StatusConflict, "the name is in use")
+			return
+		}
 		c := &container.InspectResponse{ID: fmt.Sprintf("%064x", time.Now().UnixNano()), Name: "/" + req.URL.Query().Get("name"), Image: spec.Image, Config: spec.Config, HostConfig: spec.HostConfig, State: &container.State{Status: container.StateCreated, StartedAt: "0001-01-01T00:00:00Z"}}
 		f.containers = append(f.containers, c)
 		answer(http.StatusCreated, container.CreateResponse{ID: c.ID})
@@ -286,7 +331,22 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	case kind == "containers" && verb == "start":
 		if c := find(); c != nil {
 			*c.State = container.State{Status: container.StateRunning, Running: true, StartedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+			if _, ok := c.Config.Labels[labelCommand]; ok {
+				f.command(c)
+			}
+			if c.State.Error != "" {
+				fail(http.StatusInternalServerError, c.State.Error)
+				return
+			}
 			w.WriteHeader(http.StatusNoContent)
+		}
+	case kind == "containers" && verb == "logs":
+		if c := find(); c != nil && req.URL.Query().Get("since") == "" {
+			for i, text := range []string{"\x1b[32mconnecting\x1b[0m with " + strings.Join(c.Config.Env, " "), "one table changed"} {
+				line := fmt.Sprintf("2026-01-01T00:00:0%dZ %s\n", i, text)
+				_, _ = w.Write(binary.BigEndian.AppendUint32([]byte{1, 0, 0, 0}, uint32(len(line)))) // standard output
+				_, _ = io.WriteString(w, line)
+			}
 		}
 	case kind == "containers" && verb == "stop":
 		if c := find(); c != nil {

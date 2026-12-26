@@ -103,13 +103,13 @@ func TestLogs(t *testing.T) {
 	}
 }
 
-// A start command that somebody set in the dashboard is often an everyday word, which the app's own output has too.
+// A start or pre-deploy command that somebody set in the dashboard is often an everyday word, which the app's own output has too.
 func TestLogsWithCommandOfOthers(t *testing.T) {
 	t.Parallel()
 	f, target, id := deployed(t)
 	unlock := f.lock()
 	_, svc := f.find("web")
-	merge(svc, map[string]any{"deploy": map[string]any{"startCommand": "serve"}})
+	merge(svc, map[string]any{"deploy": map[string]any{"startCommand": "serve", "preDeployCommand": []any{"requests"}}})
 	unlock()
 	const text = "serve: 2 requests served"
 	f.print(id, text)

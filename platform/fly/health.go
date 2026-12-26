@@ -69,18 +69,22 @@ func justMarked(m *machine) bool {
 // crash returns the last exit the Machine was not asked for, among the few recent events Fly sends along.
 func crash(m *machine) (event *fly.MachineEvent, exit *fly.MachineExitEvent) {
 	for _, e := range m.Events {
-		if e == nil || e.Type != "exit" || e.Request == nil {
-			continue
-		}
-		x := e.Request.ExitEvent
-		if x == nil && e.Request.MonitorEvent != nil {
-			x = e.Request.MonitorEvent.ExitEvent
-		}
-		if x != nil && !x.RequestedStop && (event == nil || e.Timestamp > event.Timestamp) {
+		if x := exitOf(e); x != nil && !x.RequestedStop && (event == nil || e.Timestamp > event.Timestamp) {
 			event, exit = e, x
 		}
 	}
 	return event, exit
+}
+
+// exitOf returns what an event says about the end of a container, or nil.
+func exitOf(e *fly.MachineEvent) *fly.MachineExitEvent {
+	if e == nil || e.Type != "exit" || e.Request == nil {
+		return nil
+	}
+	if e.Request.ExitEvent == nil && e.Request.MonitorEvent != nil {
+		return e.Request.MonitorEvent.ExitEvent
+	}
+	return e.Request.ExitEvent
 }
 
 // looping returns the last exit of a Machine that keeps ending and being started again, or nil. Between two exits such a Machine is starting, or started like any other, so without a health check it has to stay up for a while before it counts as over it.

@@ -27,6 +27,8 @@ order: 7
 | Railway | The failed deployment stays. The one before it keeps serving if Railway had not switched to the new one |
 | Docker server | The new containers are removed, and the old ones never stopped serving |
 
+If the [release command](project-file.md#release-command) failed, the release never started, and the old version keeps serving on every platform. What the command did before it failed stays.
+
 ## What it refuses to touch
 
 - **An app it did not create,** unless you [take it over](command-line.md#take-over-an-app). A target for Argo CD is the exception: it only changes apps that are there already.

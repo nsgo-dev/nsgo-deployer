@@ -783,8 +783,9 @@ func TestFailures(t *testing.T) {
 		err  error
 		want string
 	}{
-		"unhealthy": {fmt.Errorf("%w: CrashLoopBackOff", deployer.ErrUnhealthy), "The new release did not become healthy"},
-		"other":     {errors.New("403 forbidden"), "Could not finish"},
+		"unhealthy":       {fmt.Errorf("%w: CrashLoopBackOff", deployer.ErrUnhealthy), "The new release did not become healthy"},
+		"release command": {fmt.Errorf("%w with exit code 3; nothing of the new release was started", deployer.ErrReleaseCommand), "The release command failed"},
+		"other":           {errors.New("403 forbidden"), "Could not finish"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

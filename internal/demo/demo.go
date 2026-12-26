@@ -16,9 +16,10 @@ import (
 
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/internal/diff"
+	"github.com/nsgo-dev/nsgo-deployer/internal/oneoff"
 )
 
-// Target holds one app. An image whose name contains "broken" never becomes healthy.
+// Target holds one app. An image whose name contains "broken" never becomes healthy, and a release command with that word in it fails.
 type Target struct {
 	mu       sync.Mutex
 	step     time.Duration
@@ -28,7 +29,8 @@ type Target struct {
 	problems []string
 	drift    map[string]bool // paths changed outside this library
 	releases []deployer.Release
-	version  int // changes with every write, so a plan can tell that it is out of date
+	migrated bool // a release command ran
+	version  int  // changes with every write, so a plan can tell that it is out of date
 	started  time.Time
 	git      string // the image Git names, or "" for a platform without Git
 	foreign  bool   // something else created what runs
@@ -219,6 +221,15 @@ func (t *Target) plan(app deployer.App, warnings []string) *deployer.Plan {
 	for _, name := range slices.Sorted(maps.Keys(env)) {
 		field("env."+name, shown(live.Env, name), shown(app.Env, name))
 	}
+	// Another number of replicas is not a new release.
+	if len(app.ReleaseCommand) > 0 && slices.ContainsFunc(fields, func(f deployer.FieldChange) bool { return f.Path != "spec.replicas" }) {
+		var args []deployer.FieldChange
+		for i, arg := range app.ReleaseCommand {
+			args = append(args, deployer.FieldChange{Path: fmt.Sprintf("command[%d]", i), New: diff.Shown(arg)})
+		}
+		raw, _ := json.Marshal(map[string]any{"kind": "Job", "metadata": map[string]any{"name": app.Name + "-release-command"}, "spec": map[string]any{"image": app.Image, "args": app.ReleaseCommand, "env": app.Env}}) // strings and maps of them always marshal
+		changes = append(changes, deployer.Change{Action: deployer.Create, Resource: "Job/" + app.Name + "-release-command", Fields: args, Native: raw})
+	}
 	add("Deployment/"+app.Name, map[string]any{"kind": "Deployment", "metadata": map[string]any{"name": app.Name}, "spec": map[string]any{
 		"image": app.Image, "replicas": replicas(app), "healthPath": app.HealthPath, "env": app.Env}}, fields...)
 
@@ -318,6 +329,12 @@ func (t *Target) apply(ctx context.Context, version int, changes []deployer.Chan
 			if err := t.wait(ctx); err != nil {
 				return err
 			}
+			if strings.HasPrefix(c.Resource, "Job/") {
+				if err := t.release(ctx, i, app, event); err != nil {
+					return err
+				}
+				continue
+			}
 			event(i, true, c.Resource+" written")
 		}
 	}
@@ -358,6 +375,29 @@ func (t *Target) apply(ctx context.Context, version int, changes []deployer.Chan
 		t.state = deployer.Idle
 	}
 	t.releases[0].Healthy = true
+	return nil
+}
+
+// release runs the release command, which is change i.
+func (t *Target) release(ctx context.Context, i int, app deployer.App, event func(change int, done bool, message string)) error {
+	var out oneoff.Output
+	lines, broken := []string{"connected to the database", "0041_order_notes: adding column orders.note", "0042_cart: creating table carts"}, strings.Contains(strings.Join(app.ReleaseCommand, " "), "broken")
+	if broken {
+		lines[2] = `0042_cart: relation "carts" already exists`
+	}
+	for _, line := range lines {
+		event(i, false, out.Add(line))
+		if err := t.wait(ctx); err != nil {
+			return err
+		}
+	}
+	if broken {
+		return out.Failed(oneoff.Exited(1, ""))
+	}
+	t.mu.Lock()
+	t.migrated = true
+	t.mu.Unlock()
+	event(i, true, "the release command has succeeded")
 	return nil
 }
 
@@ -411,8 +451,12 @@ func (t *Target) PlanRollback(ctx context.Context, _, release string) (*deployer
 		return t.gitPlan(t.releases[i].Image, "Roll back "+t.live.Name+" to ", []string{"only the image goes back: everything else stays as Git has it today"}), nil
 	}
 	back := t.live
-	back.Image, back.Secrets = t.releases[i].Image, nil
-	return t.plan(back, []string{"secrets are not rolled back; today's stay"}), nil
+	back.Image, back.Secrets, back.ReleaseCommand = t.releases[i].Image, nil, nil
+	warnings := []string{"secrets are not rolled back; today's stay"}
+	if t.migrated {
+		warnings = append(warnings, oneoff.Stays)
+	}
+	return t.plan(back, warnings), nil
 }
 
 func (t *Target) PlanDestroy(ctx context.Context, app string) (*deployer.Plan, error) {

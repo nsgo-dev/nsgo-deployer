@@ -111,6 +111,9 @@ func platforms() backend {
 			if name == "cluster" {
 				app.Image = "ghcr.io/acme/web:2.9.0-pending"
 			}
+			if name == "production" {
+				app.ReleaseCommand = []string{"/app/web", "migrate"}
+			}
 			if name == "production" || name == "staging" {
 				app.Secrets = map[string]deployer.Secret{"DATABASE_URL": with.Secrets["DATABASE_URL"]}
 			}

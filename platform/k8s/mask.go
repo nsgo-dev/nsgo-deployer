@@ -44,11 +44,13 @@ var (
 		"apiVersion": true, "kind": true, "type": true, "immutable": true,
 		"metadata.name": true, "metadata.labels." + appLabel: true, "metadata.labels." + managedByLabel: true,
 		"spec.minReadySeconds": true, "spec.replicas": true,
+		"metadata.labels." + releaseLabel: true, "spec.template.metadata.labels." + releaseLabel: true, "spec.template.metadata.labels." + managedByLabel: true,
+		"spec.suspend": true, "spec.backoffLimit": true, "spec.template.spec.restartPolicy": true,
 		"spec.template.metadata.labels." + appLabel:                      true,
 		"spec.template.metadata.annotations." + releaseAnnotation:        true,
 		"spec.template.metadata.annotations." + kube.ContainerAnnotation: true,
 	}
-	plainTrees      = []string{"spec.selector", "spec.ports", "spec.template.spec.imagePullSecrets"}
+	plainTrees      = []string{"spec.selector", "spec.ports", "spec.template.spec.imagePullSecrets", "spec.template.spec.readinessGates"}
 	plainContainer  = map[string]bool{".name": true, ".image": true, ".readinessProbe.httpGet.port": true}
 	plainContainers = []string{".resources", ".ports"}
 )

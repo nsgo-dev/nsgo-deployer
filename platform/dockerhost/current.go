@@ -46,7 +46,8 @@ type release struct {
 	HealthPath string            `json:"healthPath,omitempty"`
 	MemoryMB   int               `json:"memoryMB,omitempty"`
 	CPUs       float64           `json:"cpus,omitempty"`
-	NeverRan   bool              `json:"neverRan,omitempty"` // only in a history: it had 0 replicas until the next release came
+	RanCommand bool              `json:"ranCommand,omitempty"` // it began with a release command
+	NeverRan   bool              `json:"neverRan,omitempty"`   // only in a history: it had 0 replicas until the next release came
 }
 
 // The restart policy says what we want from a container. It can be changed in place, unlike a label.
@@ -97,6 +98,7 @@ const (
 type live struct {
 	app        string
 	replicas   []replica // by revision, then index
+	commands   []oneOff  // what is left of release commands
 	cur        int       // revision of the current release; 0 is none
 	foreign    *container.InspectResponse
 	others     bool // another app is on this server
@@ -144,6 +146,9 @@ func (l *live) releases() []release {
 // leftovers returns the releases of containers that a deploy left behind when it broke off. No history mentions them.
 func (l *live) leftovers() []release {
 	var out []release
+	for _, o := range l.commands {
+		out = append(out, o.rel)
+	}
 	for _, r := range l.replicas {
 		if r.rev != l.cur {
 			out = append(out, r.rel)
@@ -165,6 +170,9 @@ func (l *live) fingerprint() string {
 	var b strings.Builder
 	for _, r := range l.replicas {
 		fmt.Fprintln(&b, r.id, r.policy, r.info.HostConfig.Memory, r.info.HostConfig.NanoCPUs)
+	}
+	for _, o := range l.commands {
+		fmt.Fprintln(&b, o.id)
 	}
 	if l.foreign != nil {
 		fmt.Fprintln(&b, "foreign", l.foreign.ID)
@@ -193,6 +201,15 @@ func (h *host) read(ctx context.Context, app string) (*live, error) {
 			name = strings.TrimPrefix(c.Names[0], "/")
 		}
 		owner, ours := c.Labels[labelApp]
+		if of, ok := c.Labels[labelCommand]; ok {
+			if of == app {
+				l.commands = append(l.commands, h.oneOff(c.ID, name, c.State, c.Labels))
+			} else {
+				l.others = true
+				l.imagesInUse[c.ImageID] = true
+			}
+			continue
+		}
 		if name == proxyName {
 			if c.Labels[labelManaged] == "" {
 				return nil, fmt.Errorf("%w: container %s; remove or rename it, because this library needs the name", deployer.ErrNotOwned, name)

@@ -52,9 +52,10 @@ type Target struct {
 	ArgoCD     *argocd.Config     `json:"argocd,omitempty"`
 
 	// The manifests in Git say all of these for Argo CD, so they are refused there.
-	Env      map[string]string `json:"env,omitempty"`      // added to the app's env, and wins over it
-	Command  []string          `json:"command,omitzero"`   // replaces the app's command; an empty list goes back to the image's own, so it has to survive Marshal
-	Replicas *int              `json:"replicas,omitempty"` // replaces the app's replicas
+	Env            map[string]string `json:"env,omitempty"`           // added to the app's env, and wins over it
+	Command        []string          `json:"command,omitzero"`        // replaces the app's command; an empty list goes back to the image's own, so it has to survive Marshal
+	ReleaseCommand []string          `json:"releaseCommand,omitzero"` // the same for the app's release command
+	Replicas       *int              `json:"replicas,omitempty"`      // replaces the app's replicas
 }
 
 // Platform names the platform that is set.
@@ -136,11 +137,12 @@ func Parse(b []byte) (*File, error) {
 	return &f, f.validate()
 }
 
-// envIsText refuses a variable, a secret or an argument of the command whose name or value YAML does not read as text. Decoded into a string it would arrive changed: 1.10 as 1.1, 0022 as 18, NO as false.
+// envIsText refuses a variable, a secret or an argument of a command whose name or value YAML does not read as text. Decoded into a string it would arrive changed: 1.10 as 1.1, 0022 as 18, NO as false.
 func envIsText(b []byte) error {
 	type part struct {
-		Env     map[string]any `json:"env"`
-		Command any            `json:"command"`
+		Env            map[string]any `json:"env"`
+		Command        any            `json:"command"`
+		ReleaseCommand any            `json:"releaseCommand"`
 	}
 	var file struct {
 		App struct {
@@ -163,13 +165,21 @@ func envIsText(b []byte) error {
 				errs = append(errs, fmt.Errorf("%s: env %s is not text: put the value in quotes", where, name))
 			}
 		}
-		args, isList := p.Command.([]any)
-		if p.Command != nil && !isList {
-			errs = append(errs, fmt.Errorf("%s: command is not a list: write each argument as an element of its own, such as [bundle, exec, sidekiq]", where))
-		}
-		for i, arg := range args {
-			if _, ok := arg.(string); !ok {
-				errs = append(errs, fmt.Errorf("%s: argument %d of the command is not text: put it in quotes", where, i+1))
+		for _, c := range []struct {
+			key, name, example string
+			value              any
+		}{
+			{"command", "command", "[bundle, exec, sidekiq]", p.Command},
+			{"releaseCommand", "release command", "[bin/rails, db:migrate]", p.ReleaseCommand},
+		} {
+			args, isList := c.value.([]any)
+			if c.value != nil && !isList {
+				errs = append(errs, fmt.Errorf("%s: %s is not a list: write each argument as an element of its own, such as %s", where, c.key, c.example))
+			}
+			for i, arg := range args {
+				if _, ok := arg.(string); !ok {
+					errs = append(errs, fmt.Errorf("%s: argument %d of the %s is not text: put it in quotes", where, i+1, c.name))
+				}
 			}
 		}
 	}
@@ -290,8 +300,8 @@ func (t Target) checkArgoCD() error {
 	if t.ArgoCD == nil {
 		return nil
 	}
-	if len(t.Env) > 0 || t.Command != nil || t.Replicas != nil {
-		return errors.New("env, command and replicas cannot be set for argocd: change them in the manifests in Git")
+	if len(t.Env) > 0 || t.Command != nil || t.ReleaseCommand != nil || t.Replicas != nil {
+		return errors.New("env, command, releaseCommand and replicas cannot be set for argocd: change them in the manifests in Git")
 	}
 	// The address of a repository can hold a token, which must not get into a file that is committed. With a connection given, New reads no kubeconfig and checks only the settings.
 	cfg := *t.ArgoCD
@@ -471,6 +481,9 @@ func (f *File) app(t Target, creds Credentials) deployer.App {
 	maps.Copy(app.Env, t.Env)
 	if t.Command != nil {
 		app.Command = t.Command
+	}
+	if t.ReleaseCommand != nil {
+		app.ReleaseCommand = t.ReleaseCommand
 	}
 	if t.Replicas != nil {
 		app.Replicas = t.Replicas

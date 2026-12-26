@@ -37,24 +37,26 @@ func TestSecretNeverPrints(t *testing.T) {
 func TestValidate(t *testing.T) {
 	ok := App{Name: "web", Image: "nginx", Port: 80, HealthPath: "/", Secrets: map[string]Secret{"KEEP": {}}}
 	for _, command := range [][]string{nil, {}, {"serve", "", "a b\n"}} {
-		ok.Command = command
+		ok.Command, ok.ReleaseCommand = command, command
 		if err := ok.Validate(); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for want, edit := range map[string]func(*App){
-		"app name":       func(a *App) { a.Name = "Web_1" },
-		"40 lowercase":   func(a *App) { a.Name = strings.Repeat("a", 41) },
-		"image":          func(a *App) { a.Image = "" },
-		"out of range":   func(a *App) { a.Port = 70000 },
-		"needs a port":   func(a *App) { a.Port = 0 },
-		"start with /":   func(a *App) { a.HealthPath = "up" },
-		"negative":       func(a *App) { a.Replicas = new(-1) },
-		"empty argument": func(a *App) { a.Command = []string{"", "serve"} },
-		"argument 2 of":  func(a *App) { a.Command = []string{"serve", "a\x00b"} },
-		"env name":       func(a *App) { a.Env = map[string]string{"A-B": ""} },
-		"both an env":    func(a *App) { a.Env = map[string]string{"KEEP": "x"} },
-		"secret X is em": func(a *App) { a.Secrets = map[string]Secret{"X": NewSecret("")} },
+		"app name":     func(a *App) { a.Name = "Web_1" },
+		"40 lowercase": func(a *App) { a.Name = strings.Repeat("a", 41) },
+		"image":        func(a *App) { a.Image = "" },
+		"out of range": func(a *App) { a.Port = 70000 },
+		"needs a port": func(a *App) { a.Port = 0 },
+		"start with /": func(a *App) { a.HealthPath = "up" },
+		"negative":     func(a *App) { a.Replicas = new(-1) },
+		"the command starts with an empty argument":         func(a *App) { a.Command = []string{"", "serve"} },
+		"argument 2 of the command":                         func(a *App) { a.Command = []string{"serve", "a\x00b"} },
+		"the release command starts with an empty argument": func(a *App) { a.ReleaseCommand = []string{"", "migrate"} },
+		"argument 2 of the release command":                 func(a *App) { a.ReleaseCommand = []string{"migrate", "a\x00b"} },
+		"env name":                                          func(a *App) { a.Env = map[string]string{"A-B": ""} },
+		"both an env":                                       func(a *App) { a.Env = map[string]string{"KEEP": "x"} },
+		"secret X is em":                                    func(a *App) { a.Secrets = map[string]Secret{"X": NewSecret("")} },
 	} {
 		a := ok
 		edit(&a)

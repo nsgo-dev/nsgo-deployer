@@ -20,7 +20,7 @@ import (
 type Target interface {
 	// Plan compares app with what is running and returns the changes that would make them match.
 	Plan(ctx context.Context, app App) (*Plan, error)
-	// PlanRollback returns the changes that bring back an earlier release. It uses today's secrets: a rollback never restores an old secret value. With Argo CD only the image goes back.
+	// PlanRollback returns the changes that bring back an earlier release. It uses today's secrets: a rollback never restores an old secret value. It runs no release command, and warns if one has run since that release. With Argo CD only the image goes back.
 	PlanRollback(ctx context.Context, app, release string) (*Plan, error)
 	// PlanDestroy returns the changes that remove app. A platform that keeps an app as one thing, as Fly.io and Railway do, removes what others added to it too. With Argo CD the app is removed in Git and not from here, and the error is errors.ErrUnsupported.
 	PlanDestroy(ctx context.Context, app string) (*Plan, error)
@@ -34,14 +34,16 @@ type Target interface {
 
 // App is what every platform supports. Everything else is in the target's own Config. With Argo CD the manifests in Git say everything but the image, and a plan warns about what is set here and left out.
 type App struct {
-	Name       string            `json:"name"`
-	Image      string            `json:"image"`                // a digest is best; a tag can move
-	Env        map[string]string `json:"env,omitempty"`        // readable by anyone who can read the deployment
-	Secrets    map[string]Secret `json:"-"`                    // a zero Secret keeps the value already on the platform
-	Command    []string          `json:"command,omitempty"`    // replaces the image's CMD and keeps its ENTRYPOINT, except on Railway, which replaces both; one argument per element, and no shell reads it. Empty leaves it to the image. As readable as Env. A Target that cannot set it has to refuse it or warn
-	Port       int               `json:"port,omitempty"`       // 0 is a worker without a port; otherwise PORT is set too
-	HealthPath string            `json:"healthPath,omitempty"` // the platform's HTTP check on this path must pass; needs Port
-	Replicas   *int              `json:"replicas,omitempty"`   // nil keeps the current count, or 1 on the first deploy; 0 stops the app, except on Railway and with Argo CD, whose Plan then returns an error that is errors.ErrUnsupported
+	Name    string            `json:"name"`
+	Image   string            `json:"image"`             // a digest is best; a tag can move
+	Env     map[string]string `json:"env,omitempty"`     // readable by anyone who can read the deployment
+	Secrets map[string]Secret `json:"-"`                 // a zero Secret keeps the value already on the platform
+	Command []string          `json:"command,omitempty"` // replaces the image's CMD and keeps its ENTRYPOINT, except on Railway, which replaces both; one argument per element, and no shell reads it. Empty leaves it to the image. As readable as Env. A Target that cannot set it has to refuse it or warn
+	// ReleaseCommand runs once with the new image, variables and secrets, before anything of the new release starts; typically it migrates a database. It has the form of Command and replaces the same as that. It runs with every new release, so it has to be safe to repeat, and what runs already goes on until it has succeeded, so that has to work with what it changed. A rollback runs none. A Target that cannot run it has to refuse it or warn.
+	ReleaseCommand []string `json:"releaseCommand,omitempty"`
+	Port           int      `json:"port,omitempty"`       // 0 is a worker without a port; otherwise PORT is set too
+	HealthPath     string   `json:"healthPath,omitempty"` // the platform's HTTP check on this path must pass; needs Port
+	Replicas       *int     `json:"replicas,omitempty"`   // nil keeps the current count, or 1 on the first deploy; 0 stops the app, except on Railway and with Argo CD, whose Plan then returns an error that is errors.ErrUnsupported
 }
 
 var (
@@ -69,15 +71,7 @@ func (a App) Validate() error {
 	if a.Image == "" {
 		errs = append(errs, errors.New("image is required"))
 	}
-	if len(a.Command) > 0 && a.Command[0] == "" {
-		errs = append(errs, errors.New("the command starts with an empty argument"))
-	}
-	for i, arg := range a.Command {
-		// A program gets its arguments as C strings, so it would see only the part before the NUL, if it started at all.
-		if strings.ContainsRune(arg, 0) {
-			errs = append(errs, fmt.Errorf("argument %d of the command contains a NUL byte", i+1))
-		}
-	}
+	errs = append(errs, checkCommand("command", a.Command), checkCommand("release command", a.ReleaseCommand))
 	if a.Port < 0 || a.Port > 65535 {
 		errs = append(errs, fmt.Errorf("port %d is out of range", a.Port))
 	}
@@ -107,6 +101,21 @@ func (a App) Validate() error {
 		// An unset variable in the caller's environment must not blank a live secret.
 		if v, ok := a.Secrets[k].Reveal(); ok && v == "" {
 			errs = append(errs, fmt.Errorf("secret %s is empty; leave its value out to keep the one on the platform", k))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// checkCommand reports what is wrong with a command that the errors call name.
+func checkCommand(name string, args []string) error {
+	var errs []error
+	if len(args) > 0 && args[0] == "" {
+		errs = append(errs, fmt.Errorf("the %s starts with an empty argument", name))
+	}
+	for i, arg := range args {
+		// A program gets its arguments as C strings, so it would see only the part before the NUL, if it started at all.
+		if strings.ContainsRune(arg, 0) {
+			errs = append(errs, fmt.Errorf("argument %d of the %s contains a NUL byte", i+1, name))
 		}
 	}
 	return errors.Join(errs...)
@@ -184,6 +193,8 @@ var (
 	ErrAdoptable = fmt.Errorf("%w", ErrNotOwned)
 	// ErrUnhealthy means the new release did not become healthy.
 	ErrUnhealthy = errors.New("the new release did not become healthy")
+	// ErrReleaseCommand means that App.ReleaseCommand failed or could not run. Nothing of the new release was started, and what ran before still runs.
+	ErrReleaseCommand = errors.New("the release command failed")
 	// ErrPending means that the change is made but is not running yet, because it waits for something outside this library, such as somebody who merges a pull request. Nothing failed. A Target puts the reason before it, as in "the pull request waits to be merged: %w".
 	ErrPending = errors.New("the change is made but not deployed yet")
 	// ErrPlanUsed means Apply was called twice on one plan.

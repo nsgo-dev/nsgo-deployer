@@ -1071,6 +1071,57 @@ func TestLiveCancel(t *testing.T) {
 }
 
 // TestLiveByHand changes the app behind the library's back.
+func TestLiveReleaseCommand(t *testing.T) {
+	t.Parallel()
+	x := newLive(t)
+	app := func(note, script string) deployer.App {
+		return x.echo(func(a *deployer.App) { a.Env["NOTE"], a.ReleaseCommand = note, []string{"sh", "-c", script} })
+	}
+	commands := func() (n int) {
+		for _, m := range x.machines() {
+			if m.meta(metaOneOff) != "" {
+				n++
+			}
+		}
+		return n
+	}
+	try := func(app deployer.App, stopAt string) (string, error) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var said strings.Builder
+		start := time.Now()
+		err := x.plan(app).Apply(ctx, func(e deployer.Event) {
+			x.record(e)
+			t.Logf("%5.1fs %s", time.Since(start).Seconds(), e.Message)
+			fmt.Fprintln(&said, e.Message)
+			if stopAt != "" && strings.Contains(e.Message, stopAt) {
+				cancel()
+			}
+		})
+		x.record(err)
+		t.Logf("%5.1fs ended with %v", time.Since(start).Seconds(), err)
+		x.eventually("the Machine of the release command to be gone", func() bool { return commands() == 0 })
+		return said.String(), err
+	}
+	good := app("first", "echo migrating with $TOKEN; sleep 5; echo migrated")
+	if said, err := try(good, ""); err != nil || !strings.Contains(said, "migrating with [secret]") || !strings.Contains(said, "migrated") {
+		t.Fatalf("got %v and\n%s", err, said)
+	}
+	x.settled(good)
+	release := x.runs(1).Release
+
+	_, err := try(app("second", "echo migrating with $TOKEN; exit 3"), "")
+	wantError(t, err, deployer.ErrReleaseCommand, "exit code 3", "migrating with [secret]")
+	_, err = try(app("second", "exec tail /dev/zero"), "")
+	wantError(t, err, deployer.ErrReleaseCommand, "memory")
+	_, err = try(app("second", "echo migrating; sleep 3600"), "release command: migrating")
+	wantError(t, err, context.Canceled)
+	if s := x.runs(1); s.Release != release {
+		t.Errorf("the release is %s and was %s", s.Release, release)
+	}
+	x.destroy()
+}
+
 func TestLiveByHand(t *testing.T) {
 	t.Parallel()
 	x := newLive(t)

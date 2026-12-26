@@ -128,6 +128,8 @@ if errors.As(err, &failed) {
 switch {
 case errors.Is(err, deployer.ErrStale):
 	// Something changed since the plan was made: plan again and show the new plan.
+case errors.Is(err, deployer.ErrReleaseCommand):
+	// App.ReleaseCommand failed: nothing of the release was started, and the old one still runs.
 case errors.Is(err, deployer.ErrUnhealthy):
 	// The release did not become healthy: roll back, or fix the app and deploy again.
 case errors.Is(err, deployer.ErrPending):

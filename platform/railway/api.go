@@ -11,7 +11,7 @@ import (
 
 // This file holds every request the package can send, each with the place its shape comes from. "Schema" is the live public schema at https://backboard.railway.com/graphql/v2, introspected on 2026-12-24 17:06 UTC. "CLI" is github.com/railwayapp/cli at commit 3124fb465b30efec42e96aaf9e0b66a0aba9bb93 (2026-12-18). All documents below were validated against that schema.
 //
-// Every write names one environment. Four calls that look simpler are left out on purpose. serviceCreate and serviceInstanceUpdate write to every environment that is not a fork, by their own descriptions in the schema. environmentPatchCommitStaged ships whatever is waiting in the dashboard. projectDelete is never needed.
+// Every write but opCancel names one environment. Four calls that look simpler are left out on purpose. serviceCreate and serviceInstanceUpdate write to every environment that is not a fork, by their own descriptions in the schema. environmentPatchCommitStaged ships whatever is waiting in the dashboard. projectDelete is never needed.
 
 // Schema: Query.projectToken, "Get a single project token by the value in the header". CLI: src/gql/queries/strings/ProjectToken.graphql.
 var opToken = operation{name: "ProjectToken", query: `query ProjectToken {
@@ -83,8 +83,22 @@ var opDeployment = operation{name: "Deployment", query: `query Deployment($id: S
 // Schema: Deployment.diagnosis (an untyped scalar), Query.deploymentEvents with DeploymentEventPayload.error, Query.deploymentLogs. CLI: the DeploymentEvents subscription, whose payload.error it prints when a deploy fails.
 var opFailure = operation{name: "Failure", query: `query Failure($id: String!) {
   deployment(id: $id) { diagnosis }
-  deploymentEvents(id: $id, first: 100) { edges { node { step payload { error } } } }
+  deploymentEvents(id: $id, first: 100) { edges { node { ` + eventFields + ` } } }
   deploymentLogs(deploymentId: $id, limit: 20) { ` + logFields + ` }
+}`}
+
+// Schema: DeploymentEvent, DeploymentEventPayload and DeploymentEventStep. CLI: src/commands/up/deployment_events.rs, which passes over the error of a step that was skipped.
+const eventFields = `step createdAt completedAt payload { error skipped }`
+
+// opSteps is what a listener asks once for what was before it. Schema: Query.deploymentEvents and Query.deploymentLogs.
+var opSteps = operation{name: "Steps", query: `query Steps($id: String!, $limit: Int!) {
+  deploymentEvents(id: $id, first: 100) { edges { node { ` + eventFields + ` } } }
+  deploymentLogs(deploymentId: $id, limit: $limit) { ` + logFields + ` }
+}`}
+
+// Schema: Mutation.deploymentCancel, "Cancels a deployment". It is the one write that names no environment, because it takes nothing but the ID of a deployment, which belongs to one.
+var opCancel = operation{name: "CancelDeployment", write: true, query: `mutation CancelDeployment($id: String!) {
+  deploymentCancel(id: $id)
 }`}
 
 const logFields = `timestamp message tags { deploymentInstanceId }`
@@ -101,6 +115,10 @@ var (
 }`}
 	opWatchLogs = operation{name: "WatchLogs", query: `subscription WatchLogs($id: String!, $limit: Int!) {
   deploymentLogs(deploymentId: $id, limit: $limit) { ` + logFields + ` }
+}`}
+	// Schema: Subscription.deploymentEvents. CLI: src/gql/subscriptions/strings/DeploymentEvents.graphql.
+	opWatchEvents = operation{name: "WatchEvents", query: `subscription WatchEvents($id: String!) {
+  deploymentEvents(id: $id) { ` + eventFields + ` }
 }`}
 )
 
@@ -193,6 +211,8 @@ type deployConfig struct {
 	HealthcheckType     string                   `json:"healthcheckType"`
 	HealthcheckTimeout  int                      `json:"healthcheckTimeout"` // seconds
 	StartCommand        string                   `json:"startCommand"`
+	PreDeployCommand    commandLines             `json:"preDeployCommand"`
+	PreDeployTimeout    int                      `json:"preDeployTimeoutSeconds"`
 	NumReplicas         *int                     `json:"numReplicas"` // the older, region-free form the CLI still reads
 	MultiRegionConfig   map[string]*regionConfig `json:"multiRegionConfig"`
 	RegistryCredentials *struct {
