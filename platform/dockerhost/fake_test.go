@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,7 @@ type fakeServer struct {
 	registry   map[string]string // digest by name
 	images     map[string]string // ID by name
 	containers []*container.InspectResponse
+	config     map[string]any // what every image sets by itself
 }
 
 const sha = "sha256:"
@@ -242,10 +244,19 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			fail(http.StatusNotFound, "no such image")
 			return
 		}
-		answer(http.StatusOK, map[string]any{"Id": id, "RepoTags": tags})
+		answer(http.StatusOK, map[string]any{"Id": id, "RepoTags": tags, "Config": f.config})
 	case path == "/containers/json":
 		list := []container.Summary{}
+		var filters struct{ Label map[string]bool }
+		_ = json.Unmarshal([]byte(req.URL.Query().Get("filters")), &filters)
 		for _, c := range f.containers {
+			if slices.ContainsFunc(slices.Collect(maps.Keys(filters.Label)), func(want string) bool {
+				k, v, valued := strings.Cut(want, "=")
+				have, ok := c.Config.Labels[k]
+				return !ok || valued && have != v
+			}) {
+				continue
+			}
 			list = append(list, container.Summary{ID: c.ID, Names: []string{c.Name}, ImageID: c.Image, Labels: c.Config.Labels, State: c.State.Status})
 		}
 		answer(http.StatusOK, list)

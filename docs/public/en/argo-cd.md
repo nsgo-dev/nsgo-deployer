@@ -15,7 +15,7 @@ targets:
     argocd: {repository: git@github.com:acme/deploy.git, context: prod}
 ```
 
-This is for an app that Argo CD already deploys from Kustomize files or plain manifests. A deploy changes the app's image in the Git repository, and nothing else there. In the cluster it changes nothing itself: Argo CD does that.
+This is for an app that Argo CD already deploys from Kustomize files or plain manifests. A deploy changes the app's image in the Git repository, and nothing else there. In the cluster it changes nothing itself: Argo CD does that. So there is nothing to take over first, whoever created the app, and `-adopt` is an error here.
 
 The Application is found by the app's name, here `argocd/web`. [Settings](#settings) can name another one.
 

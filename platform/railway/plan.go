@@ -186,6 +186,9 @@ func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, er
 	if err := t.planDomain(w, l); err != nil {
 		return nil, err
 	}
+	if l.svc != nil && !claimed && !l.past.ours(app.Name, l.id) {
+		w.warnings = append(adoption(app, w, l), w.warnings...)
+	}
 	return t.finish(w, l)
 }
 
@@ -205,6 +208,27 @@ func secretValues(app deployer.App, l *live) *redact.Redactor {
 		}
 	}
 	return redact.New(out...)
+}
+
+// adoption says what taking over a service means beyond the fields that change.
+func adoption(app deployer.App, w *work, l *live) []string {
+	out := []string{fmt.Sprintf("service %s was not created by this library and will be taken over; its other settings, such as a schedule, stay", app.Name)}
+	if repo := l.svc.Source.Repo; repo != "" {
+		out = append(out, fmt.Sprintf("service %s is built from repository %s; from then on it runs the image, and a push to the repository no longer deploys it", app.Name, repo))
+	}
+	var domains []string
+	for i, d := range l.state.Domains.Service {
+		if d.TargetPort != nil && *d.TargetPort != app.Port && w.domain != &l.state.Domains.Service[i] {
+			domains = append(domains, fmt.Sprintf("%s (%d)", d.Domain, *d.TargetPort))
+		}
+	}
+	for _, d := range l.state.Domains.Custom {
+		domains = append(domains, d.Domain)
+	}
+	if domains != nil {
+		out = append(out, "these domains keep the port they point to: "+strings.Join(domains, ", "))
+	}
+	return out
 }
 
 // missingSecrets names every secret that has no value here and none on Railway.
@@ -601,7 +625,11 @@ func (t *Target) planSet(ctx context.Context, w *work, l *live, e *edits, claime
 			asked = append(asked, settings)
 		}
 		if e.image != "" {
-			asked = append(asked, updateField(w.app, "source", map[string]string{"type": "image", "image": l.svc.Source.Image}, imageSource{"image", e.image}))
+			before := map[string]string{"type": "image", "image": l.svc.Source.Image}
+			if repo := l.svc.Source.Repo; repo != "" {
+				before = map[string]string{"type": "github", "repo": repo}
+			}
+			asked = append(asked, updateField(w.app, "source", before, imageSource{"image", e.image}))
 		}
 		if e.clearFirst {
 			asked = append(asked, settings)
@@ -704,7 +732,7 @@ func (t *Target) planDomain(w *work, l *live) error {
 	i := slices.IndexFunc(domains, func(d serviceDomain) bool { return slices.Contains(l.past.last.ports, *d.TargetPort) })
 	if i < 0 {
 		if !t.cfg.Adopt {
-			return fmt.Errorf("railway: %w: domain %s points to port %d, which this library did not set up; remove it on Railway, or set Config.Adopt in Go to point it to %d", deployer.ErrNotOwned, domains[0].Domain, *domains[0].TargetPort, w.port)
+			return fmt.Errorf("railway: %w: domain %s points to port %d, which this library did not set up; remove it on Railway, or adopt the app to point it to %d", deployer.ErrAdoptable, domains[0].Domain, *domains[0].TargetPort, w.port)
 		}
 		i = 0
 	}

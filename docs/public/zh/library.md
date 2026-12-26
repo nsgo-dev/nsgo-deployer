@@ -137,7 +137,7 @@ case errors.Is(err, deployer.ErrPending):
 
 取消 context 会让 `Apply` 就地停下，不撤销任何变更。要继续，请重新生成计划并执行。
 
-如果应用是由别的工具创建的，`Plan` 会返回 `deployer.ErrNotOwned`；如果版本不能恢复，`PlanRollback` 会返回 `deployer.ErrNoRelease`。
+如果应用是由别的工具创建的，`Plan` 会返回 `deployer.ErrNotOwned`。如果这个错误同时也是 `deployer.ErrAdoptable`，在平台的 `Config` 里打开 `Adopt` 再生成计划，就会接管这个应用。如果版本不能恢复，`PlanRollback` 会返回 `deployer.ErrNoRelease`。
 
 ## 读取项目文件
 
@@ -159,6 +159,8 @@ plan, err := target.Plan(ctx, app)
 ```
 
 项目文件可能来自别人。因此，`Credentials` 里的密码要用 `SSHHost` 或 `RegistryServer` 写明它属于哪台服务器，`Open` 不会把它发到别处。出于同样的原因，如果文件的 `secrets` 里写了你自己某个凭据的名字，请拒绝这个文件，否则 `os.LookupEnv` 会把凭据交给应用。
+
+`Credentials.Adopt` 是允许 `Open` 准备接管的应用的名字，必须就是这个目标的应用。
 
 ### 使用命令行工具的登录
 
@@ -187,7 +189,7 @@ if tokens, ok, err := login.RailwayTool(); err != nil {
 
 | 字段 | 包 | 含义 |
 | --- | --- | --- |
-| `Adopt` | 除 `argocd` 外的全部 | 接管由别的工具创建的应用 |
+| `Adopt` | 除 `argocd` 外的全部 | [接管](command-line.md#接管应用)由别的工具创建的应用。这样的目标只用于一次部署：在 Fly.io 上，它还可以删除这个应用 |
 | `Kubeconfig`、`AllowExec` | `k8s`、`argocd` | 另一个 kubeconfig，以及是否允许它运行登录程序 |
 | `REST` | `k8s`、`argocd` | 你自己的集群连接 |
 | `ProjectToken` | `railway` | 说明 `Token` 是项目令牌 |

@@ -259,7 +259,7 @@ func TestDomainOfSomeoneElse(t *testing.T) {
 	unlock()
 	public := func(c *Config) { c.Public = true }
 	_, err := f.target(public).Plan(testContext(t), webApp())
-	wantError(t, err, deployer.ErrNotOwned, "admin.up.railway.app", "port 3000")
+	wantError(t, err, deployer.ErrAdoptable, "admin.up.railway.app", "port 3000")
 	target := f.target(public, func(c *Config) { c.Adopt = true })
 	p := plan(t, target, webApp())
 	wantFields(t, p, "update Domain/admin.up.railway.app targetPort: 3000 -> 8080")

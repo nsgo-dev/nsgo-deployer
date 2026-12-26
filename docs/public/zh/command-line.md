@@ -33,6 +33,7 @@ nsgo-deploy apply production
 | --- | --- | --- |
 | `-f <file>` | 全部 | 使用另一个项目文件 |
 | `-image <image>` | `plan`、`apply` | 部署这个镜像，而不是文件里的 |
+| `-adopt <app>` | `plan`、`apply` | [接管](#接管应用)由别的工具创建的应用 |
 | `-yes` | `apply`、`rollback`、`destroy` | 不询问 |
 | `-follow` | `logs` | 持续打印新的日志 |
 | `-since <duration>` | `logs` | 只要这段时间内的日志，例如 `10m` |
@@ -61,6 +62,22 @@ nsgo-deploy rollback production <release>  # 指定的版本
 如果最新的版本失败了，仍由旧版本提供服务，不写版本的 `rollback` 会把那个旧版本完整恢复。密钥用的始终是当前的值。其他内容恢复多少取决于平台：[Kubernetes](kubernetes.md#回滚)、[Argo CD](argo-cd.md#回滚)、[Fly.io](fly.md#回滚)、[Railway](railway.md#回滚)、[Docker 服务器](docker-server.md#回滚)。
 
 使用 Argo CD 时，没有记录能说明较早的版本是否健康，所以要写明版本，[同步失败之后](argo-cd.md#回滚)除外。不写时，`rollback` 只列出最新的几个，不做任何改动。
+
+## 接管应用
+
+如果应用是由别的工具创建的，例如 `kubectl`、`fly deploy` 或 `docker run`，部署会被拒绝。想从此改用 `nsgo-deploy` 部署它，写一次它的名字：
+
+```sh
+nsgo-deploy plan production -adopt web   # 显示应用会失去什么，不做任何改动
+nsgo-deploy apply production -adopt web
+```
+
+- 名字必须和应用在这个目标上的名字相同，否则命令会报错。所以留在脚本里的参数不会接管别的名字的应用。
+- 请逐个字段看完计划。每一项被修改或移除的设置都会列出来，可能机密的值显示为 `[secret]`。
+- 计划执行完后，它就和其他应用一样：不用再写这个参数，`rollback` 和 `destroy` 都可以用。如果执行到一半停下了，请带着这个参数再运行一次。
+- `-adopt` 只能用于 `plan` 和 `apply`。`destroy` 从不删除没有先接管的应用。
+
+保留什么、失去什么取决于平台：[Kubernetes](kubernetes.md#接管应用)、[Fly.io](fly.md#接管应用)、[Railway](railway.md#接管应用)、[Docker 服务器](docker-server.md#接管应用)。对 Argo CD，[没有什么需要接管](argo-cd.md)。
 
 ## 从 CI 部署
 

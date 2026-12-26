@@ -25,6 +25,9 @@ destroyMenu:
   message: "Destroy…"
   description: A menu item; it opens the plan and changes nothing yet.
 tryAgain: "Try again"
+takeOver:
+  message: "Take over…"
+  description: A button beside "Try again" when something else created the app; it opens the plan of a deploy that takes the app over and changes nothing yet.
 cancel: "Cancel"
 close: "Close"
 releases: "Releases"
@@ -42,6 +45,7 @@ lastHealthy: "Last healthy"
 releaseTime: "{time, date, medium}, {time, time, short}"
 planning: "Working out what would change…"
 planDeploy: "Deploy {app}"
+planTakeOver: "Take over {app}"
 planRollback: "Roll back {app} to {release}"
 planDestroy: "Destroy {app}"
 planFailed: "Could not plan"

@@ -26,6 +26,35 @@ func TestEmptyVariable(t *testing.T) {
 	}
 }
 
+// TestForeign takes over an app that something else created. Afterwards it is like any other.
+func TestForeign(t *testing.T) {
+	t.Parallel()
+	app := deployer.App{Name: "web", Image: "registry.test/web:v1"}
+	target := New(app, 0)
+	target.Foreign()
+	app.Image = "registry.test/web:v2"
+	_, plan := target.Plan(t.Context(), app)
+	_, rollback := target.PlanRollback(t.Context(), "web", "x")
+	_, destroy := target.Adopt().PlanDestroy(t.Context(), "web")
+	_, status := target.Status(t.Context(), "web")
+	_, releases := target.Releases(t.Context(), "web")
+	for name, err := range map[string]error{"Plan": plan, "PlanRollback": rollback, "PlanDestroy": destroy, "Status": status, "Releases": releases} {
+		if !errors.Is(err, deployer.ErrAdoptable) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	p, err := target.Adopt().Plan(t.Context(), app)
+	if err != nil || !slices.Contains(p.Warnings, "Deployment/web was not created by this library and will be taken over") {
+		t.Fatalf("got %+v, %v", p, err)
+	}
+	if err := p.Apply(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := target.Plan(t.Context(), app); err != nil || !p.Empty() {
+		t.Errorf("got %+v, %v, want nothing to change", p, err)
+	}
+}
+
 // TestGit commits an image that waits for someone, then one whose rollout is stopped between the commit and the sync.
 func TestGit(t *testing.T) {
 	t.Parallel()

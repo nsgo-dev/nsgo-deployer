@@ -69,6 +69,9 @@ func (v *view) title(r *review) core.Node {
 	switch r.kind {
 	case Deploy:
 		title = v.msgs.PlanDeploy(name)
+		if r.adopt {
+			title = v.msgs.PlanTakeOver(name)
+		}
 	case Rollback:
 		title = v.msgs.PlanRollback(name, printable.Text(r.release.ID, ""))
 	case Destroy:
@@ -141,7 +144,11 @@ func (v *view) actions(r *review, p phase) []core.Node {
 		if p == planFailed {
 			again = v.msgs.TryAgain()
 		}
-		return []core.Node{ui.Button{Text: again, OnPress: r.plan, TestID: "plan-again"}}
+		out := []core.Node{ui.Button{Text: again, OnPress: r.plan, TestID: "plan-again"}}
+		if p == planFailed && r.adoptable() {
+			out = append(out, ui.Button{Text: v.msgs.TakeOver(), Variant: ui.ButtonSecondary, OnPress: r.takeOver, TestID: "take-over"})
+		}
+		return out
 	case ready:
 		return v.confirm(r)
 	}

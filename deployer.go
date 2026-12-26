@@ -180,6 +180,8 @@ var (
 	ErrStale = errors.New("live state changed since the plan was made")
 	// ErrNotOwned means a resource with the same name exists and this library did not create it.
 	ErrNotOwned = errors.New("resource exists and was not created by this library")
+	// ErrAdoptable is an ErrNotOwned that the Adopt setting of the platform's Config lifts: planned again with it, the app is taken over. A plain ErrNotOwned stays.
+	ErrAdoptable = fmt.Errorf("%w", ErrNotOwned)
 	// ErrUnhealthy means the new release did not become healthy.
 	ErrUnhealthy = errors.New("the new release did not become healthy")
 	// ErrPending means that the change is made but is not running yet, because it waits for something outside this library, such as somebody who merges a pull request. Nothing failed. A Target puts the reason before it, as in "the pull request waits to be merged: %w".

@@ -101,6 +101,9 @@ type Credentials struct {
 	// AllowExec lets a Kubeconfig named here run its helper program.
 	AllowExec bool
 
+	// Adopt is the name of the app that may be taken over although something else created it, or empty for none. It has to be the app of the target, so that a setting left in place cannot take over another one. Leave it empty for a target that is to destroy: on Fly.io it also allows deleting what others made.
+	Adopt string
+
 	// Secret returns the value of an app secret, or false to keep the one on the platform. nil keeps them all.
 	Secret func(name string) (value string, ok bool)
 }
@@ -307,6 +310,9 @@ func (f *File) Open(name string, creds Credentials) (deployer.Target, deployer.A
 		return nil, deployer.App{}, fmt.Errorf("no target %q; there is %v", name, f.TargetNames())
 	}
 	app := f.app(t, creds)
+	if err := t.mayAdopt(creds.Adopt, app.Name); err != nil {
+		return nil, deployer.App{}, fmt.Errorf("target %s: %w", name, err)
+	}
 	target, err := t.open(creds, app)
 	if err != nil {
 		return nil, deployer.App{}, fmt.Errorf("target %s: %w", name, err)
@@ -343,6 +349,19 @@ func (t Target) Destination(opened deployer.Target) string {
 		return "Argo CD application " + application + ", " + cluster(t.ArgoCD.Context)
 	}
 	return ""
+}
+
+// mayAdopt refuses to take over any app but the one called adopt.
+func (t Target) mayAdopt(adopt, app string) error {
+	switch {
+	case adopt == "":
+		return nil
+	case t.ArgoCD != nil:
+		return errors.New("with Argo CD there is nothing to take over: this target only changes the image of an app that is there already, whoever created it")
+	case adopt != app:
+		return fmt.Errorf("the app to take over is %q, but the app of this target is %q", adopt, app)
+	}
+	return nil
 }
 
 // mayReceive refuses to hand a password to a server its owner did not name. An SSH key needs no such check, because signing in with one does not reveal it.
@@ -400,15 +419,15 @@ func (t Target) open(creds Credentials, app deployer.App) (deployer.Target, erro
 	switch {
 	case t.K8s != nil:
 		cfg := *t.K8s
-		cfg.Kubeconfig, cfg.AllowExec = creds.Kubeconfig, creds.AllowExec
+		cfg.Kubeconfig, cfg.AllowExec, cfg.Adopt = creds.Kubeconfig, creds.AllowExec, creds.Adopt != ""
 		target, err = k8s.New(cfg)
 	case t.Fly != nil:
 		cfg := *t.Fly
-		cfg.Token = creds.FlyToken
+		cfg.Token, cfg.Adopt = creds.FlyToken, creds.Adopt != ""
 		target, err = fly.New(cfg)
 	case t.Railway != nil:
 		cfg := *t.Railway
-		cfg.Token, cfg.ProjectToken, cfg.TokenSource = creds.RailwayToken, creds.RailwayProjectToken, creds.RailwayTokenSource
+		cfg.Token, cfg.ProjectToken, cfg.TokenSource, cfg.Adopt = creds.RailwayToken, creds.RailwayProjectToken, creds.RailwayTokenSource, creds.Adopt != ""
 		if cfg.RegistryUser != "" {
 			// The caller may still change the image, so the target checks the server again.
 			cfg.RegistryPass, cfg.RegistryServer = creds.RegistryPassword, registryName(creds.RegistryServer)
@@ -416,7 +435,7 @@ func (t Target) open(creds Credentials, app deployer.App) (deployer.Target, erro
 		target, err = railway.New(cfg)
 	case t.DockerHost != nil:
 		cfg := *t.DockerHost
-		cfg.PrivateKey, cfg.Passphrase, cfg.Password = creds.SSHKey, creds.SSHPassphrase, creds.SSHPassword
+		cfg.PrivateKey, cfg.Passphrase, cfg.Password, cfg.Adopt = creds.SSHKey, creds.SSHPassphrase, creds.SSHPassword, creds.Adopt != ""
 		// The committed key wins, so one person's click cannot replace what the team agreed on.
 		if cfg.HostKey == "" {
 			cfg.HostKey = creds.SSHHostKey

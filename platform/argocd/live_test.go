@@ -559,7 +559,7 @@ func TestRealArgoCD(t *testing.T) {
 	t.Run("crash, and a rollback while that sync waits", func(t *testing.T) {
 		l.in(t)
 		p, err := l.plan("web", badTag)
-		l.fails("web", p, err, deployer.ErrUnhealthy, "CrashLoopBackOff", "flag provided but not defined: -verbose", "terminate that one in Argo CD")
+		l.fails("web", p, err, deployer.ErrUnhealthy, "the container exited with code 2", "flag provided but not defined: -verbose", "terminate that one in Argo CD")
 		bad := short(l.server("log", "-1", "--author=ann@example.com", "--format=%H", "main"))
 		s, err := l.target.Status(ctx, "web")
 		if err != nil || s.State != deployer.Failing || !strings.HasSuffix(s.Image, badTag) || len(s.Problems) == 0 {
@@ -571,7 +571,7 @@ func TestRealArgoCD(t *testing.T) {
 		if err != nil || !p.Empty() {
 			t.Errorf("planning again gives %+v %v", p, err)
 		}
-		l.fails("web", p, err, deployer.ErrUnhealthy, "CrashLoopBackOff")
+		l.fails("web", p, err, deployer.ErrUnhealthy, "the container exited with code 2")
 
 		back := l.release("web", oldTag)
 		p, err = l.target.PlanRollback(ctx, "web", back)

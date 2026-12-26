@@ -77,11 +77,20 @@ For a second target on the same server, give it a [`name`](project-file.md#a-nam
 
 A rollback brings back the image, command, variables, port and health path of one of up to five earlier releases. Domains and limits come from today's file, and secrets keep today's values.
 
+## Take over an app
+
+`nsgo-deploy plan <target> -adopt <app>` shows what [taking over](command-line.md#take-over-an-app) a container made with `docker run` or Docker Compose would change. Docker cannot change most settings of a container, so a new one replaces it:
+
+- Its variables move to the new container. Everything else is gone unless your project file sets it: published ports, the command, networks, labels, limits, and files written inside the container. The plan lists these under `delete Container/<app>`, by the names `docker inspect` uses.
+- The old container is removed only after the new one is healthy. One that publishes port 80 or 443 is in the way of the proxy, so an app with a `port` is refused until you stop publishing it.
+- A container with a volume or a mounted folder cannot be taken over, because the containers here keep no data.
+- `docker compose up` would make the old one again, so take it out of the Compose file.
+
 ## Good to know
 
 - A tag that has moved in the registry is a change here, and the plan shows it.
 - `healthPath` cannot have a query such as `?ready=1`.
 - With `replicas: 0`, one stopped container keeps the secrets. `docker container prune` would delete it.
 - Logs keep about 30 MB per container and go with it when a new release replaces it.
-- A container with the app's name that something else created is refused.
+- A container with the app's name that something else created is refused until you [take it over](#take-over-an-app).
 - Anyone who can use Docker on the server can read the secrets.

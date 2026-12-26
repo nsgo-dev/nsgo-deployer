@@ -76,8 +76,18 @@ k8s:
 
 版本来自 Deployment 的 ReplicaSet。Kubernetes 保留十个旧的，除非用 `deploymentPatch` 设置了 `revisionHistoryLimit`。如果某个版本需要的密钥后来被你去掉了，它就不能恢复。
 
+## 接管应用
+
+`nsgo-deploy plan <target> -adopt <app>` 会显示[接管](command-line.md#接管应用)由别的工具创建的 Deployment 会改什么。同名的 Deployment 和 Service 会就地更新：
+
+- 镜像、端口、健康检查和变量改为你的。你没有声明的都会保留：其他变量、存储卷、别的容器、标签，以及 Service 的类型。
+- 写在 `secrets` 下又没有给值的变量，会沿用现有的值，并移到 Secret 里。
+- 如果 Service 现在把流量发给别的 Pod，例如 StatefulSet 的 Pod，它会立即改为指向这个应用。应用就绪之前没有东西响应请求，计划会给出警告。
+- 运行多个容器的 Deployment 必须有一个与应用同名的容器，或在 Pod 模板里写上注解 `kubectl.kubernetes.io/default-container`，否则不能接管。
+- 原来创建它们的工具仍然能修改它们。请把它们从那个工具的文件里去掉，否则它会把自己的版本写回来。
+
 ## 它不会动的内容
 
 - 别人在同一对象上设置的字段会保留，例如用 `kubectl` 加上的注解。
-- 由别的工具创建的同名 Deployment 或 Service 会被拒绝，由 Argo CD 或 Flux 管理的也一样。由 Argo CD 管理的应用请用 [Argo CD 目标](argo-cd.md)。
+- 由别的工具创建的同名 Deployment 或 Service 会被拒绝，直到你[接管它](#接管应用)。由 Argo CD 或 Flux 管理的则始终会被拒绝。由 Argo CD 管理的应用请用 [Argo CD 目标](argo-cd.md)。
 - `destroy` 删除 Deployment、Service 和应用的 Secret，命名空间会保留。

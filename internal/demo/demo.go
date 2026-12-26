@@ -31,6 +31,7 @@ type Target struct {
 	version  int // changes with every write, so a plan can tell that it is out of date
 	started  time.Time
 	git      string // the image Git names, or "" for a platform without Git
+	foreign  bool   // something else created what runs
 }
 
 var _ deployer.Target = (*Target)(nil)
@@ -81,6 +82,31 @@ func (t *Target) UseGit() {
 	t.version++
 }
 
+// Foreign makes t refuse everything, as a platform does while something else than this library runs the app, until a plan of the target that Adopt returns is applied.
+func (t *Target) Foreign() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.foreign = true
+	t.version++
+}
+
+// owned fails while the app is foreign. The caller holds the lock.
+func (t *Target) owned() error {
+	if t.foreign {
+		return fmt.Errorf("Deployment/%s: %w", t.live.Name, deployer.ErrAdoptable)
+	}
+	return nil
+}
+
+// Adopt returns t with the Adopt setting of the platforms on.
+func (t *Target) Adopt() deployer.Target { return adopting{t} }
+
+type adopting struct{ *Target }
+
+func (t adopting) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, error) {
+	return t.planDeploy(ctx, app, true)
+}
+
 // SetStep changes how long each step takes from now on.
 func (t *Target) SetStep(step time.Duration) {
 	t.mu.Lock()
@@ -109,11 +135,18 @@ func (t *Target) wait(ctx context.Context) error {
 }
 
 func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, error) {
+	return t.planDeploy(ctx, app, false)
+}
+
+func (t *Target) planDeploy(ctx context.Context, app deployer.App, adopt bool) (*deployer.Plan, error) {
 	if err := t.wait(ctx); err != nil {
 		return nil, err
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if err := t.owned(); err != nil && !adopt {
+		return nil, err
+	}
 	if t.git != "" {
 		return t.gitPlan(app.Image, "Deploy "+app.Name+" ", []string{"only the image is deployed here: env, port, healthPath, replicas of this app come from its manifests in Git"}), nil
 	}
@@ -121,6 +154,9 @@ func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, er
 		app.Replicas = t.live.Replicas
 	}
 	var warnings []string
+	if t.foreign {
+		warnings = append(warnings, "Deployment/"+app.Name+" was not created by this library and will be taken over")
+	}
 	if !strings.Contains(app.Image, "@sha256:") {
 		warnings = append(warnings, "the image is a tag, which can move; a digest names one image for good")
 	}
@@ -264,6 +300,7 @@ func (t *Target) apply(ctx context.Context, version int, changes []deployer.Chan
 		return fmt.Errorf("Deployment/%s was changed by someone else: %w", app.Name, deployer.ErrStale)
 	}
 	git := t.git != ""
+	t.foreign = false
 	t.mu.Unlock()
 	event := func(change int, done bool, message string) {
 		emit(deployer.Event{Time: time.Now(), Change: change, Done: done, Message: message})
@@ -363,6 +400,9 @@ func (t *Target) PlanRollback(ctx context.Context, _, release string) (*deployer
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if err := t.owned(); err != nil {
+		return nil, err
+	}
 	i := slices.IndexFunc(t.releases, func(r deployer.Release) bool { return r.ID == release })
 	if i < 0 || t.releases[i].NoRollback != "" {
 		return nil, fmt.Errorf("%s: %w", release, deployer.ErrNoRelease)
@@ -381,6 +421,9 @@ func (t *Target) PlanDestroy(ctx context.Context, app string) (*deployer.Plan, e
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if err := t.owned(); err != nil {
+		return nil, err
+	}
 	if t.git != "" {
 		return nil, fmt.Errorf("argocd: remove the app's Application and its manifests from Git instead: %w", errors.ErrUnsupported)
 	}
@@ -409,6 +452,9 @@ func (t *Target) Status(ctx context.Context, app string) (deployer.Status, error
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if err := t.owned(); err != nil {
+		return deployer.Status{}, err
+	}
 	if t.state == deployer.Absent {
 		return deployer.Status{State: deployer.Absent}, nil
 	}
@@ -425,6 +471,9 @@ func (t *Target) Status(ctx context.Context, app string) (deployer.Status, error
 func (t *Target) Releases(ctx context.Context, _ string) ([]deployer.Release, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if err := t.owned(); err != nil {
+		return nil, err
+	}
 	return slices.Clone(t.releases), ctx.Err()
 }
 

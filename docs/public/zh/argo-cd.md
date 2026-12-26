@@ -15,7 +15,7 @@ targets:
     argocd: {repository: git@github.com:acme/deploy.git, context: prod}
 ```
 
-它用于 Argo CD 已经在部署的应用，清单可以是 Kustomize 文件或普通清单。部署只修改 Git 仓库里这个应用的镜像，别的都不动。它自己不修改集群，那是 Argo CD 的事。
+它用于 Argo CD 已经在部署的应用，清单可以是 Kustomize 文件或普通清单。部署只修改 Git 仓库里这个应用的镜像，别的都不动。它自己不修改集群，那是 Argo CD 的事。所以不管应用是谁创建的，都不需要先接管，`-adopt` 在这里会报错。
 
 Application 按应用的名字查找，这里是 `argocd/web`。可以在[设置](#设置)里写另一个。
 

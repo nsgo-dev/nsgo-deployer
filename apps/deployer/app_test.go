@@ -41,6 +41,7 @@ type fake struct {
 	created  map[string]newProject
 	live     *demo.Target
 	slow     *slowTarget
+	foreign  bool // something else created the app
 
 	who     string // whose login the command line tool has
 	toolErr error
@@ -109,6 +110,12 @@ func (f *fake) backend() backend {
 			}
 			if f.live == nil {
 				f.live = demo.New(deployer.App{Name: "web", Image: "registry.test/web:v1", Port: 80}, f.step)
+				if f.foreign {
+					f.live.Foreign()
+				}
+			}
+			if with.Adopt == "web" {
+				return f.live.Adopt(), app, nil
 			}
 			if f.slow != nil {
 				f.slow.Target = f.live
@@ -528,6 +535,38 @@ func TestProjectFilesThatCannotBeRead(t *testing.T) {
 
 func setLifecycle(app *nsgotest.App, l core.Lifecycle) {
 	app.SetEnvironment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop, Locale: "en-US", Lifecycle: l})
+}
+
+// TestTakesOverAnApp opens the target once more to take over what runs there, with the credentials it is connected with, and only for that deploy.
+func TestTakesOverAnApp(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.foreign = true
+	app := start(t, f)
+	connectFly(t, app)
+	app.Press("id:review-changes")
+	app.WaitFor("id:take-over", wait)
+	if c, n := f.last(); c.Adopt != "" {
+		t.Errorf("connection %d may take over %q before anybody asked", n, c.Adopt)
+	}
+	app.Press("id:take-over")
+	app.WaitFor("id:apply", wait)
+	waitText(t, app, "Take over web", "Deployment/web was not created by this library and will be taken over", "registry.test/web:v2", "Fly.io organization acme")
+	c, n := f.last()
+	if v, _ := c.Secrets["fly/acme"].Reveal(); c.Adopt != "web" || v != marker || c.Destination != "Fly.io organization acme" {
+		t.Errorf("took over %q at %q", c.Adopt, c.Destination)
+	}
+	if p, err := f.live.Plan(t.Context(), deployer.App{Name: "web", Image: "registry.test/web:v2"}); !errors.Is(err, deployer.ErrAdoptable) {
+		t.Errorf("the button changed something: %+v, %v", p, err)
+	}
+	app.Press("id:apply")
+	waitText(t, app, "Deployed and healthy")
+	app.Press("id:leave")
+	app.Press("id:review-changes")
+	waitText(t, app, "Already up to date")
+	if _, again := f.last(); again != n {
+		t.Errorf("the next deploy opened the target %d more times", again-n)
+	}
 }
 
 func TestApplyGoesOnWhileLookingElsewhere(t *testing.T) {

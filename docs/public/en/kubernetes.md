@@ -76,8 +76,18 @@ A rollback brings back the whole Pod template of an earlier release: image, comm
 
 The releases are the Deployment's ReplicaSets, and Kubernetes keeps ten old ones unless the patch sets `revisionHistoryLimit`. A release that needs a secret you have removed since cannot be restored.
 
+## Take over an app
+
+`nsgo-deploy plan <target> -adopt <app>` shows what [taking over](command-line.md#take-over-an-app) a Deployment that something else created would change. The Deployment and the Service of that name are updated in place:
+
+- The image, port, health check and variables become yours. Everything you do not declare stays: other variables, volumes, more containers, labels and the Service's type.
+- A variable you declare under `secrets` without a value keeps the one it has, and moves to a Secret.
+- A Service that sends traffic to pods of something else, such as a StatefulSet, is pointed to this app at once. Nothing answers until the app is ready, and the plan warns of it.
+- A Deployment that runs several containers needs one with the app's name, or the annotation `kubectl.kubernetes.io/default-container` in its Pod template. Otherwise it cannot be taken over.
+- Whatever made them can still change them. Take them out of its files, or it puts its own version back.
+
 ## What it leaves alone
 
 - Fields that others set on the same objects stay, such as annotations added with `kubectl`.
-- A Deployment or Service of the same name that something else created is refused, and so is one that Argo CD or Flux manages. For an app that Argo CD manages, use an [Argo CD target](argo-cd.md).
+- A Deployment or Service of the same name that something else created is refused until you [take it over](#take-over-an-app). One that Argo CD or Flux manages is always refused. For an app that Argo CD manages, use an [Argo CD target](argo-cd.md).
 - `destroy` deletes the Deployment, the Service and the app's Secrets. The namespace stays.

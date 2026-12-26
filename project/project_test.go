@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -299,6 +300,9 @@ func TestParseRefuses(t *testing.T) {
 	for name, tc := range map[string]struct{ edit, with, want string }{
 		"typo":                        {"healthPath", "healthpth", "healthpth"},
 		"token in file":               {"org: personal", "org: personal, token: abc", "token"},
+		"adopt on Fly":                {"org: personal", "org: personal, adopt: true", "adopt"},
+		"adopt on a Docker host":      {"user: deploy", "user: deploy, adopt: true", "adopt"},
+		"adopt on Kubernetes":         {"context: kind-dev", "context: kind-dev, adopt: true", "adopt"},
 		"kubeconfig path":             {"context: kind-dev", "kubeconfig: /tmp/evil", "kubeconfig"},
 		"two platforms":               {"    replicas: 3", "    k8s: {}", "exactly one"},
 		"bad app":                     {"name: web", "name: Web!", "app name"},
@@ -415,6 +419,41 @@ func TestOpenWithoutAPlatform(t *testing.T) {
 	}
 }
 
+// TestAdopt opens a target of each platform with and without the name of its app.
+func TestAdopt(t *testing.T) {
+	f, err := Parse([]byte(strings.Replace(sample, "targets:\n", "targets:\n  rail:\n    railway: {project: p, environment: e}\n", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kubeconfig := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(kubeconfig, []byte(`{apiVersion: v1, kind: Config, current-context: kind-dev, users: [{name: u, user: {}}], clusters: [{name: c, cluster: {server: "https://dev.invalid"}}], contexts: [{name: kind-dev, context: {cluster: c, user: u}}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	creds := Credentials{Kubeconfig: kubeconfig, FlyToken: deployer.NewSecret("token"), RailwayToken: deployer.NewSecret("token"), SSHPassword: deployer.NewSecret("p"), SSHHost: "box.example.com"}
+	for _, name := range []string{"production", "box", "staging", "rail"} {
+		for _, adopt := range []string{"", "web"} {
+			creds.Adopt = adopt
+			opened, _, err := f.Open(name, creds)
+			if err != nil {
+				t.Fatal(name, err)
+			}
+			// No platform tells, and asking one would need a server for each.
+			if got := reflect.ValueOf(opened).Elem().FieldByName("cfg").FieldByName("Adopt").Bool(); got != (adopt != "") {
+				t.Errorf("%s: with %q the target has Adopt %v", name, adopt, got)
+			}
+		}
+		// The flag may stay in a script while the file changes.
+		creds.Adopt = "wbe"
+		if _, _, err := f.Open(name, creds); err == nil || !strings.Contains(err.Error(), `target `+name+`: the app to take over is "wbe", but the app of this target is "web"`) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	creds.Adopt = "web"
+	if _, _, err := f.Open("cluster", creds); err == nil || !strings.Contains(err.Error(), "target cluster: with Argo CD there is nothing to take over") {
+		t.Errorf("Argo CD: %v", err)
+	}
+}
+
 // TestArgoCD opens targets from a file that also serves other platforms, whose port, variables and secrets the plan only warns about.
 func TestArgoCD(t *testing.T) {
 	f, err := Parse([]byte(`
@@ -464,9 +503,9 @@ func TestCommand(t *testing.T) {
 	f, err := Parse([]byte(`app: {name: web, image: nginx, command: [bundle, exec, "a b", "8080"]}
 targets:
   same: {fly: {org: acme, region: nrt}}
-  blank: {fly: {org: acme, region: nrt}, command: }
-  own: {fly: {org: acme, region: nrt}, command: [migrate]}
-  image: {fly: {org: acme, region: nrt}, command: []}`))
+  blank: {name: web-blank, fly: {org: acme, region: nrt}, command: }
+  own: {name: web-own, fly: {org: acme, region: nrt}, command: [migrate]}
+  image: {name: web-image, fly: {org: acme, region: nrt}, command: []}`))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -137,7 +137,7 @@ case errors.Is(err, deployer.ErrPending):
 
 Cancelling the context stops `Apply` where it is and undoes nothing. To continue, plan and apply again.
 
-`Plan` fails with `deployer.ErrNotOwned` if something else created the app, and `PlanRollback` with `deployer.ErrNoRelease` if the release cannot be restored.
+`Plan` fails with `deployer.ErrNotOwned` if something else created the app. If the error is also `deployer.ErrAdoptable`, planning again with `Adopt` in the platform's `Config` takes the app over. `PlanRollback` fails with `deployer.ErrNoRelease` if the release cannot be restored.
 
 ## Read a project file
 
@@ -159,6 +159,8 @@ plan, err := target.Plan(ctx, app)
 ```
 
 A project file may come from somebody else. A password in `Credentials` therefore names the server it is for, in `SSHHost` or `RegistryServer`, and `Open` refuses to send it elsewhere. For the same reason, refuse a file whose `secrets` name one of your own credentials, because `os.LookupEnv` would give it to the app.
+
+`Credentials.Adopt` is the name of an app that `Open` may prepare to take over. It has to be the app of the target.
 
 ### Use the login of a command line tool
 
@@ -187,7 +189,7 @@ A project file cannot set these fields of a `Config`:
 
 | Field | Package | Meaning |
 | --- | --- | --- |
-| `Adopt` | All but `argocd` | Take over an app that something else created |
+| `Adopt` | All but `argocd` | [Take over an app](command-line.md#take-over-an-app) that something else created. Use such a target for one deploy only: on Fly.io it can also delete the app |
 | `Kubeconfig`, `AllowExec` | `k8s`, `argocd` | Another kubeconfig, and whether it may run its sign-in program |
 | `REST` | `k8s`, `argocd` | Your own connection to the cluster |
 | `ProjectToken` | `railway` | Says that `Token` is a project token |

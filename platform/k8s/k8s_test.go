@@ -519,6 +519,8 @@ func TestRefusal(t *testing.T) {
 		u.SetLabels(tc.labels)
 		if err := refuse(u, "web", false); !errors.Is(err, deployer.ErrNotOwned) || err.Error() != tc.want {
 			t.Errorf("%s: got %v", name, err)
+		} else if can := refuse(u, "web", true) == nil; errors.Is(err, deployer.ErrAdoptable) != can {
+			t.Errorf("%s: adopting helps: %v, but the error is %v", name, can, err)
 		}
 	}
 }
@@ -566,6 +568,16 @@ func TestNotOwned(t *testing.T) {
 	if len(p.Warnings) != 3 {
 		t.Errorf("warnings %q", p.Warnings)
 	}
+	// Everything the server would change is in the plan, so nothing of the old objects goes unseen.
+	named := map[string]string{}
+	for _, change := range p.Changes {
+		for _, f := range change.Fields {
+			named[change.Resource+" "+f.Path] = f.Old
+		}
+	}
+	if named["Deployment/web spec.template.spec.containers[nginx].image"] != "nginx:1" {
+		t.Errorf("the plan does not name the old image: %v", named)
+	}
 	c.apply(p, nil)
 	d := c.deployment()
 	box := d.Spec.Template.Spec.Containers
@@ -585,6 +597,58 @@ func TestNotOwned(t *testing.T) {
 	if p := c.plan(c.target(), app); !p.Empty() {
 		t.Errorf("after adopting, plans %s", resources(p))
 	}
+}
+
+// TestServiceOfOtherPods checks that the plan says when taking over a Service stops the traffic to the pods it has now.
+func TestServiceOfOtherPods(t *testing.T) {
+	c := newCluster(t)
+	for _, tc := range []struct {
+		selector   map[string]string
+		deployment bool
+		warned     bool
+	}{
+		{map[string]string{"app": "shop"}, false, true},
+		{map[string]string{"run": "other"}, true, false},
+		{map[string]string{"run": "third"}, true, true},
+	} {
+		if tc.deployment {
+			_ = c.kube.AppsV1().Deployments(c.ns).Delete(t.Context(), "web", metav1.DeleteOptions{})
+			c.foreign(nil)
+		}
+		_ = c.kube.CoreV1().Services(c.ns).Delete(t.Context(), "web", metav1.DeleteOptions{})
+		_, err := c.kube.CoreV1().Services(c.ns).Create(t.Context(), &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "web"}, Spec: corev1.ServiceSpec{Selector: tc.selector, Ports: []corev1.ServicePort{{Port: 8080}}}}, metav1.CreateOptions{FieldManager: "kubectl-create"})
+		c.must(err)
+		p := c.plan(c.target(adopt), web())
+		if got := strings.Contains(strings.Join(p.Warnings, "\n"), "Service/web sends traffic to other pods"); got != tc.warned {
+			t.Errorf("selector %v: warnings %q", tc.selector, p.Warnings)
+		}
+	}
+}
+
+// TestNotAdoptable checks that nobody is told to adopt a Deployment that cannot be.
+func TestNotAdoptable(t *testing.T) {
+	c := newCluster(t)
+	c.foreign(nil)
+	c.edit(func(d *appsv1.Deployment) {
+		d.Spec.Template.Spec.Containers = append(d.Spec.Template.Spec.Containers, corev1.Container{Name: "sidecar", Image: "sidecar"})
+	})
+	refused := func(want string) {
+		t.Helper()
+		for _, target := range []*Target{c.target(), c.target(adopt)} {
+			if _, err := target.Plan(t.Context(), web()); !errors.Is(err, deployer.ErrNotOwned) || errors.Is(err, deployer.ErrAdoptable) || !strings.Contains(err.Error(), want) {
+				t.Errorf("got %v, want %s", err, want)
+			}
+		}
+	}
+	refused("which of its 2 containers")
+	c.must(c.kube.AppsV1().Deployments(c.ns).Delete(t.Context(), "web", metav1.DeleteOptions{}))
+	labels := map[string]string{"run": "other"}
+	_, err := c.kube.AppsV1().Deployments(c.ns).Create(t.Context(), &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "web"}, Spec: appsv1.DeploymentSpec{
+		Selector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "run", Operator: metav1.LabelSelectorOpExists}}},
+		Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "nginx:1"}}}},
+	}}, metav1.CreateOptions{})
+	c.must(err)
+	refused("matchExpressions")
 }
 
 // The ports of an adopted object that someone else set stay, so a new one must not take the name of any of them.

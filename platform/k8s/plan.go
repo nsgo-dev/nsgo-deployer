@@ -81,6 +81,12 @@ func (t *Target) read(ctx context.Context, app string, needService, adopt bool) 
 		return nil, err
 	}
 	i, err := kube.MainContainer(d.Spec.Template, app)
+	if err == nil && d.Spec.Selector != nil && len(d.Spec.Selector.MatchExpressions) > 0 {
+		err = errors.New("it selects its pods with matchExpressions, which a Service cannot do")
+	}
+	if err != nil && !isOurs(l.deployment, app) {
+		err = fmt.Errorf("%w: %w", err, deployer.ErrNotOwned)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("Deployment/%s: %w", app, err)
 	}
@@ -286,6 +292,12 @@ func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, er
 
 func (t *Target) plan(ctx context.Context, app deployer.App, given []string) (*deployer.Plan, error) {
 	l, err := t.read(ctx, app.Name, app.Port != 0, t.cfg.Adopt)
+	if errors.Is(err, deployer.ErrAdoptable) {
+		// Nobody is told to adopt what cannot be.
+		if _, other := t.read(ctx, app.Name, app.Port != 0, true); other != nil {
+			err = other
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -580,11 +592,6 @@ func document(k kind, name string, spec map[string]any) map[string]any {
 
 // build fills in the Deployment and Service documents and applies the caller's patch.
 func (t *Target) build(w *want, l *live, template map[string]any, port int, patch []byte) error {
-	if l.deployment != nil {
-		if expr, _, _ := unstructured.NestedSlice(l.deployment.Object, "spec", "selector", "matchExpressions"); len(expr) > 0 {
-			return fmt.Errorf("Deployment/%s selects its pods with matchExpressions, which a Service cannot do", w.app)
-		}
-	}
 	spec := map[string]any{"selector": map[string]any{"matchLabels": selector(l, w.app)}, "template": template}
 	if w.replicas != nil {
 		spec["replicas"] = int64(*w.replicas)
@@ -847,6 +854,15 @@ func (l *live) warnings(w *want, after *unstructured.Unstructured) []string {
 	}
 	if w.service != nil && l.service != nil && !isOurs(l.service, w.app) {
 		out = append(out, fmt.Sprintf("Service/%s was not created by this library and will be taken over", w.app))
+		// The Service is written before the Deployment, which is fine only if the pods it has now are the Deployment's.
+		selects, _, _ := unstructured.NestedStringMap(l.service.Object, "spec", "selector")
+		labels, _, _ := unstructured.NestedStringMap(podTemplate(objectOf(l.deployment)), "metadata", "labels")
+		for k, v := range selects {
+			if labels[k] != v {
+				out = append(out, fmt.Sprintf("Service/%s sends traffic to other pods than those of Deployment/%s; it leaves them at once, and answers again when pods of Deployment/%s are ready", w.app, w.app, w.app))
+				break
+			}
+		}
 	}
 	declared := containerOf(podTemplate(w.deployment), l.container)["env"]
 	var foreign []string

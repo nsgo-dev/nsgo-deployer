@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/superfly/fly-go/flaps"
@@ -30,7 +31,7 @@ func (t *Target) look(ctx context.Context, app string) (*snapshot, error) {
 		return s, nil
 	case http.StatusForbidden:
 		// App names are shared by all of Fly, so this is usually someone else's app.
-		return nil, fmt.Errorf("%w: app %s: %w", deployer.ErrNotOwned, app, err)
+		return nil, fmt.Errorf("%w: app %s: %w; app names are shared by all of Fly.io, so choose another one unless this token should reach it", deployer.ErrNotOwned, app, err)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read app %s: %w", app, err)
@@ -86,24 +87,44 @@ func (t *Target) claim(ctx context.Context, s *snapshot, declared []string) (war
 		return nil, nil
 	}
 	lasting := lastingMachines(s.foreign)
+	adopting := func(ms []*machine) string {
+		return "adopting " + names(ms) + "; fly deploy still manages them too unless you remove their fly_process_group metadata"
+	}
 	switch {
 	case len(s.ours) > 0:
-		if len(s.foreign) > 0 {
-			warnings = append(warnings, "left alone, because this library did not create them: "+names(s.foreign))
+		// Machines of a process group we already run in are the rest of an adoption that stopped halfway, or fly deploy made them since. Leaving them alone would keep an old release in service.
+		rest, others := s.alike(lasting)
+		if len(rest) > 0 {
+			if err := adoptable(rest); err != nil {
+				return nil, err
+			}
+			if !t.cfg.Adopt {
+				return nil, fmt.Errorf("%w: app %s also runs %s in the same process group", deployer.ErrAdoptable, s.name, names(rest))
+			}
+			s.ours = append(s.ours, rest...)
+			warnings = append(warnings, adopting(rest))
+		}
+		if len(others) > 0 {
+			warnings = append(warnings, "left alone, because this library did not create them: "+names(others))
 		}
 		return warnings, nil
-	case len(lasting) > 0 && !t.cfg.Adopt:
-		return nil, fmt.Errorf("%w: app %s runs %s", deployer.ErrNotOwned, s.name, names(lasting))
 	case len(lasting) > 0:
+		// What cannot be adopted comes first, so that nobody is told to try.
 		groups := map[string]bool{}
 		for _, m := range lasting {
 			groups[m.meta("fly_process_group")] = true
 		}
 		if len(groups) > 1 {
-			return nil, fmt.Errorf("app %s has several process groups (%s) and cannot be adopted as one app", s.name, strings.Join(sortedKeys(groups), ", "))
+			return nil, fmt.Errorf("%w: app %s has several process groups (%s) and cannot be adopted as one app", deployer.ErrNotOwned, s.name, strings.Join(sortedKeys(groups), ", "))
+		}
+		if err := adoptable(lasting); err != nil {
+			return nil, err
+		}
+		if !t.cfg.Adopt {
+			return nil, fmt.Errorf("%w: app %s runs %s", deployer.ErrAdoptable, s.name, names(lasting))
 		}
 		s.ours = lasting
-		return []string{"adopting " + names(lasting) + "; fly deploy still manages them too unless you remove their fly_process_group metadata"}, nil
+		return []string{adopting(lasting)}, nil
 	}
 	held, err := t.holdings(ctx, s.name)
 	if err != nil {
@@ -118,9 +139,32 @@ func (t *Target) claim(ctx context.Context, s *snapshot, declared []string) (war
 		return []string{"app " + s.name + " already exists and is empty; it will be used"}, nil
 	}
 	if !t.cfg.Adopt {
-		return nil, fmt.Errorf("%w: app %s has no Machine of ours but has %s", deployer.ErrNotOwned, s.name, strings.Join(held, ", "))
+		return nil, fmt.Errorf("%w: app %s has no Machine of ours but has %s", deployer.ErrAdoptable, s.name, strings.Join(held, ", "))
 	}
 	return []string{"adopting app " + s.name + ", which has " + strings.Join(held, ", ")}, nil
+}
+
+// alike splits the Machines of others into those in a process group of ours and the rest, which includes the short-lived ones.
+func (s *snapshot) alike(lasting []*machine) (same, others []*machine) {
+	const key = "fly_process_group"
+	for _, m := range s.foreign {
+		if m.meta(key) != "" && slices.Contains(lasting, m) && slices.ContainsFunc(s.ours, func(o *machine) bool { return o.meta(key) == m.meta(key) }) {
+			same = append(same, m)
+		} else {
+			others = append(others, m)
+		}
+	}
+	return same, others
+}
+
+// adoptable refuses Machines this library cannot deploy to: with containers in the config, Fly runs their images and not the one of the Machine.
+func adoptable(ms []*machine) error {
+	for _, m := range ms {
+		if len(objects(m.Config["containers"])) > 0 {
+			return fmt.Errorf("%w: %s runs several containers and cannot be adopted as one app", deployer.ErrNotOwned, m.resource())
+		}
+	}
+	return nil
 }
 
 // holdings lists the volumes and certificates of an app. This library never creates either.
@@ -173,7 +217,7 @@ func (t *Target) owned(ctx context.Context, app string) (*snapshot, error) {
 	}
 	if others := lastingMachines(s.foreign); len(s.ours) == 0 && len(others) > 0 {
 		if !t.cfg.Adopt {
-			return nil, fmt.Errorf("%w: app %s runs %s", deployer.ErrNotOwned, app, names(others))
+			return nil, fmt.Errorf("%w: app %s runs %s", deployer.ErrAdoptable, app, names(others))
 		}
 		s.ours = others
 	}

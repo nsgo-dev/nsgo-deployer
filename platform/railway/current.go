@@ -146,7 +146,7 @@ func (l *live) owner(adopt bool) (claimed bool, err error) {
 	case l.svc == nil || adopt || l.past.ours(l.app, l.id):
 		return false, nil
 	}
-	return false, fmt.Errorf("railway: %w: service %s", deployer.ErrNotOwned, l.app)
+	return false, fmt.Errorf("railway: %w: service %s", deployer.ErrAdoptable, l.app)
 }
 
 // deployments returns the known deployments, newest first. The schema does not promise an order.

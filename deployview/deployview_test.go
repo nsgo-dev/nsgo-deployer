@@ -666,6 +666,105 @@ func TestStalePlanOffersANewOne(t *testing.T) {
 	}
 }
 
+// TestTakeOver follows an app that something else created. The button only plans, on the target the host opens for it, and nothing after that plan uses this target again.
+func TestTakeOver(t *testing.T) {
+	t.Parallel()
+	refused := fmt.Errorf("Deployment/web: %w", deployer.ErrAdoptable)
+	launch := func(t *testing.T, takeOver func(context.Context) (deployer.Target, error)) (*nsgotest.App, *fake) {
+		f := newFake()
+		f.planErr = refused
+		app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+			m := Bind(cx, f, testApp())
+			m.TakeOver = takeOver
+			return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{Panel{Model: m}}}
+		}, nsgotest.Size(900, 700), nsgotest.Idiom(core.IdiomDesktop))
+		app.WaitFor("id:release-r3", wait)
+		app.Press("id:review-changes")
+		app.WaitFor("text:Could not plan", wait)
+		return app, f
+	}
+
+	t.Run("apply", func(t *testing.T) {
+		t.Parallel()
+		taker := newFake()
+		app, f := launch(t, func(context.Context) (deployer.Target, error) { return taker, nil })
+		app.Press("role:button Take over\u2026")
+		app.WaitFor("id:changes", wait)
+		mustShow(t, app, "Take over web", "the image is a tag and can move", "registry.test/web:v4", "Apply 2 changes")
+		if taker.called("plan") != 1 || taker.called("apply")+f.called("apply") != 0 {
+			t.Errorf("the button called %q", taker.calls)
+		}
+		app.Press("id:apply")
+		app.WaitFor("text:Deployed and healthy", wait)
+		if taker.called("apply") != 1 {
+			t.Errorf("applying called %q", taker.calls)
+		}
+		app.Press("id:leave")
+		f.set(func() { f.planErr = nil })
+		app.Press("id:more")
+		app.Press("id:destroy")
+		app.WaitFor("id:confirm-name", wait)
+		if f.called("destroy web") != 1 || taker.called("destroy web") != 0 {
+			t.Errorf("the destroy called %q and %q", f.calls, taker.calls)
+		}
+	})
+	t.Run("planned again", func(t *testing.T) {
+		t.Parallel()
+		taker := newFake()
+		taker.apply = func(context.Context, func(deployer.Event)) error { return deployer.ErrStale }
+		app, f := launch(t, func(context.Context) (deployer.Target, error) { return taker, nil })
+		app.Press("id:take-over")
+		app.WaitFor("id:apply", wait)
+		app.Press("id:apply")
+		app.WaitFor("role:button Plan again", wait)
+		app.Press("role:button Plan again")
+		app.WaitFor("id:take-over", wait)
+		mustShow(t, app, "Deploy web")
+		if f.called("plan") != 2 || taker.called("plan") != 1 {
+			t.Errorf("planning again called %q and %q", f.calls, taker.calls)
+		}
+	})
+	t.Run("the target cannot be opened", func(t *testing.T) {
+		t.Parallel()
+		app, _ := launch(t, func(context.Context) (deployer.Target, error) { return nil, errors.New("signed out, not " + marker) })
+		app.Press("id:take-over")
+		app.WaitUntil(wait, func() bool { return shows(app, "signed out") })
+		noMarker(t, app)
+		if app.Exists("id:take-over") {
+			t.Error("the button is offered for an error it does not help with")
+		}
+	})
+	for name, tc := range map[string]struct {
+		takeOver func(context.Context) (deployer.Target, error)
+		err      error
+	}{
+		"a host that does not offer it": {nil, refused},
+		"an app that cannot be adopted": {func(context.Context) (deployer.Target, error) { return newFake(), nil }, fmt.Errorf("Deployment/web is managed by Flux: %w", deployer.ErrNotOwned)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app, f := launch(t, tc.takeOver)
+			f.set(func() { f.planErr = tc.err })
+			app.Press("role:button Try again")
+			app.WaitUntil(wait, func() bool { return f.called("plan") == 2 && shows(app, tc.err.Error()) })
+			if app.Exists("id:take-over") {
+				t.Error("the app can be taken over")
+			}
+		})
+	}
+	t.Run("a destroy", func(t *testing.T) {
+		t.Parallel()
+		app, _ := launch(t, func(context.Context) (deployer.Target, error) { return newFake(), nil })
+		app.Press("id:leave")
+		app.Press("id:more")
+		app.Press("id:destroy")
+		app.WaitFor("text:Could not plan", wait)
+		if app.Exists("id:take-over") {
+			t.Error("a destroy offers to take the app over")
+		}
+	})
+}
+
 func TestFailures(t *testing.T) {
 	t.Parallel()
 	t.Run("plan", func(t *testing.T) {

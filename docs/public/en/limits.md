@@ -29,7 +29,7 @@ order: 7
 
 ## What it refuses to touch
 
-- **An app it did not create.** It has no command to take one over; only the [Go library](library.md#settings-only-go-has) can. A target for Argo CD is the exception: it only changes apps that are there already.
+- **An app it did not create,** unless you [take it over](command-line.md#take-over-an-app). A target for Argo CD is the exception: it only changes apps that are there already.
 - **An app that Argo CD or Flux manages,** with a Kubernetes target. They would revert the change. For Argo CD there is [a target of its own](argo-cd.md).
 - **A Railway environment with staged changes.** Deploy or discard them in the dashboard first.
 - **A Fly.io app with volumes or certificates, or a Railway service with a volume,** when you remove it.

@@ -195,7 +195,7 @@ func (h *host) read(ctx context.Context, app string) (*live, error) {
 		owner, ours := c.Labels[labelApp]
 		if name == proxyName {
 			if c.Labels[labelManaged] == "" {
-				return nil, fmt.Errorf("%w: container %s", deployer.ErrNotOwned, name)
+				return nil, fmt.Errorf("%w: container %s; remove or rename it, because this library needs the name", deployer.ErrNotOwned, name)
 			}
 			l.proxy, l.proxyImage = proxyStopped, c.Labels[labelManaged]
 			if c.State == container.StateRunning {
@@ -221,7 +221,7 @@ func (h *host) read(ctx context.Context, app string) (*live, error) {
 		case ours:
 		case name == app:
 		case m != nil && m[1] == app:
-			return nil, fmt.Errorf("%w: container %s", deployer.ErrNotOwned, name)
+			return nil, fmt.Errorf("%w: container %s; remove or rename it, because this library needs the name", deployer.ErrNotOwned, name)
 		default:
 			l.imagesInUse[c.ImageID] = true
 			continue
@@ -250,7 +250,7 @@ func (h *host) read(ctx context.Context, app string) (*live, error) {
 	case err != nil:
 		return nil, err
 	case nw.Network.Labels[labelManaged] == "":
-		return nil, fmt.Errorf("%w: network %s", deployer.ErrNotOwned, networkName)
+		return nil, fmt.Errorf("%w: network %s; remove it, because this library needs the name", deployer.ErrNotOwned, networkName)
 	default:
 		l.network = true
 	}
