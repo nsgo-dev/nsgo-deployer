@@ -1,6 +1,6 @@
 name: Release
 
-# Builds the app and the command line tool for every system. A pushed tag publishes them; a run started by hand signs them too but publishes nothing; a pull request that touches the packaging, the command line tool or a dependency only builds.
+# Builds the app and the command line tool for every system. A pushed tag publishes them; a run started by hand signs them and the update manifest too but publishes nothing; a pull request that touches the packaging, the command line tool or a dependency only builds.
 on:
   push:
     tags:
@@ -26,6 +26,8 @@ permissions:
 env:
   GOFLAGS: -trimpath
   SIGN: ${{ github.event_name != 'pull_request' }}
+  # Whether there is a key, never the key: only the step that signs with it gets that.
+  UPDATES_KEY_SET: ${{ secrets.NSGO_UPDATES_KEY != '' }}
   SIGNING_IDENTITY: "Developer ID Application: YLDM Co., Ltd. (LXCL4Z68GU)"
 
 jobs:
@@ -113,7 +115,8 @@ jobs:
               rm "$RUNNER_TEMP/notarize.zip"
             fi
             cp LICENSE README.md "$stage/"
-            tar -C "$stage" -czf "$RUNNER_TEMP/out/nsgo-deploy_darwin_$arch.tar.gz" nsgo-deploy LICENSE README.md
+            go tool nsgo licenses -target "macos_${arch/amd64/x64}" -o "$stage/THIRD-PARTY-NOTICES.txt" ./cmd/nsgo-deploy
+            tar -C "$stage" -czf "$RUNNER_TEMP/out/nsgo-deploy_darwin_$arch.tar.gz" nsgo-deploy LICENSE README.md THIRD-PARTY-NOTICES.txt
           done
           "$RUNNER_TEMP/cli-arm64/nsgo-deploy" version | grep -F "v$VERSION"
       - name: Upload
@@ -121,6 +124,12 @@ jobs:
         with:
           name: release-macos
           path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+      - name: Upload the update manifest of these systems
+        uses: actions/upload-artifact@v4
+        with:
+          name: updates-macos
+          path: ${{ runner.temp }}/packages/releases/nsgo-update.yaml
           if-no-files-found: error
       - name: Remove the certificate and the notary key
         if: always() && env.SIGN == 'true'
@@ -159,10 +168,11 @@ jobs:
               stage="$RUNNER_TEMP/cli-$os-$arch"
               GOOS=$os GOARCH=$arch go build -ldflags "-s -w -X main.version=v$VERSION" -o "$stage/nsgo-deploy$ext" ./cmd/nsgo-deploy
               cp LICENSE README.md "$stage/"
+              go tool nsgo licenses -target "${os}_${arch/amd64/x64}" -o "$stage/THIRD-PARTY-NOTICES.txt" ./cmd/nsgo-deploy
               if [ $os = windows ]; then
                 (cd "$stage" && zip -q "$RUNNER_TEMP/out/nsgo-deploy_${os}_$arch.zip" ./*)
               else
-                tar -C "$stage" -czf "$RUNNER_TEMP/out/nsgo-deploy_${os}_$arch.tar.gz" nsgo-deploy LICENSE README.md
+                tar -C "$stage" -czf "$RUNNER_TEMP/out/nsgo-deploy_${os}_$arch.tar.gz" nsgo-deploy LICENSE README.md THIRD-PARTY-NOTICES.txt
               fi
             done
           done
@@ -173,10 +183,58 @@ jobs:
           name: release-linux-windows
           path: ${{ runner.temp }}/out/*
           if-no-files-found: error
+      - name: Upload the update manifest of these systems
+        uses: actions/upload-artifact@v4
+        with:
+          name: updates-linux-windows
+          path: ${{ runner.temp }}/packages/releases/nsgo-update.yaml
+          if-no-files-found: error
+
+  # A job of its own, so that the key and the right to publish never meet in one, and so that a run started by hand tries it too.
+  updates:
+    name: Update manifest
+    needs: [macos, linux-windows]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Read the version
+        run: .github/scripts/version.sh >> "$GITHUB_ENV"
+      - name: Download the packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: ${{ runner.temp }}/packages/releases
+          merge-multiple: true
+      - name: Download the manifests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: updates-*
+          path: ${{ runner.temp }}/manifests
+      - name: Merge, sign and check the manifest
+        env:
+          NSGO_UPDATES_KEY: ${{ secrets.NSGO_UPDATES_KEY }}
+        run: .github/scripts/updates.sh "$RUNNER_TEMP/packages" "$RUNNER_TEMP"/manifests/*/nsgo-update.yaml
+      - name: Upload
+        if: env.UPDATES_KEY_SET == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-updates
+          path: ${{ runner.temp }}/packages/releases/nsgo-update.yaml
+          if-no-files-found: error
 
   publish:
     name: Publish
-    needs: [macos, linux-windows]
+    needs: [macos, linux-windows, updates]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -188,6 +246,7 @@ jobs:
       - name: Download
         uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: assets
           merge-multiple: true
       - name: Write the checksums
@@ -200,4 +259,8 @@ jobs:
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes assets/*
+        run: |
+          # Installed copies update to the latest release, which GitHub never makes a prerelease such as v1.0.0-rc.1.
+          prerelease=()
+          if [[ $GITHUB_REF_NAME == *-* ]]; then prerelease=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes "${prerelease[@]}" assets/*

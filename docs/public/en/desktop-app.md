@@ -52,6 +52,19 @@ To deploy another image, change it in the project file; the app has no field for
 
 Both show a plan first.
 
+## Updates
+
+An app installed from a release after 0.1.0 looks for a newer one once a day and offers it. Choose **Update** to download and install it. The app then starts again; if a deploy is running, it asks first, as it does before you quit. A copy it may not replace, such as one in a folder you cannot write to, opens the release's page instead. **Later** changes nothing, and the next daily check offers it again.
+
+Both items are in the **NSGo Deployer** menu. On Windows and Linux, press Alt or F10 to open the menus:
+
+- **Check for Updates…** looks now.
+- **Check for Updates Automatically** has a check mark. Remove it to stop the daily check; the app then contacts GitHub about updates only when you choose the item above.
+
+A check downloads one public file, `nsgo-update.yaml` of the latest [release](https://github.com/nsgo-dev/nsgo-deployer/releases). The app sends nothing about you, your projects or your targets. As with any download, GitHub sees your IP address and what the system adds to a request, which on macOS includes the app's version. The app installs only a package that this file lists, and only if the file is signed with the project's key.
+
+A copy you built with `go run` never updates itself. A package you built with `go tool nsgo build` does, and an update replaces it with the project's release; add `-channel none` to build one that never looks. One that another package manager installed, such as from the AUR, is left to that.
+
 ## Try it without an account
 
 ```sh

@@ -3,6 +3,7 @@ package main
 import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/desktop"
+	"github.com/nsgo-dev/nsgo/updater"
 
 	"github.com/nsgo-dev/nsgo-deployer/apps/deployer/locales"
 )
@@ -19,9 +20,15 @@ const (
 func (a *app) menu() []desktop.MenuItem {
 	m := locales.For(a.cx)
 	p, _ := a.current()
+	updates := updater.Status(a.cx)
+	// A development build and a copy that a package manager updates have no schedule to switch off.
+	scheduled := updates.Capability.Managed == updater.ManagedSelf || updates.Capability.Managed == updater.ManagedPage
 	return []desktop.MenuItem{
 		{Label: "NSGo Deployer", Items: []desktop.MenuItem{
 			{Role: desktop.MenuAbout}, {Separator: true},
+			{Label: m.CheckForUpdates(), OnSelect: func() { updater.Check(a.cx) }},
+			{Label: m.CheckAutomatically(), Checkable: true, Checked: updates.AutomaticChecks, Disabled: !scheduled, OnSelect: func() { updater.SetAutomaticChecks(a.cx, !updates.AutomaticChecks) }},
+			{Separator: true},
 			{Role: desktop.MenuHide}, {Role: desktop.MenuHideOthers}, {Role: desktop.MenuShowAll}, {Separator: true},
 			{Role: desktop.MenuQuit},
 		}},

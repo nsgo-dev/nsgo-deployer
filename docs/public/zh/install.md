@@ -47,4 +47,6 @@ go tool nsgo build
 
 Windows 安装程序不会有签名，SmartScreen 会弹出警告。
 
+桌面应用会[自己更新](desktop-app.md#更新)，只有 0.1.0 需要手动替换一次。命令行工具不会，请下载新的压缩包。压缩包里的 `THIRD-PARTY-NOTICES.txt` 是工具所含各模块的许可证。
+
 接下来看[快速开始](getting-started.md)。
