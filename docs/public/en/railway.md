@@ -13,6 +13,8 @@ targets:
 
 The project and the environment must exist. The app becomes one service with the app's name, in that environment only.
 
+Staging and production can share the name if they are two environments. For a second target in the same environment, give it a [`name`](project-file.md#a-name-for-a-target) of its own. Changing the name of a target that is deployed already makes a second service, and the old one keeps running.
+
 ## Sign in
 
 `nsgo-deploy` tries these in order:

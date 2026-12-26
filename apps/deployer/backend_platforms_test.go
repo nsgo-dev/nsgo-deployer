@@ -94,6 +94,30 @@ targets:
 	}
 }
 
+// TestAppsWithNamesOfTheirOwn keeps two targets on one cluster, of which one names its app.
+func TestAppsWithNamesOfTheirOwn(t *testing.T) {
+	t.Parallel()
+	kubeconfig := filepath.Join(t.TempDir(), "config")
+	useContext(t, kubeconfig, "staging", "{token: hidden}")
+	file := written(t, "app: {name: web, image: ghcr.io/acme/web:v1}\ntargets:\n  production: {k8s: {}}\n  staging: {name: web-staging, k8s: {}}\n")
+	targets, err := loadTargets(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"web", "web-staging"} {
+		if targets[i].App != want {
+			t.Errorf("%s is listed as %q", targets[i].Name, targets[i].App)
+		}
+		if _, app, err := openTarget(t.Context(), file, targets[i].Name, connection{Destination: toStaging, Kubeconfig: kubeconfig}); err != nil || app.Name != want {
+			t.Errorf("%s opens %q, %v", targets[i].Name, app.Name, err)
+		}
+	}
+	rewrite(t, file, "name: web-staging, ", "")
+	if _, err := loadTargets(file); err == nil || !strings.Contains(err.Error(), "targets production and staging are the same app") {
+		t.Errorf("one app twice: %v", err)
+	}
+}
+
 // sshPassword is a server that takes any password and records it, and whose key a test can compare. It runs no Docker.
 func sshPassword(t *testing.T, passwords chan<- string) (host string, port int, key string) {
 	t.Helper()

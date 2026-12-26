@@ -34,7 +34,7 @@ An unknown key is an error, so a typo cannot drop a setting silently.
 
 | Key | Meaning |
 | --- | --- |
-| `name` | Required. 1 to 40 lowercase letters, digits and hyphens, starting with a letter and not ending with a hyphen |
+| `name` | Required, unless every target has [its own](#a-name-for-a-target). 1 to 40 lowercase letters, digits and hyphens, starting with a letter and not ending with a hyphen |
 | `image` | Required. The container image; a digest is best, because a tag can move |
 | `port` | The port the app listens on, also given to it as `PORT`. Leave it out for a worker |
 | `healthPath` | An HTTP path that must answer with success before a release counts as [healthy](#health). Needs `port` |
@@ -57,6 +57,35 @@ A map from a name of your choice to one platform and its settings:
 | `dockerhost` | [Docker server](docker-server.md#settings) |
 
 A target may also have `env`, which is added to the app's and wins over it, and `replicas`, which replaces the app's. Under an `argocd` target both are an error.
+
+### A name for a target
+
+`name` in a target takes the place of the app's name there, by the same rules. Give one to staging if it goes to the same place as production:
+
+```yaml
+app:
+  name: web
+targets:
+  production:
+    fly: {org: acme, region: nrt}
+  staging:
+    name: web-staging
+    fly: {org: acme, region: nrt}
+```
+
+Without it both targets would be one app, and a deploy to staging would replace production. A file with two targets for one app is therefore refused:
+
+| Platform | Two targets are the same app if they have the same |
+| --- | --- |
+| Kubernetes | Name, `context` and `namespace` |
+| Argo CD | `context`, `applicationNamespace`, Application and Deployment. The last two go by the name if `application` or `deployment` is left out |
+| Fly.io | Name, in any organization or region |
+| Railway | Name, `project` and `environment` |
+| Docker server | Name, `host` and SSH `port` |
+
+Only what the file says is compared, so the same place written in two ways is not noticed: a context or namespace left out and the current one by its name, two contexts for one cluster, a Railway environment by its name and by its ID, or a server by its name and by its address. Nor is it noticed that an Argo CD Application has only one Deployment, which a target without `deployment` then changes, whatever its name.
+
+**A new name for a target that is deployed already makes a second app, and the old one keeps running.** The same goes for the app's own `name`. Run `nsgo-deploy destroy` for the target before you change the name, or remove the old app on the platform afterwards. With Argo CD nothing new is made: the name only says which Application and Deployment to look for, where `application` and `deployment` do not.
 
 ## Variables
 

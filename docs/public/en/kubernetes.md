@@ -13,6 +13,8 @@ targets:
 
 The namespace must exist. The app becomes a Deployment with the app's name, a Service of the same name if it has a `port`, and a Secret if it has `secrets`.
 
+For a second target in the same namespace, give it a [`name`](project-file.md#a-name-for-a-target) of its own. Changing the name of a target that is deployed already makes a second Deployment, and the old one keeps running.
+
 ## Sign in
 
 `nsgo-deploy` uses the files in `KUBECONFIG`, or the default kubeconfig when that is not set. With neither, it uses the cluster it runs in, for a target without `context`.

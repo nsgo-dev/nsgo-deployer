@@ -44,7 +44,7 @@ func loadTargets(file string) ([]target, error) {
 	var out []target
 	for _, name := range f.TargetNames() {
 		t := f.Targets[name]
-		out = append(out, target{Name: name, Platform: platformTitle(t), App: f.App.Name, Destination: t.Destination(nil), Needs: needs(f, t)})
+		out = append(out, target{Name: name, Platform: platformTitle(t), App: cmp.Or(t.Name, f.App.Name), Destination: t.Destination(nil), Needs: needs(f, t)})
 	}
 	return out, nil
 }

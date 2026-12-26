@@ -71,6 +71,8 @@ ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub   # on the server
 
 Give each app its own domains. An app without any answers every name that no other app has, over plain HTTP, and only one app can do that. All apps share a Docker network, so they can reach each other.
 
+For a second target on the same server, give it a [`name`](project-file.md#a-name-for-a-target) of its own. Changing the name of a target that is deployed already makes a second app, and the old one keeps running. It also keeps its domains, so a deploy under the new name with the same ones is refused until the old app is gone.
+
 ## Roll back
 
 A rollback brings back the image, variables, port and health path of one of up to five earlier releases. Domains and limits come from today's file, and secrets keep today's values.

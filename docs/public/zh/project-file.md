@@ -34,7 +34,7 @@ targets:
 
 | 键 | 含义 |
 | --- | --- |
-| `name` | 必填。1 到 40 个小写字母、数字和连字符，以字母开头，不能以连字符结尾 |
+| `name` | 必填，除非每个目标都有[自己的名字](#给目标单独的名字)。1 到 40 个小写字母、数字和连字符，以字母开头，不能以连字符结尾 |
 | `image` | 必填。容器镜像；最好写摘要（digest），因为标签指向的镜像会变 |
 | `port` | 应用监听的端口，也会通过 `PORT` 传给应用。后台任务不用写 |
 | `healthPath` | 一个 HTTP 路径，它返回成功后，版本才算[健康](#健康检查)。需要 `port` |
@@ -57,6 +57,35 @@ targets:
 | `dockerhost` | [Docker 服务器](docker-server.md#设置) |
 
 目标里还可以写 `env`，它会并入应用的变量，同名时以目标的为准；也可以写 `replicas`，它会取代应用的副本数。在 `argocd` 目标下写这两项会报错。
+
+### 给目标单独的名字
+
+目标里的 `name` 会在那里取代应用的名字，规则相同。如果 staging 和 production 部署到同一个地方，就给 staging 一个：
+
+```yaml
+app:
+  name: web
+targets:
+  production:
+    fly: {org: acme, region: nrt}
+  staging:
+    name: web-staging
+    fly: {org: acme, region: nrt}
+```
+
+不写的话，两个目标就是同一个应用，部署 staging 会替换掉 production。所以，有两个目标指向同一个应用的文件会被拒绝：
+
+| 平台 | 以下各项都相同时，两个目标是同一个应用 |
+| --- | --- |
+| Kubernetes | 名字、`context` 和 `namespace` |
+| Argo CD | `context`、`applicationNamespace`、Application 和 Deployment；没写 `application` 或 `deployment` 时，它们就是目标使用的名字 |
+| Fly.io | 名字，不论组织和区域 |
+| Railway | 名字、`project` 和 `environment` |
+| Docker 服务器 | 名字、`host` 和 SSH `port` |
+
+比较的只是文件里写的内容，所以同一个地方的两种写法不会被发现：不写上下文或命名空间和写出当前那个的名字、指向同一个集群的两个上下文、Railway 环境的名字和 ID，或者服务器的名字和地址。如果一个 Argo CD Application 只有一个 Deployment，没写 `deployment` 的目标不论名字都会修改它，这也不会被发现。
+
+**给已经部署过的目标换名字，会产生第二个应用，旧的会继续运行**。修改应用自己的 `name` 也一样。请在改名之前对这个目标运行 `nsgo-deploy destroy`，或者之后在平台上删除旧应用。Argo CD 不会产生新的应用：在 `application` 和 `deployment` 没有写明时，名字只用来找到对应的 Application 和 Deployment。
 
 ## 变量
 
