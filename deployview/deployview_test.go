@@ -913,7 +913,9 @@ func TestEmptyPlanNotRunningYet(t *testing.T) {
 		t.Parallel()
 		f := newFake()
 		f.changes, f.status.Image, f.waits = nil, "registry.test/web:v3", true
-		app := startWith(t, f, deployer.App{Name: "web"})
+		target := testApp()
+		target.Image = ""
+		app := startWith(t, f, target)
 		app.WaitFor("id:image", wait)
 		app.Press("id:review-changes")
 		app.WaitFor("text:"+caution, wait)
