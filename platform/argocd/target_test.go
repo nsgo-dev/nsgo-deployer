@@ -29,6 +29,7 @@ func TestNew(t *testing.T) {
 	for want, cfg := range map[string]Config{
 		"Argo CD application of the app in namespace argocd, Kubernetes at https://k8s.example.com, repository git.example.com/acme/deploy": {Repository: deployAddress},
 		"Argo CD application gitops/shop, Kubernetes at https://k8s.example.com":                                                            {Application: "shop", ApplicationNamespace: "gitops"},
+		"Argo CD application argocd/shop, Deployment worker, Kubernetes at https://k8s.example.com":                                         {Application: "shop", Deployment: "worker"},
 	} {
 		cfg.REST = conn
 		target, err := New(cfg)

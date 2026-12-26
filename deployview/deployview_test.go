@@ -174,8 +174,13 @@ const wait = 5 * time.Second
 // start shows f and, when the test ends, looks for the secret in what is on screen then.
 func start(t *testing.T, f *fake, opts ...nsgotest.Option) *nsgotest.App {
 	t.Helper()
+	return startWith(t, f, testApp(), opts...)
+}
+
+func startWith(t *testing.T, f *fake, deployed deployer.App, opts ...nsgotest.Option) *nsgotest.App {
+	t.Helper()
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
-		return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{Panel{Model: Bind(cx, f, testApp())}}}
+		return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{Panel{Model: Bind(cx, f, deployed)}}}
 	}, append([]nsgotest.Option{nsgotest.Size(900, 700), nsgotest.Idiom(core.IdiomDesktop)}, opts...)...)
 	app.WaitUntil(wait, func() bool { return f.called("status") > 0 && f.called("releases") > 0 })
 	app.WaitFor("id:release-r3", wait)
@@ -903,6 +908,20 @@ func TestEmptyPlanNotRunningYet(t *testing.T) {
 		app.WaitFor("role:button Wait until healthy", wait)
 		app.Press("role:button Wait until healthy")
 		app.WaitFor("text:Deployed and healthy", wait)
+	})
+	t.Run("image of the target", func(t *testing.T) {
+		t.Parallel()
+		f := newFake()
+		f.changes, f.status.Image, f.waits = nil, "registry.test/web:v3", true
+		app := startWith(t, f, deployer.App{Name: "web"})
+		app.WaitFor("id:image", wait)
+		app.Press("id:review-changes")
+		app.WaitFor("text:"+caution, wait)
+		app.Advance(pollStill + time.Second)
+		app.WaitFor("text:"+caution, wait)
+		f.set(func() { f.status.Image = "registry.test/web:v4" })
+		app.Advance(pollStill + time.Second)
+		app.WaitFor("text:"+good, wait)
 	})
 	t.Run("rollback", func(t *testing.T) {
 		t.Parallel()

@@ -2,6 +2,7 @@
 package deployview
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -261,6 +262,7 @@ type review struct {
 	// made and err are set before the phase that shows them.
 	made   *deployer.Plan
 	err    error
+	seen   string // the image that ran when made was first shown, if the host does not say which image it deploys
 	adopt  bool // the plan takes over an app that something else created
 	done   *core.Signal[[]bool]
 	events *core.Signal[[]deployer.Event]
@@ -309,7 +311,7 @@ func (r *review) adoptable() bool {
 }
 
 func (r *review) ask(adopt bool) {
-	r.made, r.err, r.adopt = nil, nil, adopt
+	r.made, r.err, r.seen, r.adopt = nil, nil, "", adopt
 	r.typed.Set("")
 	r.unknown.Set(false)
 	r.done.Set(nil)
@@ -424,7 +426,15 @@ func (r *review) notRunning() bool {
 		return false
 	}
 	s, _ := r.m.status.Get()
-	return r.made.NotRunning && s.Image != "" && !sameImage(s.Image, want)
+	if !r.made.NotRunning || s.Image == "" {
+		return false
+	}
+	if want == "" {
+		// The host leaves the image to its target, so any other one than now is the one that arrives.
+		r.seen = cmp.Or(r.seen, s.Image)
+		return sameImage(s.Image, r.seen)
+	}
+	return !sameImage(s.Image, want)
 }
 
 // sameImage reports whether a and b name one image, as acme/web:1 and docker.io/acme/web:1 do.
