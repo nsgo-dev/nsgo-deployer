@@ -100,6 +100,8 @@ Exit code 3 says that the change is made and [waits for something](#when-a-deplo
 
 Of the app, only `name` and `image` are used. A plan warns about `env`, `secrets`, `port`, `healthPath` and `replicas`: change those in the manifests.
 
+Two targets for the same Deployment of one Application are refused. If one Application runs several, say `deployment` in each target. Staging and production in one cluster are two Applications, so say `application` in each target.
+
 ## Pull requests
 
 With `pullRequest: true`, `apply` pushes a branch of its own and opens a pull request for it. It ends with `Not deployed yet:` and exit code 3. After the merge, run the same command again: it changes nothing and waits for the rollout.

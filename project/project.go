@@ -4,6 +4,7 @@ package project
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -42,6 +43,8 @@ type App struct {
 
 // Target is one place to deploy to. Exactly one platform is set.
 type Target struct {
+	Name string `json:"name,omitempty"` // replaces the app's name
+
 	K8s        *k8s.Config        `json:"k8s,omitempty"`
 	Fly        *fly.Config        `json:"fly,omitempty"`
 	Railway    *railway.Config    `json:"railway,omitempty"`
@@ -119,6 +122,9 @@ func Parse(b []byte) (*File, error) {
 	if err := envIsText(b); err != nil {
 		return nil, err
 	}
+	if err := namesAreGiven(b); err != nil {
+		return nil, err
+	}
 	var f File
 	if err := yaml.UnmarshalStrict(b, &f); err != nil {
 		return nil, err
@@ -164,6 +170,25 @@ func envIsText(b []byte) error {
 	return errors.Join(errs...)
 }
 
+// namesAreGiven refuses a target whose name is written but empty, as a template leaves it when its variable is not set. Read as no name at all, the target would act on the app that has the file's own name.
+func namesAreGiven(b []byte) error {
+	var file struct {
+		Targets map[string]struct {
+			Name json.RawMessage `json:"name"`
+		} `json:"targets"`
+	}
+	if err := yaml.Unmarshal(b, &file); err != nil {
+		return err
+	}
+	var errs []error
+	for _, target := range slices.Sorted(maps.Keys(file.Targets)) {
+		if name := string(file.Targets[target].Name); name == "null" || name == `""` {
+			errs = append(errs, fmt.Errorf("target %s: name is empty: leave it out to use the app's name", target))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // Marshal writes the file as YAML.
 func (f *File) Marshal() ([]byte, error) {
 	if err := f.validate(); err != nil {
@@ -195,7 +220,55 @@ func (f *File) validate() error {
 			errs = append(errs, fmt.Errorf("target %s: %w", name, err))
 		}
 	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return f.checkDistinct()
+}
+
+// checkDistinct refuses two targets that are one app. No platform can tell: a deploy to the second finds an app this library made and changes it, so staging would take the place of production.
+//
+// Only what the file proves counts. Whether a context left out is the one another target names, an environment's name belongs to another target's ID, or an Application has only one Deployment, which it then uses for every name, takes a kubeconfig or a server to know.
+func (f *File) checkDistinct() error {
+	var errs []error
+	names := f.TargetNames()
+	for i, name := range names {
+		t := f.Targets[name]
+		app := t.identity(f.App.Name)
+		for _, other := range names[:i] {
+			o := f.Targets[other]
+			if app != o.identity(f.App.Name) {
+				continue
+			}
+			fix := `give one of them a name of its own with "name:"`
+			if t.ArgoCD != nil {
+				// One Application can run several Deployments, and a target that does not say which means the one with its name.
+				if cmp.Or(t.ArgoCD.Deployment, t.Name, f.App.Name) != cmp.Or(o.ArgoCD.Deployment, o.Name, f.App.Name) {
+					continue
+				}
+				fix = `name another Application for one of them with "application:", or if this one runs several Deployments, give each target its own with "deployment:"`
+			}
+			errs = append(errs, fmt.Errorf("targets %s and %s are the same app, %s: %s", other, name, app, fix))
+			break
+		}
+	}
 	return errors.Join(errs...)
+}
+
+// identity says in words which app t deploys, where app is the name in the file. Two targets with the same words are one app, except that an Argo CD Application may run several.
+func (t Target) identity(app string) string {
+	app = cmp.Or(t.Name, app)
+	switch {
+	case t.Fly != nil:
+		return app + " on Fly.io, whose app names all organizations share"
+	case t.DockerHost != nil:
+		return app + " in Docker on " + net.JoinHostPort(strings.ToLower(t.DockerHost.Host), strconv.Itoa(cmp.Or(t.DockerHost.Port, 22)))
+	case t.ArgoCD != nil:
+		cfg := *t.ArgoCD
+		cfg.Application = cmp.Or(cfg.ApplicationNamespace, "argocd") + "/" + cmp.Or(cfg.Application, app)
+		return Target{ArgoCD: &cfg}.Destination(nil)
+	}
+	return app + " in " + t.Destination(nil)
 }
 
 func (t Target) checkArgoCD() error {
@@ -221,11 +294,12 @@ func (f *File) Open(name string, creds Credentials) (deployer.Target, deployer.A
 	if !ok {
 		return nil, deployer.App{}, fmt.Errorf("no target %q; there is %v", name, f.TargetNames())
 	}
-	target, err := t.open(creds, f.App.App)
+	app := f.app(t, creds)
+	target, err := t.open(creds, app)
 	if err != nil {
 		return nil, deployer.App{}, fmt.Errorf("target %s: %w", name, err)
 	}
-	return target, f.app(t, creds), nil
+	return target, app, nil
 }
 
 // Destination says in words where opened, which Open returned for this target, deploys to. It is for a person to check before confirming a plan. A target on Kubernetes or Argo CD answers for itself, because the file may leave the cluster to whatever context is current. With a nil opened the text says only what the file says, which is not enough to confirm a plan for these two.
@@ -253,7 +327,7 @@ func (t Target) Destination(opened deployer.Target) string {
 	case t.DockerHost != nil:
 		return fmt.Sprintf("Docker on %s@%s", t.DockerHost.User, net.JoinHostPort(t.DockerHost.Host, strconv.Itoa(cmp.Or(t.DockerHost.Port, 22))))
 	case t.ArgoCD != nil:
-		application := cmp.Or(t.ArgoCD.Application, "with the name of the app")
+		application := cmp.Or(t.ArgoCD.Application, t.Name, "with the name of the app")
 		return "Argo CD application " + application + ", " + cluster(t.ArgoCD.Context)
 	}
 	return ""
@@ -358,6 +432,7 @@ func (t Target) open(creds Credentials, app deployer.App) (deployer.Target, erro
 
 func (f *File) app(t Target, creds Credentials) deployer.App {
 	app := f.App.App
+	app.Name = cmp.Or(t.Name, app.Name)
 	app.Env = maps.Clone(app.Env)
 	if len(t.Env) > 0 && app.Env == nil {
 		app.Env = map[string]string{}

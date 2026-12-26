@@ -336,6 +336,30 @@ func TestImageFlagDoesNotMoveThePassword(t *testing.T) {
 	}
 }
 
+// TestNameOfATarget checks that a command acts on the app the target names, and not on the one that others in the file deploy.
+func TestNameOfATarget(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nsgo-deployer.yaml")
+	if err := os.WriteFile(path, []byte("app: {name: web, image: ghcr.io/acme/web:1}\ntargets: {production: {fly: {org: acme, region: nrt}}, staging: {name: web-staging, fly: {org: acme, region: nrt}}}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FLY_API_TOKEN", "token")
+	var asked []string
+	transport := http.DefaultTransport
+	http.DefaultTransport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		asked = append(asked, r.URL.Path)
+		return nil, errors.New("no network")
+	})
+	t.Cleanup(func() { http.DefaultTransport = transport })
+	for target, app := range map[string]string{"production": "/apps/web", "staging": "/apps/web-staging"} {
+		asked = nil
+		var out strings.Builder
+		c := command{in: strings.NewReader(""), out: &out, err: &out, load: func(file string) (targets, error) { return load(file) }}
+		if err := c.run(t.Context(), []string{"plan", target, "-f", path}); err == nil || len(asked) == 0 || !strings.HasSuffix(asked[0], app) {
+			t.Errorf("%s asked for %q, %v", target, asked, err)
+		}
+	}
+}
+
 // TestInterruptAtTheQuestion leaves the input open, as a terminal is when the user presses Ctrl-C.
 func TestInterruptAtTheQuestion(t *testing.T) {
 	in, typed := io.Pipe()

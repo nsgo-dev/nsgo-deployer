@@ -100,6 +100,8 @@ nsgo-deploy apply production -yes -image "ghcr.io/acme/web@$DIGEST"
 
 应用的设置里只用到 `name` 和 `image`。写了 `env`、`secrets`、`port`、`healthPath` 或 `replicas` 时，计划会给出警告：这些请在清单里修改。
 
+两个目标指向同一个 Application 的同一个 Deployment 时会被拒绝。如果一个 Application 有多个 Deployment，请在每个目标里写上 `deployment`。同一个集群里的 staging 和 production 是两个 Application，请在每个目标里写上 `application`。
+
 ## 拉取请求
 
 设置 `pullRequest: true` 后，`apply` 会推送一个单独的分支，并为它打开拉取请求，然后以 `Not deployed yet:` 和退出码 3 结束。合并之后再运行同样的命令：它不再修改什么，只等待发布完成。

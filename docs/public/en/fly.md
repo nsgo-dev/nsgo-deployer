@@ -14,6 +14,19 @@ targets:
 
 The first deploy creates the Fly.io app. App names are shared by all of Fly.io, so one that somebody else has is refused. Each replica is a Machine, named `web-1`, `web-2` and so on.
 
+Staging and production therefore need two names, even in two organizations. Give one of the targets a [`name`](project-file.md#a-name-for-a-target):
+
+```yaml
+targets:
+  production:
+    fly: {org: acme, region: nrt, public: true}
+  staging:
+    name: web-staging
+    fly: {org: acme, region: nrt, public: true}
+```
+
+Changing the name of a target that is deployed already makes a second Fly.io app at another address. The old one keeps running, and costing money, until you destroy it.
+
 ## Sign in
 
 `nsgo-deploy` tries these in order:

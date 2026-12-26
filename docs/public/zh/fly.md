@@ -14,6 +14,19 @@ targets:
 
 首次部署会创建 Fly.io 应用。应用名是 Fly.io 所有用户共用的，别人已经占用的名字会被拒绝。每个副本是一台 Machine，依次叫 `web-1`、`web-2`。
 
+因此 staging 和 production 要用两个名字，在两个组织里也一样。请给其中一个目标写上 [`name`](project-file.md#给目标单独的名字)：
+
+```yaml
+targets:
+  production:
+    fly: {org: acme, region: nrt, public: true}
+  staging:
+    name: web-staging
+    fly: {org: acme, region: nrt, public: true}
+```
+
+给已经部署过的目标换名字，会产生第二个 Fly.io 应用，地址也不同。旧的会继续运行并产生费用，直到你删除它。
+
 ## 登录
 
 `nsgo-deploy` 按顺序尝试：

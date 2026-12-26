@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/nsgo-dev/nsgo-deployer"
+	"github.com/nsgo-dev/nsgo-deployer/platform/k8s"
 )
 
 const sample = `
@@ -193,6 +194,88 @@ contexts: [{name: staging, context: {cluster: s, user: u, namespace: shop}}, {na
 	}
 }
 
+func TestTargetName(t *testing.T) {
+	f, err := Parse([]byte(`
+app: {name: web, image: ghcr.io/acme/web:v1}
+targets:
+  production: {fly: {org: acme, region: nrt}}
+  staging: {name: web-staging, fly: {org: acme, region: nrt}}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := f.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f, err = Parse(b); err != nil {
+		t.Fatal(err)
+	}
+	for target, want := range map[string]string{"staging": "web-staging", "production": "web"} {
+		if _, app, err := f.Open(target, Credentials{FlyToken: deployer.NewSecret("token")}); err != nil || app.Name != want {
+			t.Errorf("%s deploys %q, %v", target, app.Name, err)
+		}
+	}
+	// The app's own name is needed only where a target has none.
+	if _, err := Parse([]byte("app: {image: nginx}\ntargets: {a: {name: one, k8s: {}}, b: {name: two, k8s: {}}}")); err != nil {
+		t.Error(err)
+	}
+	if _, err := Parse([]byte("app: {image: nginx}\ntargets: {a: {name: one, k8s: {}}, b: {k8s: {}}}")); err == nil || !strings.Contains(err.Error(), `target b: app name ""`) {
+		t.Errorf("without any name: %v", err)
+	}
+}
+
+// Two targets that are one app would replace each other's release, and every platform would allow it.
+func TestSameAppTwice(t *testing.T) {
+	const own, argocd = `: give one of them a name of its own with "name:"`, `with "application:"`
+	for name, tc := range map[string]struct{ a, b, want string }{
+		"fly":                                {"fly: {org: acme, region: nrt}", "fly: {org: acme, region: nrt}, replicas: 0", "web on Fly.io, whose app names all organizations share" + own},
+		"fly, another organization":          {"fly: {org: acme, region: nrt}", "fly: {org: other, region: fra}", "web on Fly.io"},
+		"fly, own name":                      {"fly: {org: acme, region: nrt}", "name: web-b, fly: {org: acme, region: nrt}", ""},
+		"fly, the same own name":             {"name: shop, fly: {org: acme, region: nrt}", "name: shop, fly: {org: acme, region: nrt}", "shop on Fly.io"},
+		"fly, the app's name again":          {"fly: {org: acme, region: nrt}", "name: web, fly: {org: acme, region: nrt}", "web on Fly.io"},
+		"k8s":                                {"k8s: {context: c, namespace: shop}", "k8s: {context: c, namespace: shop, cpu: 1}", "web in Kubernetes context c, namespace shop" + own},
+		"k8s, nothing said":                  {"k8s: {}", "k8s: {}", "web in the current Kubernetes context, its default namespace"},
+		"k8s, own name":                      {"k8s: {}", "name: web-b, k8s: {}", ""},
+		"k8s, another namespace":             {"k8s: {context: c, namespace: shop}", "k8s: {context: c, namespace: other}", ""},
+		"k8s, another context":               {"k8s: {context: c}", "k8s: {context: d}", ""},
+		"k8s, the context may be the same":   {"k8s: {context: c}", "k8s: {}", ""},
+		"k8s, the namespace may be the same": {"k8s: {context: c, namespace: default}", "k8s: {context: c}", ""},
+		"railway":                            {"railway: {project: p, environment: e}", "railway: {project: p, environment: e, region: r}", "web in Railway project p, environment e" + own},
+		"railway, another environment":       {"railway: {project: p, environment: e}", "railway: {project: p, environment: f}", ""},
+		"railway, another project":           {"railway: {project: p, environment: e}", "railway: {project: q, environment: e}", ""},
+		"railway, own name":                  {"railway: {project: p, environment: e}", "name: web-b, railway: {project: p, environment: e}", ""},
+		"docker":                             {"dockerhost: {host: Box.example, user: root}", "dockerhost: {host: box.example, port: 22, user: deploy, domains: [b.example]}", "web in Docker on box.example:22" + own},
+		"docker, another port":               {"dockerhost: {host: box.example, user: root}", "dockerhost: {host: box.example, port: 2222, user: root}", ""},
+		"docker, another server":             {"dockerhost: {host: box.example, user: root}", "dockerhost: {host: bin.example, user: root}", ""},
+		"docker, own name":                   {"dockerhost: {host: box.example, user: root}", "name: web-b, dockerhost: {host: box.example, user: root}", ""},
+		"argocd":                             {"argocd: {context: c}", "argocd: {context: c, application: web, applicationNamespace: argocd}", "Argo CD application argocd/web, Kubernetes context c: "},
+		"argocd, one application":            {"name: a, argocd: {application: shop}", "name: a, argocd: {application: shop}", argocd},
+		"argocd, own name":                   {"argocd: {}", "name: web-b, argocd: {}", ""},
+		"argocd, another application":        {"argocd: {}", "argocd: {application: web-b}", ""},
+		"argocd, another namespace":          {"argocd: {}", "argocd: {applicationNamespace: team}", ""},
+		"argocd, another context":            {"argocd: {context: c}", "argocd: {context: d}", ""},
+		"argocd, two deployments":            {"argocd: {deployment: web}", "argocd: {deployment: worker}", ""},
+		"argocd, one deployment":             {"argocd: {deployment: web}", "argocd: {deployment: web}", argocd},
+		"argocd, the deployment by the name": {"argocd: {application: shop, deployment: web}", "argocd: {application: shop}", argocd},
+		"argocd, two names":                  {"argocd: {application: shop}", "name: worker, argocd: {application: shop}", ""},
+		"argocd, a deployment and a name":    {"argocd: {application: shop}", "argocd: {application: shop, deployment: worker}", ""},
+		"two platforms":                      {"fly: {org: acme, region: nrt}", "k8s: {}", ""},
+	} {
+		_, err := Parse([]byte("app: {name: web, image: nginx}\ntargets:\n  first: {" + tc.a + "}\n  second: {" + tc.b + "}\n"))
+		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.HasPrefix(err.Error(), "targets first and second are the same app, ") || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// Each target after the first is named once.
+	if _, err := Parse([]byte("app: {name: web, image: nginx}\ntargets: {a: {k8s: {}}, b: {k8s: {}}, c: {k8s: {}}}")); err == nil || strings.Count(err.Error(), "are the same app") != 2 {
+		t.Errorf("three times the same: %v", err)
+	}
+	if _, err := (&File{App: App{App: deployer.App{Name: "web", Image: "nginx"}}, Targets: map[string]Target{"a": {K8s: &k8s.Config{}}, "b": {K8s: &k8s.Config{}}}}).Marshal(); err == nil {
+		t.Error("wrote a file that cannot be read")
+	}
+}
+
 func TestRoundTrip(t *testing.T) {
 	f, err := Parse([]byte(sample))
 	if err != nil {
@@ -218,6 +301,9 @@ func TestParseRefuses(t *testing.T) {
 		"kubeconfig path":             {"context: kind-dev", "kubeconfig: /tmp/evil", "kubeconfig"},
 		"two platforms":               {"    replicas: 3", "    k8s: {}", "exactly one"},
 		"bad app":                     {"name: web", "name: Web!", "app name"},
+		"bad name of a target":        {"    replicas: 3", "    name: Web!", `target production: app name "Web!"`},
+		"empty name of a target":      {"    replicas: 3", `    name: ""`, "target production: name is empty"},
+		"no name of a target":         {"    replicas: 3", "    name:", "target production: name is empty"},
 		"secret as env":               {"LOG: warn", "API_KEY: abc", "both an env"},
 		"argocd env":                  {"pullRequest: true}", "pullRequest: true}\n    env: {LOG: warn}", "target cluster: env and replicas cannot be set for argocd"},
 		"argocd replicas":             {"pullRequest: true}", "pullRequest: true}\n    replicas: 2", "target cluster: env and replicas cannot be set for argocd"},
@@ -330,7 +416,7 @@ targets:
   fly: {fly: {org: acme, region: nrt}}
   main: {argocd: {repository: "https://github.com/acme/deploy.git"}}
   shop: {argocd: {repository: "git@github.com:acme/deploy.git", context: staging, application: shop-prod}}
-  unnamed: {argocd: {}}
+  own: {name: blog, argocd: {}}
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -342,9 +428,9 @@ contexts: [{name: staging, context: {cluster: s, user: u}}, {name: production, c
 		t.Fatal(err)
 	}
 	for name, want := range map[string][2]string{
-		"main":    {"Argo CD application with the name of the app, the current Kubernetes context", "Argo CD application argocd/web, Kubernetes context production at https://production.invalid, repository github.com/acme/deploy"},
-		"shop":    {"Argo CD application shop-prod, Kubernetes context staging", "Argo CD application argocd/shop-prod, Kubernetes context staging at https://staging.invalid, repository github.com/acme/deploy"},
-		"unnamed": {"Argo CD application with the name of the app, the current Kubernetes context", "Argo CD application argocd/web, Kubernetes context production at https://production.invalid"},
+		"main": {"Argo CD application with the name of the app, the current Kubernetes context", "Argo CD application argocd/web, Kubernetes context production at https://production.invalid, repository github.com/acme/deploy"},
+		"shop": {"Argo CD application shop-prod, Kubernetes context staging", "Argo CD application argocd/shop-prod, Kubernetes context staging at https://staging.invalid, repository github.com/acme/deploy"},
+		"own":  {"Argo CD application blog, the current Kubernetes context", "Argo CD application argocd/blog, Kubernetes context production at https://production.invalid"},
 	} {
 		target := f.Targets[name]
 		if got := target.Platform(); got != "argocd" {

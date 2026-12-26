@@ -13,6 +13,8 @@ targets:
 
 命名空间必须已经存在。应用会成为一个与它同名的 Deployment；有 `port` 时加一个同名的 Service，有 `secrets` 时加一个 Secret。
 
+同一个命名空间里的第二个目标，要写上自己的 [`name`](project-file.md#给目标单独的名字)。给已经部署过的目标换名字，会产生第二个 Deployment，旧的会继续运行。
+
 ## 登录
 
 `nsgo-deploy` 使用 `KUBECONFIG` 里的文件，没有设置时用默认的 kubeconfig。两者都没有时，用它所在的集群，前提是目标没写 `context`。
