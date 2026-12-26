@@ -147,3 +147,89 @@ func TestImageOfAnInterruptedDeploy(t *testing.T) {
 		})
 	}
 }
+
+// The command is part of a release: it goes to the container next to the image's ENTRYPOINT, the label keeps it for a rollback, and leaving it out gives the image's own back.
+func TestCommand(t *testing.T) {
+	t.Parallel()
+	f, target := newFake(t)
+	f.push("a")
+	runs := func(want ...string) {
+		t.Helper()
+		f.change(func() {
+			if c := f.containers[0].Config; len(f.containers) != 1 || !slices.Equal(c.Cmd, want) || c.Entrypoint != nil {
+				t.Errorf("%d containers, the first runs %q %q, want %q", len(f.containers), c.Entrypoint, c.Cmd, want)
+			}
+		})
+	}
+	plans := func(app deployer.App, want ...string) *deployer.Plan {
+		t.Helper()
+		p := planned(t, target, app)
+		var got []string
+		for _, c := range p.Changes {
+			for _, f := range c.Fields {
+				got = append(got, fmt.Sprintf("%s: %s -> %s", f.Path, f.Old, f.New))
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("planned %q, want %q", got, want)
+		}
+		return p
+	}
+	apply := func(p *deployer.Plan) {
+		t.Helper()
+		if err := p.Apply(t.Context(), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plain := worker("a", 1)
+	deployed(t, target, plain)
+	runs()
+	// This is also what a label from before there was a command looks like.
+	f.change(func() {
+		if l := f.containers[0].Config.Labels[labelRelease]; strings.Contains(l, "command") {
+			t.Errorf("the label is %s", l)
+		}
+	})
+	app := worker("a", 1)
+	app.Command = []string{"work", "--name=a b", "$HOME"}
+	p := plans(app, "command[0]:  -> work", "command[1]:  -> --name=a b", "command[2]:  -> $HOME")
+	app.Command[0] = "other" // the caller may use its list again before it applies the plan
+	apply(p)
+	app.Command[0] = "work"
+	runs(app.Command...)
+	plans(app)
+	app.Replicas = new(2) // a container added to the release runs the same
+	deployed(t, target, app)
+	f.change(func() {
+		if len(f.containers) != 2 || !slices.Equal(f.containers[1].Config.Cmd, app.Command) {
+			t.Errorf("the second of %d containers runs %q", len(f.containers), f.containers[1].Config.Cmd)
+		}
+	})
+	app.Replicas = new(1)
+	deployed(t, target, app)
+
+	apply(plans(plain, "command[0]: work -> ", "command[1]: --name=a b -> ", "command[2]: $HOME -> "))
+	runs()
+	list, err := target.Releases(t.Context(), "app")
+	if err != nil || len(list) != 3 {
+		t.Fatalf("releases are %v, %v", list, err)
+	}
+	for i, want := range map[int][]string{1: app.Command, 2: nil} {
+		p, err := target.PlanRollback(t.Context(), "app", list[i].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		apply(p)
+		runs(want...)
+	}
+
+	// A command may repeat the value of a secret.
+	const password = "hunter2-MARKER"
+	app.Command, app.Secrets = []string{"work", "--password=" + password}, map[string]deployer.Secret{"PASSWORD": deployer.NewSecret(password)}
+	p = planned(t, target, app)
+	if text := fmt.Sprintf("%+v", p.Changes) + string(p.Changes[0].Native); strings.Contains(text, "MARKER") || !strings.Contains(text, "--password=[secret]") {
+		t.Errorf("the plan shows %s", text)
+	}
+	apply(p)
+	runs(app.Command...)
+}

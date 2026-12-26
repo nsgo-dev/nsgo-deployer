@@ -35,6 +35,18 @@ A project token for another project or environment than the target's is refused.
 | `public` | Give the app a Railway domain. Needs `port`. Turning it off later leaves the domain, which you remove on Railway |
 | `registryUser` | The registry user for a [private image](project-file.md#private-images) |
 
+## Command
+
+Railway's start command replaces the image's `ENTRYPOINT` as well as its `CMD`. If the image needs its entrypoint, begin the [`command`](project-file.md#command) with it:
+
+```yaml
+command: [docker-entrypoint.sh, redis-server, --appendonly, "yes"]
+```
+
+Railway stores the command as one line, and NSGo Deployer puts arguments with spaces or quotes into quotes. Railway does not document how it reads that line, so a deploy refuses what might arrive changed: an empty argument, a line break, `${{`, and a single quote together with a double quote, a backslash or a backtick. Put such a command into a script in the image.
+
+A start command that somebody set in the dashboard stays as long as the app has none, and a plan warns about it.
+
 ## Roll back
 
 Only the image goes back. Variables, secrets and settings stay as they are today.

@@ -49,7 +49,7 @@ func (t *Target) Plan(ctx context.Context, app deployer.App) (*deployer.Plan, er
 		name string
 		set  bool
 	}{
-		{"env", len(app.Env) > 0}, {"secrets", len(app.Secrets) > 0}, {"port", app.Port != 0}, {"healthPath", app.HealthPath != ""}, {"replicas", app.Replicas != nil},
+		{"env", len(app.Env) > 0}, {"secrets", len(app.Secrets) > 0}, {"command", len(app.Command) > 0}, {"port", app.Port != 0}, {"healthPath", app.HealthPath != ""}, {"replicas", app.Replicas != nil},
 	} {
 		if f.set {
 			unused = append(unused, f.name)

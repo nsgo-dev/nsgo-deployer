@@ -25,6 +25,7 @@ const (
 	metaWrite   = "nsgo_write"       // one random ID per create or update, to find it again when the answer was lost
 	metaEnv     = "nsgo_env"         // names of the env variables we set
 	metaPatch   = "nsgo_patch"       // paths MachinePatch set, so they can be removed again
+	metaCommand = "nsgo_command"     // present if the command is from the app, so that it can be removed again
 	metaSecrets = "nsgo_secrets"     // digests of the declared secrets the Machine started with
 	metaSet     = "nsgo_secrets_set" // digests of the secrets we wrote; only these are ever deleted
 	metaHealthy = "nsgo_healthy"     // releases that were healthy at least once
@@ -34,7 +35,7 @@ const (
 )
 
 // recordKeys change with every write and say nothing about how the Machine runs, so they are never a reason for an update.
-var recordKeys = []string{metaRelease, metaWrite, metaEnv, metaPatch, metaSecrets, metaSet, metaHealthy, metaPaused}
+var recordKeys = []string{metaRelease, metaWrite, metaEnv, metaPatch, metaCommand, metaSecrets, metaSet, metaHealthy, metaPaused}
 
 func metaOf(cfg map[string]any, key string) string {
 	meta, _ := cfg["metadata"].(map[string]any)
@@ -166,6 +167,14 @@ func (t *Target) render(app deployer.App, live map[string]any) (map[string]any, 
 		check["port"] = app.Port
 		want["checks"] = map[string]any{healthCheck: check}
 	}
+	command := ""
+	if len(app.Command) > 0 {
+		command = "app"
+		// Fly runs exec in place of both the entrypoint and cmd, so a left-over one would win over the command.
+		want["init"] = map[string]any{"cmd": anySlice(app.Command), "exec": nil}
+	} else if metaOf(live, metaCommand) != "" {
+		want["init"] = map[string]any{"cmd": nil}
+	}
 	before, err := clone(overlay(base, want))
 	if err != nil {
 		return nil, err
@@ -179,6 +188,10 @@ func (t *Target) render(app deployer.App, live map[string]any) (map[string]any, 
 			return nil, fmt.Errorf("machinePatch must not set env.%s, which is declared as a secret", name)
 		}
 	}
+	if init := object(cfg["init"]); command != "" && (!reflect.DeepEqual(init["cmd"], object(before["init"])["cmd"]) || !empty(init["exec"])) {
+		return nil, errors.New("machinePatch must not set init.cmd or init.exec together with the app's command")
+	}
+	setMeta(cfg, metaCommand, command)
 	setMeta(cfg, metaEnv, record(sortedKeys(env)))
 	setMeta(cfg, metaPatch, record(patchPaths(t.cfg.MachinePatch)))
 	return cfg, nil
@@ -257,6 +270,14 @@ func (t *Target) patchWarnings(app deployer.App, cfg map[string]any) (out []stri
 }
 
 func object(v any) map[string]any { m, _ := v.(map[string]any); return m }
+
+func anySlice(list []string) []any {
+	out := make([]any, len(list))
+	for i, s := range list {
+		out[i] = s
+	}
+	return out
+}
 
 func objects(v any) (out []map[string]any) {
 	list, _ := v.([]any)
@@ -421,12 +442,15 @@ func empty(v any) bool {
 
 // ownSetting matches the paths this package writes itself from App and Config. They are never secret. A header or an env variable someone else added is.
 var ownSetting = regexp.MustCompile(`^(image|state|region|name|guest\.(cpu_kind|cpus|memory_mb)|restart\.policy|metadata\.` + metaApp +
-	`|services\[\d+\]\.(protocol|internal_port|autostart|autostop)|services\[\d+\]\.ports\[\d+\]\.(port|force_https|handlers\[\d+\])` +
+	`|init\.cmd\[\d+\]|services\[\d+\]\.(protocol|internal_port|autostart|autostop)|services\[\d+\]\.ports\[\d+\]\.(port|force_https|handlers\[\d+\])` +
 	`|(services\[\d+\]\.checks\[\d+\]|checks\.` + healthCheck + `)\.(type|method|path|port|interval|timeout|grace_period))$`)
 
-// visible returns which paths of a config may be shown. env holds the names whose values came from App.Env, and patched the paths MachinePatch set.
-func visible(env []string, patched []string) func(path string) bool {
+// visible returns which paths of a config may be shown. env holds the names whose values came from App.Env, patched the paths MachinePatch set, and command says that init.cmd came from App.Command: one that somebody else set may hold a password.
+func visible(env, patched []string, command bool) func(path string) bool {
 	return func(path string) bool {
+		if !command && strings.HasPrefix(path, commandPath) {
+			return false
+		}
 		for _, p := range patched {
 			p = strings.ReplaceAll(p, "/", ".")
 			if path == p || strings.HasPrefix(path, p+".") || strings.HasPrefix(path, p+"[") {
@@ -437,6 +461,9 @@ func visible(env []string, patched []string) func(path string) bool {
 		return ownSetting.MatchString(path) || isEnv && slices.Contains(env, name)
 	}
 }
+
+// commandPath is how the path of each argument of the command starts.
+const commandPath = "init.cmd["
 
 // compare returns the fields that differ between two configs.
 func compare(before, after map[string]any, show func(string) bool) ([]deployer.FieldChange, error) {

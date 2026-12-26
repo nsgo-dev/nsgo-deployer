@@ -121,7 +121,7 @@ func (t *Target) planRollback(ctx context.Context, app, id string) (*deployer.Pl
 		patched = append(patched, recorded[[]string](m.Config, metaPatch)...)
 	}
 	j := &job{
-		t: t, app: app, snap: s, warnings: warnings, rollback: true, declared: declared, patched: patched,
+		t: t, app: app, snap: s, warnings: warnings, rollback: true, declared: declared, patched: patched, command: metaOf(r.config, metaCommand) != "" || empty(object(r.config["init"])["cmd"]),
 		env: slices.DeleteFunc(env, func(k string) bool { return contains(declared, k) }),
 		want: func(m *machine) (map[string]any, error) {
 			cfg, err := clone(r.config)

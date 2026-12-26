@@ -1,6 +1,6 @@
 ---
 title: Project File
-description: "Every setting of nsgo-deployer.yaml that all platforms share: the app, its variables and secrets, its targets and private images."
+description: "Every setting of nsgo-deployer.yaml that all platforms share: the app, its command, its variables and secrets, its targets and private images."
 group: Using NSGo Deployer
 order: 4
 ---
@@ -36,6 +36,7 @@ An unknown key is an error, so a typo cannot drop a setting silently.
 | --- | --- |
 | `name` | Required, unless every target has [its own](#a-name-for-a-target). 1 to 40 lowercase letters, digits and hyphens, starting with a letter and not ending with a hyphen |
 | `image` | Required. The container image; a digest is best, because a tag can move |
+| `command` | The [command](#command) the container runs, in place of the image's own |
 | `port` | The port the app listens on, also given to it as `PORT`. Leave it out for a worker |
 | `healthPath` | An HTTP path that must answer with success before a release counts as [healthy](#health). Needs `port` |
 | `env` | [Plain variables](#variables). Anyone who can read the deployment can read them |
@@ -56,7 +57,25 @@ A map from a name of your choice to one platform and its settings:
 | `railway` | [Railway](railway.md#settings) |
 | `dockerhost` | [Docker server](docker-server.md#settings) |
 
-A target may also have `env`, which is added to the app's and wins over it, and `replicas`, which replaces the app's. Under an `argocd` target both are an error.
+A target may also have `env`, which is added to the app's and wins over it, and `command` and `replicas`, which replace the app's. Under an `argocd` target all three are an error.
+
+## Command
+
+One image can serve the web and run a worker. The worker says what to run instead:
+
+```yaml
+app:
+  name: worker
+  image: ghcr.io/acme/web:2.9.0
+  command: [bundle, exec, sidekiq, -c, "5"]
+```
+
+It is a list with one argument per element, and a number needs quotes. No shell reads it, so `$NAME` and `&&` mean nothing in it. If you need them, start a shell: `command: [sh, -c, 'exec work --key "$API_KEY"']`.
+
+- It replaces the `CMD` of the image and keeps its `ENTRYPOINT`. On [Railway](railway.md#command) it replaces both, and a plan warns about that.
+- Without it the image's own command runs. If you take it out of the file, the next deploy goes back to that. A command that somebody else set on Kubernetes, Fly.io or Railway stays.
+- `command: []` on a target goes back to the image's own command there, when the app has one.
+- Plans show it, and anyone who can read the deployment can read it. Put a password into a [secret](#secrets) and not into the command.
 
 ### A name for a target
 

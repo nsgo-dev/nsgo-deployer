@@ -428,7 +428,7 @@ func TestPatch(t *testing.T) {
 	} {
 		target := &Target{}
 		l := &live{container: app.Name}
-		template := target.template(app, l, []any{map[string]any{"name": "A", "value": "1"}})
+		template := target.template(app, l, []any{map[string]any{"name": "A", "value": "1"}}, nil)
 		err := target.build(&want{app: app.Name, replicas: app.Replicas}, l, template, app.Port, []byte(patch))
 		if path == "" && err != nil || path != "" && (err == nil || !strings.Contains(err.Error(), path) || strings.Contains(err.Error(), marker)) {
 			t.Errorf("%s: %v", patch, err)

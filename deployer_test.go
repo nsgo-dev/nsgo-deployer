@@ -36,8 +36,11 @@ func TestSecretNeverPrints(t *testing.T) {
 
 func TestValidate(t *testing.T) {
 	ok := App{Name: "web", Image: "nginx", Port: 80, HealthPath: "/", Secrets: map[string]Secret{"KEEP": {}}}
-	if err := ok.Validate(); err != nil {
-		t.Fatal(err)
+	for _, command := range [][]string{nil, {}, {"serve", "", "a b\n"}} {
+		ok.Command = command
+		if err := ok.Validate(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for want, edit := range map[string]func(*App){
 		"app name":       func(a *App) { a.Name = "Web_1" },
@@ -47,6 +50,8 @@ func TestValidate(t *testing.T) {
 		"needs a port":   func(a *App) { a.Port = 0 },
 		"start with /":   func(a *App) { a.HealthPath = "up" },
 		"negative":       func(a *App) { a.Replicas = new(-1) },
+		"empty argument": func(a *App) { a.Command = []string{"", "serve"} },
+		"argument 2 of":  func(a *App) { a.Command = []string{"serve", "a\x00b"} },
 		"env name":       func(a *App) { a.Env = map[string]string{"A-B": ""} },
 		"both an env":    func(a *App) { a.Env = map[string]string{"KEEP": "x"} },
 		"secret X is em": func(a *App) { a.Secrets = map[string]Secret{"X": NewSecret("")} },

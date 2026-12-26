@@ -35,6 +35,18 @@ targets:
 | `public` | 给应用一个 Railway 域名。需要 `port`。之后关掉它，域名仍会保留，要到 Railway 上删除 |
 | `registryUser` | 镜像仓库的用户，用于[私有镜像](project-file.md#私有镜像) |
 
+## 启动命令
+
+Railway 的启动命令会同时取代镜像的 `ENTRYPOINT` 和 `CMD`。如果镜像需要它的入口程序，请把它写在 [`command`](project-file.md#启动命令) 的开头：
+
+```yaml
+command: [docker-entrypoint.sh, redis-server, --appendonly, "yes"]
+```
+
+Railway 把命令存成一行，NSGo Deployer 会给带空格或引号的参数加上引号。Railway 没有说明它怎样读取这一行，所以可能走样的内容会被拒绝：空参数、换行、`${{`，以及单引号与双引号、反斜杠或反引号同时出现。请把这样的命令写进镜像里的脚本。
+
+只要应用没有写命令，别人在控制台设置的启动命令就会保留，计划会给出警告。
+
 ## 回滚
 
 只有镜像会恢复，变量、密钥和设置都保持现在的样子。

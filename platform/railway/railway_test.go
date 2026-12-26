@@ -1318,10 +1318,10 @@ func TestFailedIsNotRemembered(t *testing.T) {
 
 func TestRecord(t *testing.T) {
 	t.Parallel()
-	r := record{created: true, env: []string{"A", "B"}, secrets: []string{"C"}, ports: []int{80, 81}, deploys: true, previous: "dep-1", worked: []string{"dep-0", "dep-1"}}
+	r := record{created: true, env: []string{"A", "B"}, secrets: []string{"C"}, command: true, ports: []int{80, 81}, deploys: true, previous: "dep-1", worked: []string{"dep-0", "dep-1"}}
 	message := r.message("web", "Deploy web: nginx:1")
 	got, ok := parseRecord(message, "web")
-	if !ok || asJSON([]any{got.created, got.env, got.secrets, got.ports, got.deploys, got.previous, got.worked}) != asJSON([]any{true, r.env, r.secrets, r.ports, true, "dep-1", r.worked}) {
+	if !ok || asJSON([]any{got.created, got.env, got.secrets, got.command, got.ports, got.deploys, got.previous, got.worked}) != asJSON([]any{true, r.env, r.secrets, true, r.ports, true, "dep-1", r.worked}) {
 		t.Errorf("%q became %+v, %t", message, got, ok)
 	}
 	for _, m := range []string{message[:len(message)-1], message + "x", "", "Deploy web"} {
@@ -1345,5 +1345,176 @@ func TestDeploys(t *testing.T) {
 				t.Errorf("deploys(%v) is %t", set, got)
 			}
 		}
+	}
+}
+
+// command is the start command of the service.
+func (f *fake) command(app string) any {
+	defer f.lock()()
+	_, svc := f.find(app)
+	return object(svc["deploy"])["startCommand"]
+}
+
+func TestCommand(t *testing.T) {
+	t.Parallel()
+	f := newFake(t)
+	target := f.target()
+	const entrypoint = "replaces the image's ENTRYPOINT too"
+	with := func(command ...string) deployer.App {
+		app := single()
+		app.Command = command
+		return app
+	}
+	p := plan(t, target, with("/bin/sh", "-c", "exec work --port $PORT"))
+	if !warned(p, entrypoint) || !strings.Contains(string(p.Changes[0].Native), `"startCommand":"/bin/sh -c \"exec work --port $PORT\""`) {
+		t.Errorf("warnings %q, sends %s", p.Warnings, p.Changes[0].Native)
+	}
+	apply(t, p)
+	first := f.newest().id
+	if got := f.command("web"); got != `/bin/sh -c "exec work --port $PORT"` {
+		t.Errorf("it runs %v", got)
+	}
+	if p := wantEmpty(t, target, with("/bin/sh", "-c", "exec work --port $PORT")); !warned(p, entrypoint) {
+		t.Errorf("no warning in %q", p.Warnings)
+	}
+	app := with("serve")
+	app.Image = "ghcr.io/acme/web:v2"
+	p = plan(t, target, app)
+	wantFields(t, p, "update Service/web source.image: "+single().Image+" -> "+app.Image, `update Service/web deploy.startCommand: /bin/sh -c "exec work --port $PORT" -> serve`)
+	apply(t, p)
+
+	// A rollback changes the image only, and remembers whose command it is.
+	p, err := target.PlanRollback(testContext(t), "web", first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply(t, p)
+	if got := f.command("web"); got != "serve" {
+		t.Errorf("after the rollback it runs %v", got)
+	}
+	p = plan(t, target, with())
+	wantFields(t, p, "update Service/web deploy.startCommand: serve -> ")
+	if warned(p, entrypoint) {
+		t.Errorf("warnings are %q", p.Warnings)
+	}
+	apply(t, p)
+	if got := f.command("web"); got != nil {
+		t.Errorf("without a command it runs %v", got)
+	}
+	wantEmpty(t, target, with())
+
+	// A command may repeat the value of a secret, whether it is given or kept.
+	for _, key := range []deployer.Secret{secret("key-1-MARKER"), {}} {
+		app := with("serve", "--key=key-1-MARKER")
+		app.Secrets["API_KEY"] = key
+		p = plan(t, target, app)
+		wantFields(t, p, "update Service/web deploy.startCommand:  -> serve --key=[secret]")
+		if native := string(p.Changes[0].Native); strings.Contains(native, "MARKER") {
+			t.Errorf("sends %s", native)
+		}
+	}
+	apply(t, p)
+	if got := f.command("web"); got != "serve --key=key-1-MARKER" {
+		t.Errorf("it runs %v", got)
+	}
+
+	// The command that goes may repeat a value that goes with it: that of a secret with a new value, or of one that leaves the app.
+	rotated := with("serve", "--key=key-2-MARKER")
+	rotated.Secrets["API_KEY"] = secret("key-2-MARKER")
+	wantFields(t, plan(t, target, rotated), "update Service/web deploy.startCommand: serve --key=[secret] -> serve --key=[secret]", "update Service/web variables.API_KEY: [secret] -> [secret]")
+	gone := with("serve")
+	delete(gone.Secrets, "API_KEY")
+	wantFields(t, plan(t, target, gone), "update Service/web deploy.startCommand: serve --key=[secret] -> serve", "update Service/web variables.API_KEY: [secret] -> ")
+}
+
+// TestCommandOfOthers has somebody set the start command in the dashboard: before the app had one, after we took ours away, and in place of ours. It stays until the app has one, and is never shown.
+func TestCommandOfOthers(t *testing.T) {
+	t.Parallel()
+	const left = "the start command set on Railway is left alone"
+	for name, before := range map[string][][]string{"never ours": {nil}, "after ours went": {{"serve"}, nil}, "in place of ours": {{"serve"}}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFake(t)
+			target := f.target()
+			app := single()
+			for _, app.Command = range before {
+				deploy(t, target, app)
+			}
+			first := f.newest().id
+			func() {
+				defer f.lock()()
+				env := f.envs[prod]
+				id, svc := f.find("web")
+				theirs := map[string]any{"startCommand": "work --password=theirs-MARKER"}
+				merge(svc, map[string]any{"deploy": theirs})
+				env.etag++
+				env.patches = append(env.patches, map[string]any{"id": f.next("patch"), "status": "COMMITTED", "message": "", "createdAt": f.tick(), "appliedAt": f.tick(), "patch": map[string]any{"services": map[string]any{id: map[string]any{"deploy": theirs}}}})
+			}()
+			app.Command = nil
+			stays := func() {
+				t.Helper()
+				if p := wantEmpty(t, target, app); !warned(p, left) || warned(p, "MARKER") {
+					t.Errorf("warnings are %q", p.Warnings)
+				}
+				if got := f.command("web"); got != "work --password=theirs-MARKER" {
+					t.Errorf("it runs %v", got)
+				}
+			}
+			stays()
+			// Neither the next deploy nor a rollback claims it.
+			app.Image = "ghcr.io/acme/web:v2"
+			deploy(t, target, app)
+			stays()
+			p, err := target.PlanRollback(testContext(t), "web", first)
+			if err != nil {
+				t.Fatal(err)
+			}
+			apply(t, p)
+			app.Image = single().Image
+			stays()
+
+			app.Command = []string{"serve"}
+			p = plan(t, target, app)
+			wantFields(t, p, "update Service/web deploy.startCommand: [secret] -> serve")
+			apply(t, p)
+			app.Command = nil
+			wantFields(t, plan(t, target, app), "update Service/web deploy.startCommand: serve -> ")
+		})
+	}
+}
+
+// Without a readable history nobody can say whose the start command is.
+func TestCommandWithUnreadableHistory(t *testing.T) {
+	t.Parallel()
+	f := newFake(t)
+	target := f.target()
+	app := single()
+	app.Command = []string{"serve"}
+	deploy(t, target, app)
+	f.refuse["Patches"] = "Not Authorized"
+	app.Command = nil
+	if p := wantEmpty(t, target, app); !warned(p, "is left alone") {
+		t.Errorf("warnings are %q", p.Warnings)
+	}
+}
+
+func TestStartCommand(t *testing.T) {
+	t.Parallel()
+	for want, args := range map[string][]string{
+		"":                                    nil,
+		"bundle exec sidekiq -c 5":            {"bundle", "exec", "sidekiq", "-c", "5"},
+		"./run --at=10:30 user@host a,b+c%d_": {"./run", "--at=10:30", "user@host", "a,b+c%d_"},
+		`/bin/sh -c "exec python main.py --port $PORT"`:   {"/bin/sh", "-c", "exec python main.py --port $PORT"}, // the example in Railway's documentation
+		`echo "it's" "a & b" "*" "#1" "~" "$PORT"`:        {"echo", "it's", "a & b", "*", "#1", "~", "$PORT"},
+		`sh -c 'run --url "$URL"' 'C:\dir' '` + "`date`'": {"sh", "-c", `run --url "$URL"`, `C:\dir`, "`date`"},
+		`echo "你好"`: {"echo", "你好"},
+	} {
+		if got, err := startCommand(args); err != nil || got != want {
+			t.Errorf("%q becomes %s, want %s (%v)", args, got, want, err)
+		}
+	}
+	for why, arg := range map[string]string{"is empty": "", "has a line break": "a\nb", "has ${{": "${{X.Y}}", "has a single quote together": `it's "it"`} {
+		_, err := startCommand([]string{"echo", arg})
+		wantError(t, err, errors.ErrUnsupported, "argument 2 of the command "+why)
 	}
 }

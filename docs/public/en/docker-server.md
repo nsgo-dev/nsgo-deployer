@@ -75,7 +75,7 @@ For a second target on the same server, give it a [`name`](project-file.md#a-nam
 
 ## Roll back
 
-A rollback brings back the image, variables, port and health path of one of up to five earlier releases. Domains and limits come from today's file, and secrets keep today's values.
+A rollback brings back the image, command, variables, port and health path of one of up to five earlier releases. Domains and limits come from today's file, and secrets keep today's values.
 
 ## Good to know
 

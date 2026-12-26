@@ -41,6 +41,7 @@ type release struct {
 	Env        map[string]string `json:"env,omitempty"`     // declared variables
 	Secrets    []string          `json:"secrets,omitempty"` // names of declared secrets
 	Kept       []string          `json:"kept,omitempty"`    // names found on the server that nobody declared
+	Command    []string          `json:"command,omitempty"` // empty: the image's own CMD
 	Port       int               `json:"port,omitempty"`
 	HealthPath string            `json:"healthPath,omitempty"`
 	MemoryMB   int               `json:"memoryMB,omitempty"`

@@ -103,6 +103,28 @@ func TestLogs(t *testing.T) {
 	}
 }
 
+// A start command that somebody set in the dashboard is often an everyday word, which the app's own output has too.
+func TestLogsWithCommandOfOthers(t *testing.T) {
+	t.Parallel()
+	f, target, id := deployed(t)
+	unlock := f.lock()
+	_, svc := f.find("web")
+	merge(svc, map[string]any{"deploy": map[string]any{"startCommand": "serve"}})
+	unlock()
+	const text = "serve: 2 requests served"
+	f.print(id, text)
+	var lines []string
+	for line, err := range target.Logs(testContext(t), "web", deployer.LogOptions{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, line.Text)
+	}
+	if len(lines) != 1 || lines[0] != text {
+		t.Errorf("logged %q", lines)
+	}
+}
+
 func TestFollowLogs(t *testing.T) {
 	t.Parallel()
 	for name, set := range map[string]func(*fake){

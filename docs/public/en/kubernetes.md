@@ -68,11 +68,11 @@ k8s:
               livenessProbe: {httpGet: {path: /healthz, port: 8080}}
 ```
 
-It cannot change the image, the app's variables or the replica count. A plan shows the values a patch sets as `[secret]`.
+It cannot change the image, the app's variables or the replica count, nor `args` if the app has a [`command`](project-file.md#command). The entrypoint is the field that Kubernetes calls `command`, and a patch may set it. A plan shows the values a patch sets as `[secret]`.
 
 ## Roll back
 
-A rollback brings back the whole Pod template of an earlier release: image, variables, port, health check and the rest. Secrets keep today's values, and the replica count stays.
+A rollback brings back the whole Pod template of an earlier release: image, command, variables, port, health check and the rest. Secrets keep today's values, and the replica count stays.
 
 The releases are the Deployment's ReplicaSets, and Kubernetes keeps ten old ones unless the patch sets `revisionHistoryLimit`. A release that needs a secret you have removed since cannot be restored.
 
