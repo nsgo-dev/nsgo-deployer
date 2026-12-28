@@ -280,6 +280,7 @@ func (t *Target) follow(ctx context.Context, m *logMask, since time.Time, yield 
 	type item struct {
 		deployer.LogLine
 		first *corev1.Pod // set on the first line after a log was opened
+		uid   types.UID
 	}
 	lines := make(chan item)
 	ended := make(chan types.UID)
@@ -343,7 +344,7 @@ func (t *Target) follow(ctx context.Context, m *logMask, since time.Time, yield 
 						continue
 					}
 					select {
-					case lines <- item{l, first}:
+					case lines <- item{l, first, p.UID}:
 						first = nil
 					case <-ctx.Done():
 						return
@@ -364,11 +365,7 @@ func (t *Target) follow(ctx context.Context, m *logMask, since time.Time, yield 
 						return err
 					}
 				}
-				for i := range all {
-					if all[i].Name == l.Instance {
-						last[all[i].UID] = l.Time
-					}
-				}
+				last[l.uid] = l.Time
 				if !yield(l.LogLine) {
 					return errStopped
 				}

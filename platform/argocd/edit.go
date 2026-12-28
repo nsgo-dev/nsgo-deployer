@@ -41,7 +41,7 @@ func edit(ctx context.Context, t tree, s source, set []id, image string) (*edite
 		return nil, err
 	}
 	e := &editor{walker: before, edits: map[string]*edits{}}
-	var done []*yaml.Node
+	done := map[*yaml.Node]struct{}{}
 	added := map[string]bool{}
 	own := set[0]
 	var now []string
@@ -53,19 +53,30 @@ func edit(ctx context.Context, t tree, s source, set []id, image string) (*edite
 	if len(now) == 0 {
 		return nil, fmt.Errorf("%s has no image of %s at %s any more", own.file, own.doc, own.path)
 	}
-	old := set
+	normRepo := normal(repository)
+	oldSet := make(map[id]struct{}, len(set))
+	for _, item := range set {
+		oldSet[item] = struct{}{}
+	}
 	set = []id{own}
+	inSet := map[id]struct{}{own: {}}
 	for _, r := range before.records {
-		same := slices.ContainsFunc(now, func(image string) bool { return sameImage(image, r.image()) })
-		if !slices.Contains(set, r.id) && (same || slices.Contains(old, r.id) && normal(r.repository) == normal(repository)) {
+		if _, exists := inSet[r.id]; exists {
+			continue
+		}
+		img := r.image()
+		same := slices.ContainsFunc(now, func(image string) bool { return sameImage(image, img) })
+		_, wasOld := oldSet[r.id]
+		if same || wasOld && (r.repository == repository || normal(r.repository) == normRepo) {
 			set = append(set, r.id)
+			inSet[r.id] = struct{}{}
 		}
 	}
 	for _, r := range before.records {
-		if !slices.Contains(set, r.id) || sameImage(r.image(), image) {
+		if _, ok := inSet[r.id]; !ok || sameImage(r.image(), image) {
 			continue
 		}
-		if normal(r.repository) != normal(repository) {
+		if r.repository != repository && normal(r.repository) != normRepo {
 			return nil, fmt.Errorf("Git names the image %s and not %s: change the image's repository in Git first, then deploy its versions from here", r.repository, repository)
 		}
 		switch {
@@ -73,7 +84,7 @@ func edit(ctx context.Context, t tree, s source, set []id, image string) (*edite
 			return nil, fmt.Errorf("the Application %s/%s sets the image %s itself, so a change in Git has no effect; remove it there first", s.namespace, s.application, r.repository)
 		case r.at.override:
 			return nil, fmt.Errorf("%s sets the image %s, so a change elsewhere has no effect; remove it there first", r.at.file, r.repository)
-		case slices.Contains(done, r.at.node):
+		case func() bool { _, ok := done[r.at.node]; return ok }():
 			continue
 		case s.path != "" && !strings.HasPrefix(r.at.file, s.path+"/"):
 			// Others may use this file too.
@@ -92,7 +103,7 @@ func edit(ctx context.Context, t tree, s source, set []id, image string) (*edite
 		if err != nil {
 			return nil, err
 		}
-		done = append(done, r.at.node)
+		done[r.at.node] = struct{}{}
 	}
 	return e.prove(ctx, set, image)
 }
@@ -108,6 +119,7 @@ type edits struct {
 	data    []byte
 	eol     string
 	splices []splice
+	lines   []int // byte offsets of 1-based line starts, built lazily
 }
 
 type splice struct {
@@ -155,9 +167,65 @@ func str(value string) *yaml.Node {
 
 // plain reports whether value is a text without quotes too, for old and new readers of YAML: 1.10 and 0123 are numbers.
 func plain(value string) bool {
+	if isClearlyPlainYAMLString(value) {
+		return true
+	}
 	var a, b struct{ V any }
 	doc := []byte("v: " + value)
 	return yaml.Unmarshal(doc, &a) == nil && a.V == value && k8syaml.Unmarshal(doc, &b) == nil && b.V == value
+}
+
+// isClearlyPlainYAMLString fast-paths common image tags, digests, and repository references that are unambiguously plain strings in both YAML 1.1 and YAML 1.2.
+func isClearlyPlainYAMLString(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	if rest, ok := strings.CutPrefix(s, "sha256:"); ok && len(rest) > 0 {
+		for i := range len(rest) {
+			c := rest[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+		return true
+	}
+	// Semver-like dotted tags (e.g. "2.9.0", "1.2.3-rc1"): >= 2 dots, starts with digit, only [A-Za-z0-9._-], no trailing dot.
+	if s[0] >= '0' && s[0] <= '9' {
+		dots := 0
+		for i := range len(s) {
+			c := s[i]
+			if c == '.' {
+				if i+1 == len(s) || s[i+1] == '.' {
+					return false
+				}
+				dots++
+				continue
+			}
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_') {
+				return false
+			}
+		}
+		return dots >= 2
+	}
+	// Image/repository references starting with an ASCII letter containing '/' (e.g. "acme/web", "ghcr.io/acme/web:2.9.0").
+	if (s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z') {
+		hasSlash := false
+		for i := range len(s) {
+			c := s[i]
+			if c == '/' {
+				hasSlash = true
+				continue
+			}
+			if c == ':' && i+1 == len(s) {
+				return false
+			}
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == '_' || c == ':' || c == '@') {
+				return false
+			}
+		}
+		return hasSlash
+	}
+	return false
 }
 
 // quoted is a value for a new line.
@@ -381,31 +449,81 @@ func (f *edits) find(n *yaml.Node) (from, to int, err error) {
 
 var errWritten = errors.New("this is not written as plain text or in simple quotes, so it has to be changed by hand")
 
-// offset turns a position of the YAML package into one in the bytes. Columns count characters, and lines end where YAML 1.1 says so.
-func (f *edits) offset(line, column int) int {
+func (f *edits) indexLines() {
+	if f.lines != nil {
+		return
+	}
+	data := f.data
 	at := 0
-	if bytes.HasPrefix(f.data, []byte("\ufeff")) {
+	if bytes.HasPrefix(data, []byte("\ufeff")) {
 		at = len("\ufeff")
 	}
-	for at < len(f.data) && (line > 1 || column > 1) {
-		r, n := utf8.DecodeRune(f.data[at:])
-		if r == '\r' && bytes.HasPrefix(f.data[at:], []byte("\r\n")) {
-			n = 2
+	lines := make([]int, 1, bytes.Count(data, []byte{'\n'})+2)
+	lines[0] = at
+	for at < len(data) {
+		b := data[at]
+		if b < utf8.RuneSelf {
+			if b == '\n' {
+				at++
+				lines = append(lines, at)
+				continue
+			}
+			if b == '\r' {
+				if at+1 < len(data) && data[at+1] == '\n' {
+					at += 2
+				} else {
+					at++
+				}
+				lines = append(lines, at)
+				continue
+			}
+			at++
+			continue
 		}
+		r, n := utf8.DecodeRune(data[at:])
 		at += n
-		switch {
-		case line == 1:
-			column--
-		case strings.ContainsRune("\r\n\u0085\u2028\u2029", r):
-			line--
+		if r == '\u0085' || r == '\u2028' || r == '\u2029' {
+			lines = append(lines, at)
 		}
+	}
+	f.lines = lines
+}
+
+// offset turns a position of the YAML package into one in the bytes. Columns count characters, and lines end where YAML 1.1 says so.
+func (f *edits) offset(line, column int) int {
+	f.indexLines()
+	if line < 1 {
+		line = 1
+	}
+	if line > len(f.lines) {
+		return len(f.data)
+	}
+	at := f.lines[line-1]
+	data := f.data
+	for at < len(data) && column > 1 {
+		b := data[at]
+		if b < utf8.RuneSelf {
+			if b == '\r' && at+1 < len(data) && data[at+1] == '\n' {
+				at += 2
+			} else {
+				at++
+			}
+		} else {
+			_, n := utf8.DecodeRune(data[at:])
+			at += n
+		}
+		column--
 	}
 	return at
 }
 
 func (f *edits) apply() []byte {
 	slices.SortStableFunc(f.splices, func(a, b splice) int { return cmp.Or(a.from-b.from, a.to-b.to) })
-	var out []byte
+	size := len(f.data)
+	for _, s := range f.splices {
+		size += len(s.text) - (s.to - s.from)
+	}
+	out := make([]byte, 0, max(size, 0))
 	at := 0
 	for _, s := range f.splices {
 		out = append(append(out, f.data[at:s.from]...), s.text...)
@@ -418,12 +536,17 @@ func (f *edits) apply() []byte {
 func (e *editor) prove(ctx context.Context, set []id, image string) (*edited, error) {
 	out := &edited{files: map[string][]byte{}, set: set}
 	repository, _, _ := split(image)
+	normRepo := normal(repository)
+	inSet := make(map[id]struct{}, len(set))
+	for _, item := range set {
+		inSet[item] = struct{}{}
+	}
 	keep := func(r record) {
-		if !slices.Contains(set, r.id) && normal(r.repository) == normal(repository) && !sameImage(r.image(), image) {
+		if _, ok := inSet[r.id]; !ok && (r.repository == repository || normal(r.repository) == normRepo) && !sameImage(r.image(), image) {
 			out.kept = append(out.kept, r)
 		}
 	}
-	known := map[string][]byte{}
+	known := make(map[string][]byte, len(e.files))
 	for file, data := range e.files {
 		known[file] = data
 	}
@@ -454,22 +577,25 @@ func (e *editor) prove(ctx context.Context, set []id, image string) (*edited, er
 	}
 	var olds []string
 	for _, r := range e.records {
-		if slices.Contains(set, r.id) {
+		if _, ok := inSet[r.id]; ok {
 			olds = append(olds, r.image())
 		}
 	}
 	for i, r := range after.records {
-		old, wanted := e.records[i], slices.Contains(set, r.id)
+		old := e.records[i]
+		_, wanted := inSet[r.id]
 		object := r.kind + "/" + r.name
-		if wanted && !sameImage(r.image(), image) {
-			return nil, fmt.Errorf("%s would still have the image %s after this change; change it by hand", object, r.image())
+		rImg := r.image()
+		if wanted && !sameImage(rImg, image) {
+			return nil, fmt.Errorf("%s would still have the image %s after this change; change it by hand", object, rImg)
 		}
-		if r.image() == old.image() {
+		oldImg := old.image()
+		if rImg == oldImg {
 			keep(r)
 			continue
 		}
-		if !wanted && !slices.ContainsFunc(olds, func(o string) bool { return sameImage(o, old.image()) }) {
-			return nil, fmt.Errorf("this would also change %s, which has another version, %s; give it a version of its own in Git first", object, old.image())
+		if !wanted && !slices.ContainsFunc(olds, func(o string) bool { return sameImage(o, oldImg) }) {
+			return nil, fmt.Errorf("this would also change %s, which has another version, %s; give it a version of its own in Git first", object, oldImg)
 		}
 		out.touched = append(out.touched, object)
 	}

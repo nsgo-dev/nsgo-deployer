@@ -461,20 +461,40 @@ func (t *Target) routeFree(l *live) error {
 	return nil
 }
 
-// document is the part of a release that makes it differ from another one.
-type document struct {
-	Image      string            `json:"image"`
-	Digest     string            `json:"digest,omitempty"`
-	Command    []string          `json:"command,omitempty"`
-	Port       int               `json:"port,omitempty"`
-	HealthPath string            `json:"healthPath,omitempty"`
-	MemoryMB   int               `json:"memoryMB,omitempty"`
-	CPUs       float64           `json:"cpus,omitempty"`
-	Env        map[string]string `json:"env,omitempty"`
-}
-
-func (r release) document(env map[string]string) document {
-	return document{r.Image, r.imageKey(), r.Command, r.Port, r.HealthPath, r.MemoryMB, r.CPUs, env}
+// document returns the JSON-native map of the fields that distinguish one release from another, avoiding a JSON marshal/unmarshal round trip in diff.Fields.
+func (r release) document(env map[string]string) map[string]any {
+	doc := make(map[string]any, 8)
+	doc["image"] = r.Image
+	if k := r.imageKey(); k != "" {
+		doc["digest"] = k
+	}
+	if len(r.Command) > 0 {
+		cmd := make([]any, len(r.Command))
+		for i, c := range r.Command {
+			cmd[i] = c
+		}
+		doc["command"] = cmd
+	}
+	if r.Port != 0 {
+		doc["port"] = r.Port
+	}
+	if r.HealthPath != "" {
+		doc["healthPath"] = r.HealthPath
+	}
+	if r.MemoryMB != 0 {
+		doc["memoryMB"] = r.MemoryMB
+	}
+	if r.CPUs != 0 {
+		doc["cpus"] = r.CPUs
+	}
+	if len(env) > 0 {
+		m := make(map[string]any, len(env))
+		for k, v := range env {
+			m[k] = v
+		}
+		doc["env"] = m
+	}
+	return doc
 }
 
 // compare returns the fields in which want differs from what runs now. info is nil if nothing does. Values are shown only for variables that are declared in Env now, and only if the old value is one we wrote from Env ourselves: somebody else may have put a password there.
@@ -494,7 +514,8 @@ func compare(old release, info *container.InspectResponse, env map[string]string
 		live.Image = info.Config.Image // a container of someone else
 	}
 	live.MemoryMB, live.CPUs = int(info.HostConfig.Memory>>20), cpus(info.HostConfig.NanoCPUs)
-	fields, err := diff.Fields(live.document(env), want.document(values), show)
+	liveDoc := live.document(env)
+	fields, err := diff.Fields(liveDoc, want.document(values), show)
 	if err != nil {
 		return nil, err
 	}
@@ -513,9 +534,15 @@ func compare(old release, info *container.InspectResponse, env map[string]string
 	}
 	recorded := maps.Clone(env)
 	maps.Copy(recorded, old.Env)
-	drift, err := diff.Fields(old.document(recorded), live.document(env), show)
-	for i, f := range fields {
-		fields[i].Drift = slices.ContainsFunc(drift, func(d deployer.FieldChange) bool { return d.Path == f.Path })
+	drift, err := diff.Fields(old.document(recorded), liveDoc, show)
+	if len(drift) > 0 {
+		driftPaths := make(map[string]struct{}, len(drift))
+		for _, d := range drift {
+			driftPaths[d.Path] = struct{}{}
+		}
+		for i, f := range fields {
+			_, fields[i].Drift = driftPaths[f.Path]
+		}
 	}
 	return fields, err
 }

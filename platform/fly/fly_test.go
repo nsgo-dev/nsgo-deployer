@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net/http"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -2395,4 +2396,27 @@ func TestCommandInMachinePatch(t *testing.T) {
 			t.Errorf("it runs %s", got)
 		}
 	})
+}
+
+func TestIsOwnSettingParity(t *testing.T) {
+	re := regexp.MustCompile(`^(image|state|region|name|guest\.(cpu_kind|cpus|memory_mb)|restart\.policy|metadata\.` + metaApp +
+		`|init\.cmd\[\d+\]|services\[\d+\]\.(protocol|internal_port|autostart|autostop)|services\[\d+\]\.ports\[\d+\]\.(port|force_https|handlers\[\d+\])` +
+		`|(services\[\d+\]\.checks\[\d+\]|checks\.` + healthCheck + `)\.(type|method|path|port|interval|timeout|grace_period))$`)
+	cases := []string{
+		"", "image", "image.foo", "state", "region", "name",
+		"guest.cpu_kind", "guest.cpus", "guest.memory_mb", "guest.gpu_kind",
+		"restart.policy", "restart.max_retries",
+		"metadata." + metaApp, "metadata.other",
+		"init.cmd[0]", "init.cmd[12]", "init.cmd[]", "init.cmd[0].x", "init.exec[0]",
+		"services[0].protocol", "services[10].internal_port", "services[0].autostart", "services[0].autostop", "services[0].concurrency",
+		"services[0].ports[0].port", "services[0].ports[1].force_https", "services[0].ports[0].handlers[0]", "services[0].ports[0].handlers[]", "services[0].ports[0].handlers[0].x",
+		"services[0].checks[0].type", "services[0].checks[0].method", "services[0].checks[0].path", "services[0].checks[0].port", "services[0].checks[0].interval", "services[0].checks[0].timeout", "services[0].checks[0].grace_period", "services[0].checks[0].headers",
+		"checks." + healthCheck + ".type", "checks." + healthCheck + ".path", "checks." + healthCheck + ".headers", "checks.other.path",
+		"services[].protocol", "services[a].protocol", "services[0]protocol",
+	}
+	for _, c := range cases {
+		if got, want := isOwnSetting(c), re.MatchString(c); got != want {
+			t.Errorf("isOwnSetting(%q) = %v, want %v", c, got, want)
+		}
+	}
 }

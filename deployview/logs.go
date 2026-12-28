@@ -21,24 +21,47 @@ const maxLines = 5000
 type logs struct{ *view }
 
 // lines are the ones kept, first being the number of the oldest, so that a line keeps its identity as older ones go.
+// When full (len(all) == maxLines), all is a ring buffer whose oldest entry is at head.
 type lines struct {
 	first int
+	head  int
 	all   []deployer.LogLine
 	// several says that they come from more than one instance, which is when its name is worth the room.
 	several bool
 }
 
+func (l lines) at(i int) deployer.LogLine {
+	if i < 0 || i >= len(l.all) {
+		return deployer.LogLine{}
+	}
+	idx := l.head + i
+	if idx >= len(l.all) {
+		idx -= len(l.all)
+	}
+	return l.all[idx]
+}
+
 // tail carries lines from the goroutine reading them to the engine, many at a time: a busy app prints faster than a screen can follow.
 type tail struct {
-	mu      sync.Mutex
-	pending []deployer.LogLine
-	posted  bool
-	hidden  *redact.Redactor
+	mu        sync.Mutex
+	pending   []deployer.LogLine
+	posted    bool
+	hidden    *redact.Redactor
+	lastRaw   string
+	lastClean string
+	hasLast   bool
 }
 
 // add keeps line for the next take, and reports whether the caller has to ask for one.
 func (t *tail) add(line deployer.LogLine) bool {
-	line.Instance, line.Text = printable.Text(line.Instance, ""), printable.LogLine(t.hidden.String(line.Text))
+	if t.hasLast && line.Instance == t.lastRaw {
+		line.Instance = t.lastClean
+	} else {
+		clean := printable.Text(line.Instance, "")
+		t.lastRaw, t.lastClean, t.hasLast = line.Instance, clean, true
+		line.Instance = clean
+	}
+	line.Text = printable.LogLine(t.hidden.String(line.Text))
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.pending = append(t.pending, line)
@@ -77,6 +100,17 @@ func (l lines) with(more []deployer.LogLine) lines {
 				l.all = l.all[:maxLines]
 			}
 			copy(l.all, more[len(more)-maxLines:])
+			l.head = 0
+		} else if len(l.all) == maxLines {
+			// Steady-state ring overwrite: O(len(more)) instead of O(maxLines).
+			n := copy(l.all[l.head:], more)
+			if n < len(more) {
+				copy(l.all, more[n:])
+			}
+			l.head += len(more)
+			if l.head >= maxLines {
+				l.head -= maxLines
+			}
 		} else {
 			keep := len(l.all) - drop
 			if cap(l.all) < maxLines {
@@ -89,10 +123,11 @@ func (l lines) with(more []deployer.LogLine) lines {
 				copy(l.all, l.all[drop:drop+keep])
 				copy(l.all[keep:], more)
 			}
+			l.head = 0
 		}
 	}
 	if !l.several && len(l.all) > 0 {
-		base := l.all[0].Instance
+		base := l.at(0).Instance
 		for _, m := range more {
 			if m.Instance != base {
 				l.several = true
@@ -141,10 +176,7 @@ func (l logs) Render(cx *core.Scope) core.Node {
 
 	several := core.NewMemo(cx, func() bool { return kept.Get().several })
 	at := func(i int) deployer.LogLine {
-		if all := kept.Get().all; i < len(all) {
-			return all[i]
-		}
-		return deployer.LogLine{}
+		return kept.Get().at(i)
 	}
 	return core.View{Style: ui.FillRest, Children: []core.Node{
 		row(10, core.Symmetric(10, gutter),
@@ -202,16 +234,20 @@ func (l lines) text() string {
 	var b strings.Builder
 	b.Grow(size)
 	var tbuf [32]byte
-	for _, line := range l.all {
-		if !line.Time.IsZero() {
-			b.Write(line.Time.AppendFormat(tbuf[:0], time.RFC3339))
+	writeLines := func(seg []deployer.LogLine) {
+		for _, line := range seg {
+			if !line.Time.IsZero() {
+				b.Write(line.Time.AppendFormat(tbuf[:0], time.RFC3339))
+				b.WriteByte(' ')
+			}
+			b.WriteString(line.Instance)
 			b.WriteByte(' ')
+			b.WriteString(line.Text)
+			b.WriteByte('\n')
 		}
-		b.WriteString(line.Instance)
-		b.WriteByte(' ')
-		b.WriteString(line.Text)
-		b.WriteByte('\n')
 	}
+	writeLines(l.all[l.head:])
+	writeLines(l.all[:l.head])
 	return b.String()
 }
 

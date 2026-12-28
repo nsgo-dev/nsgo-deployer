@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -140,13 +140,43 @@ func secretRef(e corev1.EnvVar) *corev1.SecretKeySelector {
 
 // escape writes the value of a plain variable, or an argument of the command, so that the container gets it unchanged: Kubernetes replaces $(NAME) and turns $$ into $. It leaves the value of a secret alone. Before 1.36 it also breaks the letter after a $ if that is not ASCII. A single $ before anything else means itself and stays, so an app that has one does not change.
 func escape(v string) string {
-	if strings.IndexByte(v, '$') < 0 {
+	idx := strings.IndexByte(v, '$')
+	if idx < 0 {
 		return v
 	}
-	return special.ReplaceAllStringFunc(v, func(s string) string { return strings.ReplaceAll(s, "$", "$$") })
+	var b strings.Builder
+	last := 0
+	for i := idx; i < len(v); {
+		j := i + 1
+		for j < len(v) && v[j] == '$' {
+			j++
+		}
+		run := j - i
+		if run >= 2 || (j < len(v) && (v[j] == '(' || v[j] >= utf8.RuneSelf)) {
+			if b.Cap() == 0 {
+				b.Grow(len(v) + run)
+			}
+			b.WriteString(v[last:i])
+			for range 2 * run {
+				b.WriteByte('$')
+			}
+			last = j
+		}
+		if j >= len(v) {
+			break
+		}
+		next := strings.IndexByte(v[j:], '$')
+		if next < 0 {
+			break
+		}
+		i = j + next
+	}
+	if last == 0 {
+		return v
+	}
+	b.WriteString(v[last:])
+	return b.String()
 }
-
-var special = regexp.MustCompile(`\$\$+|\$\(|\$[^\x00-\x7F]`)
 
 // literal returns what the container gets for the value of a plain variable or an argument. ok is false if that depends on other variables.
 func literal(v string) (out string, ok bool) {
@@ -169,12 +199,12 @@ func literal(v string) (out string, ok bool) {
 
 // plainEnv returns the variables in a record that came from an App, not from a patch.
 func plainEnv(record map[string]any, container string) map[string]string {
-	out := map[string]string{}
 	names, _ := record["env"].([]any)
-	env := containerOf(record, container)["env"]
+	out := make(map[string]string, len(names))
+	envByName := namedMap(containerOf(record, container)["env"])
 	for _, n := range names {
 		if name, ok := n.(string); ok {
-			out[name], _ = named(env, name)["value"].(string)
+			out[name], _ = envByName[name]["value"].(string)
 		}
 	}
 	return out
@@ -197,16 +227,16 @@ func plainArgs(record map[string]any, container string) []string {
 // mixed lists the variables that someone else changed to a kind that cannot be merged with the one we want.
 func (l *live) mixed(w *want) []string {
 	var out []string
-	wanted := containerOf(podTemplate(w.deployment), l.container)["env"]
-	sent := containerOf(l.record, l.container)["env"]
+	wanted := namedMap(containerOf(podTemplate(w.deployment), l.container)["env"])
+	sent := namedMap(containerOf(l.record, l.container)["env"])
 	for _, e := range l.env {
-		m := named(wanted, e.Name)
+		m := wanted[e.Name]
 		_, plain := m["value"]
 		if m == nil || plain == (e.ValueFrom == nil) && (plain || secretRef(e) != nil) {
 			continue
 		}
 		// What we sent ourselves, apply replaces without help.
-		before := named(sent, e.Name)
+		before := sent[e.Name]
 		if v, ok := before["value"]; ok && e.ValueFrom == nil && v == e.Value {
 			continue
 		}
@@ -251,12 +281,31 @@ func elements(v any) []map[string]any {
 }
 
 func named(v any, name string) map[string]any {
-	for _, m := range elements(v) {
-		if m["name"] == name {
+	l, _ := v.([]any)
+	for _, e := range l {
+		if m, ok := e.(map[string]any); ok && m["name"] == name {
 			return m
 		}
 	}
 	return nil
+}
+
+func namedMap(v any) map[string]map[string]any {
+	l, _ := v.([]any)
+	if len(l) == 0 {
+		return nil
+	}
+	out := make(map[string]map[string]any, len(l))
+	for _, e := range l {
+		if m, ok := e.(map[string]any); ok {
+			if name, ok := m["name"].(string); ok {
+				if _, dup := out[name]; !dup {
+					out[name] = m
+				}
+			}
+		}
+	}
+	return out
 }
 
 func portEntry(ports []map[string]any, key string, port int) map[string]any {
@@ -682,9 +731,10 @@ func applyPatch(doc map[string]any, patch []byte, container string) (map[string]
 	if a["args"] != nil {
 		errs = append(errs, check(path+".args", a["args"], b["args"]))
 	}
+	bEnv := namedMap(b["env"])
 	for _, e := range elements(a["env"]) {
 		name := e["name"].(string)
-		errs = append(errs, check(path+".env["+name+"]", e, named(b["env"], name)))
+		errs = append(errs, check(path+".env["+name+"]", e, bEnv[name]))
 	}
 	return out, errors.Join(errs...)
 }
@@ -921,10 +971,10 @@ func (l *live) warnings(w *want, after *unstructured.Unstructured) []string {
 			}
 		}
 	}
-	declared := containerOf(podTemplate(w.deployment), l.container)["env"]
+	declared := namedMap(containerOf(podTemplate(w.deployment), l.container)["env"])
 	var foreign []string
 	for _, e := range elements(containerOf(podTemplate(after.Object), l.container)["env"]) {
-		if name, _ := e["name"].(string); named(declared, name) == nil {
+		if name, _ := e["name"].(string); declared[name] == nil {
 			foreign = append(foreign, name)
 		}
 	}
@@ -1024,18 +1074,44 @@ func (t *Target) fields(o *object, l *live, preview *unstructured.Unstructured, 
 }
 
 // visible drops the parts of an object that the cluster keeps for itself, and our own record, which repeats the template.
+// Only the top-level map, metadata, and metadata.annotations are shallow-copied; spec is left untouched (read-only).
 func visible(object map[string]any) map[string]any {
-	c := (&unstructured.Unstructured{Object: object}).DeepCopy()
-	delete(c.Object, "status")
-	for _, f := range []string{"managedFields", "resourceVersion", "uid", "generation", "creationTimestamp", "namespace"} {
-		unstructured.RemoveNestedField(c.Object, "metadata", f)
+	if object == nil {
+		return nil
 	}
-	annotations := c.GetAnnotations()
-	maps.DeleteFunc(annotations, func(k, _ string) bool {
-		return k == templateAnnotation || strings.HasPrefix(k, "deployment.kubernetes.io/")
-	})
-	c.SetAnnotations(annotations)
-	return c.Object
+	out := make(map[string]any, len(object))
+	for k, v := range object {
+		if k == "status" {
+			continue
+		}
+		out[k] = v
+	}
+	meta, ok := out["metadata"].(map[string]any)
+	if !ok {
+		return out
+	}
+	m := make(map[string]any, len(meta))
+	for k, v := range meta {
+		switch k {
+		case "managedFields", "resourceVersion", "uid", "generation", "creationTimestamp", "namespace":
+			continue
+		case "annotations":
+			if ann, ok := v.(map[string]any); ok {
+				filtered := make(map[string]any, len(ann))
+				for ak, av := range ann {
+					if ak == templateAnnotation || strings.HasPrefix(ak, "deployment.kubernetes.io/") {
+						continue
+					}
+					filtered[ak] = av
+				}
+				m["annotations"] = filtered
+			}
+			continue
+		}
+		m[k] = v
+	}
+	out["metadata"] = m
+	return out
 }
 
 // preview asks the API server what the object would look like. Nothing is saved.

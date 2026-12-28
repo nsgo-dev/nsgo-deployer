@@ -97,9 +97,12 @@ func normal(repository string) string {
 }
 
 func sameImage(a, b string) bool {
+	if a == b {
+		return true
+	}
 	ar, at, ad := split(a)
 	br, bt, bd := split(b)
-	return at == bt && ad == bd && normal(ar) == normal(br)
+	return at == bt && ad == bd && (ar == br || normal(ar) == normal(br))
 }
 
 // find returns the images of all containers in the files Argo CD reads. It follows the rules of Kustomize for images, names and patches that name a container. It does not know replacements, JSON patches and plugins, so a caller has to compare the result with what runs.
@@ -115,14 +118,17 @@ func find(ctx context.Context, t tree, s source) ([]record, error) {
 func choose(rs []record, live string) ([]record, error) {
 	var out []record
 	var same, all []string // images of the same repository, and all
-	repository, _, _ := split(live)
+	liveRepo, liveTag, liveDigest := split(live)
+	normLive := normal(liveRepo)
 	for _, r := range rs {
-		all = append(all, r.image())
-		if normal(r.repository) == normal(repository) {
-			same = append(same, r.image())
-		}
-		if sameImage(r.image(), live) {
-			out = append(out, r)
+		img := r.image()
+		all = append(all, img)
+		sameRepo := r.repository == liveRepo || normal(r.repository) == normLive
+		if sameRepo {
+			same = append(same, img)
+			if r.tag == liveTag && r.digest == liveDigest {
+				out = append(out, r)
+			}
 		}
 	}
 	switch {
@@ -133,9 +139,15 @@ func choose(rs []record, live string) ([]record, error) {
 	case len(out) == 0:
 		return nil, fmt.Errorf("the manifests name %s, and not %s", some(same), live)
 	}
+	outIDs := make(map[id]struct{}, len(out))
+	for _, o := range out {
+		outIDs[o.id] = struct{}{}
+	}
 	for _, r := range rs {
-		if slices.ContainsFunc(out, func(o record) bool { return o.id == r.id }) && !sameImage(r.image(), live) {
-			return nil, fmt.Errorf("%s is used more than once, with the images %s and %s", r.file, live, r.image())
+		if _, ok := outIDs[r.id]; ok {
+			if !(r.tag == liveTag && r.digest == liveDigest && (r.repository == liveRepo || normal(r.repository) == normLive)) {
+				return nil, fmt.Errorf("%s is used more than once, with the images %s and %s", r.file, live, r.image())
+			}
 		}
 	}
 	return out, nil
@@ -726,18 +738,19 @@ func (c change) apply(rs []record) error {
 	if err != nil {
 		return fmt.Errorf("%s: %s: %w", c.at.file, c.at.path, err)
 	}
+	newNameHasSep := strings.ContainsAny(c.newName, ":@")
 	for i := range rs {
 		r := &rs[i]
-		c.set(r, name)
+		c.set(r, name, newNameHasSep)
 		// Kustomize goes over the usual fields twice, so they get a suffix twice.
-		if usual.MatchString(r.path) {
-			c.set(r, name)
+		if isUsual(r.path) {
+			c.set(r, name, newNameHasSep)
 		}
 	}
 	return nil
 }
 
-func (c change) set(r *record, name *regexp.Regexp) {
+func (c change) set(r *record, name *regexp.Regexp, newNameHasSep bool) {
 	if !name.MatchString(r.image()) {
 		return
 	}
@@ -750,11 +763,33 @@ func (c change) set(r *record, name *regexp.Regexp) {
 	case c.tagSuffix != "":
 		r.tag, r.digest = r.tag+c.tagSuffix, ""
 	}
-	r.repository, r.tag, r.digest = split(r.image()) // newName may have a tag
+	if newNameHasSep {
+		r.repository, r.tag, r.digest = split(r.image()) // newName may have a tag
+	}
 	r.at = c.at
 }
 
-var usual = regexp.MustCompile(`^(items\[\d+\]\.)?spec\.(template\.spec\.)?(containers|initContainers)\[`)
+// isUsual matches ^(items\[\d+\]\.)?spec\.(template\.spec\.)?(containers|initContainers)\[.
+func isUsual(path string) bool {
+	if rest, ok := strings.CutPrefix(path, "items["); ok {
+		i := 0
+		for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+			i++
+		}
+		if i == 0 || i+1 >= len(rest) || rest[i] != ']' || rest[i+1] != '.' {
+			return false
+		}
+		path = rest[i+2:]
+	}
+	rest, ok := strings.CutPrefix(path, "spec.")
+	if !ok {
+		return false
+	}
+	if after, ok := strings.CutPrefix(rest, "template.spec."); ok {
+		rest = after
+	}
+	return strings.HasPrefix(rest, "containers[") || strings.HasPrefix(rest, "initContainers[")
+}
 
 // setting is an .argocd-source file. Each is merged into the source of the Application.
 type setting struct {
@@ -908,45 +943,104 @@ func literals(file string, docs []*yaml.Node) []record {
 	return out
 }
 
+// hasContainerKey reports whether n contains any sequence mapped under "containers" or "initContainers".
+func hasContainerKey(n *yaml.Node) bool {
+	switch n.Kind {
+	case yaml.SequenceNode:
+		for _, e := range n.Content {
+			if (e.Kind == yaml.MappingNode || e.Kind == yaml.SequenceNode) && hasContainerKey(e) {
+				return true
+			}
+		}
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			v := n.Content[i+1]
+			if v.Kind == yaml.SequenceNode {
+				if key := n.Content[i].Value; key == "containers" || key == "initContainers" {
+					return true
+				}
+				if hasContainerKey(v) {
+					return true
+				}
+			} else if v.Kind == yaml.MappingNode && hasContainerKey(v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // containers calls found for the image of every element of a list named containers or initContainers.
 func containers(n *yaml.Node, at string, found func(path string, image *yaml.Node)) {
 	switch n.Kind {
 	case yaml.SequenceNode:
+		if !hasContainerKey(n) {
+			return
+		}
 		names := indexes(n)
 		for i, e := range n.Content {
-			containers(e, at+names[i], found)
+			if (e.Kind == yaml.MappingNode || e.Kind == yaml.SequenceNode) && hasContainerKey(e) {
+				containers(e, at+names[i], found)
+			}
 		}
 	case yaml.MappingNode:
 		for i := 0; i+1 < len(n.Content); i += 2 {
-			key, v := n.Content[i].Value, n.Content[i+1]
-			p := key
-			if at != "" && !strings.HasSuffix(at, ".") {
-				p = "." + key
-			}
-			p = at + p
-			containers(v, p, found)
-			if v.Kind != yaml.SequenceNode || key != "containers" && key != "initContainers" {
+			v := n.Content[i+1]
+			if v.Kind != yaml.MappingNode && v.Kind != yaml.SequenceNode {
 				continue
 			}
-			names := indexes(v)
-			for i, e := range v.Content {
-				if _, image := get(e, "image"); scalar(image) != "" {
-					found(p+names[i]+".image", image)
-				}
+			key := n.Content[i].Value
+			isContainerList := v.Kind == yaml.SequenceNode && (key == "containers" || key == "initContainers")
+			if !isContainerList && !hasContainerKey(v) {
+				continue
 			}
+			p := key
+			if at != "" && !strings.HasSuffix(at, ".") {
+				p = at + "." + key
+			} else if at != "" {
+				p = at + key
+			}
+			if isContainerList {
+				names := indexes(v)
+				for j, e := range v.Content {
+					if (e.Kind == yaml.MappingNode || e.Kind == yaml.SequenceNode) && hasContainerKey(e) {
+						containers(e, p+names[j], found)
+					}
+				}
+				for j, e := range v.Content {
+					if _, image := get(e, "image"); scalar(image) != "" {
+						found(p+names[j]+".image", image)
+					}
+				}
+				continue
+			}
+			containers(v, p, found)
 		}
 	}
 }
 
 // indexes names each element of a list by its name if no other one has it, so that the path stays the same when one is added before it.
 func indexes(list *yaml.Node) []string {
-	count := map[string]int{}
-	for _, e := range list.Content {
-		count[text(e, "name")]++
+	n := len(list.Content)
+	if n == 0 {
+		return nil
 	}
-	out := make([]string, len(list.Content))
+	if n == 1 {
+		if name := text(list.Content[0], "name"); name != "" {
+			return []string{"[" + name + "]"}
+		}
+		return []string{"[0]"}
+	}
+	raw := make([]string, n)
+	count := make(map[string]int, n)
 	for i, e := range list.Content {
-		if name := text(e, "name"); name != "" && count[name] == 1 {
+		name := text(e, "name")
+		raw[i] = name
+		count[name]++
+	}
+	out := make([]string, n)
+	for i, name := range raw {
+		if name != "" && count[name] == 1 {
 			out[i] = "[" + name + "]"
 		} else {
 			out[i] = "[" + strconv.Itoa(i) + "]"

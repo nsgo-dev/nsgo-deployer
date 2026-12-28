@@ -2,9 +2,13 @@ package argocd
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
+	k8syaml "sigs.k8s.io/yaml"
 )
 
 const newDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -326,5 +330,40 @@ func TestEditRefuses(t *testing.T) {
 				t.Errorf("got %v, %v, want %q", e, err, test.want)
 			}
 		})
+	}
+}
+
+func TestArgocdParityHelpers(t *testing.T) {
+	usualRe := regexp.MustCompile(`^(items\[\d+\]\.)?spec\.(template\.spec\.)?(containers|initContainers)\[`)
+	paths := []string{
+		"spec.containers[web].image",
+		"spec.initContainers[0].image",
+		"spec.template.spec.containers[web].image",
+		"spec.template.spec.initContainers[migrate].image",
+		"items[0].spec.template.spec.containers[web].image",
+		"items[12].spec.containers[a].image",
+		"items[].spec.containers[a].image",
+		"spec.jobTemplate.spec.template.spec.containers[a].image",
+		"containers[web].image",
+	}
+	for _, p := range paths {
+		if got, want := isUsual(p), usualRe.MatchString(p); got != want {
+			t.Errorf("isUsual(%q) = %v, want %v", p, got, want)
+		}
+	}
+	plainCases := []string{
+		"2.9.0", "1.2.3-rc1", "0.0.1", "1.10", "0123", "2", "1e3",
+		"on", "off", "yes", "no", "true", "false", "null", "~", "2026-12-27",
+		"sha256:0123456789abcdef", "sha256:abc", "sha256:", "sha256:xyz",
+		"acme/web", "ghcr.io/acme/web:2.9.0", "ghcr.io/acme/web@sha256:abc", "acme/web:", "acme/web: 1",
+		"1:20", "1.2.", "1..2", "v1.2.3",
+	}
+	for _, v := range plainCases {
+		var a, b struct{ V any }
+		doc := []byte("v: " + v)
+		want := yaml.Unmarshal(doc, &a) == nil && a.V == v && k8syaml.Unmarshal(doc, &b) == nil && b.V == v
+		if got := plain(v); got != want {
+			t.Errorf("plain(%q) = %v, want %v", v, got, want)
+		}
 	}
 }

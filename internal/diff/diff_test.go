@@ -62,3 +62,16 @@ func TestFields(t *testing.T) {
 		t.Errorf("edge cases:\ngot  %+v, %v\nwant %+v", got, err, want)
 	}
 }
+
+func TestCmpBracketedParity(t *testing.T) {
+	names := []string{"A", "FOO", "FOO-1", "FOO_1", "FOO]", "FOO]x", "FOO[1", "VAR_01", "VAR_10", "z"}
+	for _, a := range names {
+		for _, b := range names {
+			got := cmpBracketed(a, b)
+			want := strings.Compare("["+a+"]", "["+b+"]")
+			if (got < 0) != (want < 0) || (got > 0) != (want > 0) || (got == 0) != (want == 0) {
+				t.Errorf("cmpBracketed(%q, %q) = %d, want %d", a, b, got, want)
+			}
+		}
+	}
+}

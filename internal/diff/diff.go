@@ -27,23 +27,35 @@ func Fields(before, after any, show func(path string) bool) ([]deployer.FieldCha
 	if err != nil {
 		return nil, err
 	}
-	var out []deployer.FieldChange
-	walk("", b, a, func(path string, old, new any) {
-		var f deployer.FieldChange
-		f.Path = path
-		if show(path) {
-			f.Old, f.New = value(old), value(new)
-		} else {
-			if old != nil {
-				f.Old = redact.Mask
-			}
-			if new != nil {
-				f.New = redact.Mask
-			}
+	w := diffWalker{
+		show: show,
+		buf:  make([]byte, 0, 128),
+	}
+	w.walk(b, a)
+	return w.out, nil
+}
+
+type diffWalker struct {
+	show func(path string) bool
+	buf  []byte
+	out  []deployer.FieldChange
+}
+
+func (w *diffWalker) emit(old, new any) {
+	path := string(w.buf)
+	var f deployer.FieldChange
+	f.Path = path
+	if w.show(path) {
+		f.Old, f.New = value(old), value(new)
+	} else {
+		if old != nil {
+			f.Old = redact.Mask
 		}
-		out = append(out, f)
-	})
-	return out, nil
+		if new != nil {
+			f.New = redact.Mask
+		}
+	}
+	w.out = append(w.out, f)
 }
 
 func normalize(v any) (any, error) {
@@ -54,7 +66,7 @@ func normalize(v any) (any, error) {
 	return out, err
 }
 
-// normalizeValue converts JSON-native trees in place without a marshal/unmarshal round trip, falling back to encoding/json for structs and other Go types.
+// normalizeValue validates JSON-native trees in place without cloning maps/slices or round-tripping through encoding/json, falling back to encoding/json for structs and other Go types.
 func normalizeValue(v any) (any, bool, error) {
 	switch v := v.(type) {
 	case nil:
@@ -67,10 +79,13 @@ func normalizeValue(v any) (any, bool, error) {
 		}
 		return v, false, nil
 	case int:
-		return float64(v), true, nil
+		if int64(v) >= -(1<<53) && int64(v) <= (1<<53) {
+			return v, false, nil
+		}
+		return normalizeJSON(v)
 	case int64:
 		if v >= -(1<<53) && v <= (1<<53) {
-			return float64(v), true, nil
+			return v, false, nil
 		}
 		return normalizeJSON(v)
 	case map[string]any:
@@ -156,51 +171,115 @@ func isNamedSlice(s []any) bool {
 	return name != ""
 }
 
-func walk(path string, before, after any, emit func(path string, old, new any)) {
+// namedMap indexes a slice by unique non-empty "name" without allocating "[name]" strings.
+// Returns (nil, false) if any element is not an object with a unique non-empty "name".
+func namedMap(s []any) (map[string]any, bool) {
+	if len(s) == 0 {
+		return nil, true
+	}
+	out := make(map[string]any, len(s))
+	for _, c := range s {
+		m, ok := c.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		name, ok := m["name"].(string)
+		if !ok || name == "" {
+			return nil, false
+		}
+		if _, dup := out[name]; dup {
+			return nil, false
+		}
+		out[name] = c
+	}
+	return out, true
+}
+
+// cmpBracketed compares "["+a+"]" and "["+b+"]" lexicographically without allocations.
+func cmpBracketed(a, b string) int {
+	n := min(len(a), len(b))
+	for i := range n {
+		if a[i] != b[i] {
+			if a[i] < b[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	if len(a) == len(b) {
+		return 0
+	}
+	if len(a) < len(b) {
+		if ']' <= b[n] {
+			return -1
+		}
+		return 1
+	}
+	if a[n] < ']' {
+		return -1
+	}
+	return 1
+}
+
+func (w *diffWalker) walk(before, after any) {
 	// Fast path for plain JSON objects without keys that require bracket escaping.
 	bmRaw, bIsObj := before.(map[string]any)
 	amRaw, aIsObj := after.(map[string]any)
 	if (bIsObj || before == nil) && (aIsObj || after == nil) && (bIsObj || aIsObj) {
 		if len(bmRaw) == 0 && len(amRaw) == 0 {
 			if (before == nil) != (after == nil) {
-				emit(path, before, after)
+				w.emit(before, after)
 			}
 			return
 		}
 		if !needsKeyEscape(bmRaw) && !needsKeyEscape(amRaw) {
-			keys := make([]string, 0, max(len(bmRaw), len(amRaw)))
-			for k := range bmRaw {
-				keys = append(keys, k)
-			}
-			for k := range amRaw {
-				if _, ok := bmRaw[k]; !ok {
+			var keys []string
+			for k, bv := range bmRaw {
+				if av := amRaw[k]; !equalValue(bv, av) {
 					keys = append(keys, k)
 				}
 			}
-			slices.Sort(keys)
-			for _, k := range keys {
-				p := k
-				if path != "" {
-					p = path + "." + k
+			for k, av := range amRaw {
+				if _, ok := bmRaw[k]; !ok && av != nil {
+					keys = append(keys, k)
 				}
-				walk(p, bmRaw[k], amRaw[k], emit)
+			}
+			if len(keys) == 0 {
+				return
+			}
+			if len(keys) > 1 {
+				slices.Sort(keys)
+			}
+			prev := len(w.buf)
+			for _, k := range keys {
+				if prev > 0 {
+					w.buf = append(w.buf, '.')
+				}
+				w.buf = append(w.buf, k...)
+				w.walk(bmRaw[k], amRaw[k])
+				w.buf = w.buf[:prev]
 			}
 			return
 		}
 	}
 
-	// Fast path for small indexed slices where numeric order matches lexicographical "[0]".."[9]" order.
+	// Fast paths for slices.
 	bsRaw, bIsSlice := before.([]any)
 	asRaw, aIsSlice := after.([]any)
 	if (bIsSlice || before == nil) && (aIsSlice || after == nil) && (bIsSlice || aIsSlice) {
 		if len(bsRaw) == 0 && len(asRaw) == 0 {
 			if (before == nil) != (after == nil) {
-				emit(path, before, after)
+				w.emit(before, after)
 			}
 			return
 		}
+		if len(bsRaw) == len(asRaw) && sliceEqual(bsRaw, asRaw) {
+			return
+		}
 		n := max(len(bsRaw), len(asRaw))
-		if n <= len(indexSegs) && !isNamedSlice(bsRaw) && !isNamedSlice(asRaw) {
+		bNamed, aNamed := isNamedSlice(bsRaw), isNamedSlice(asRaw)
+		if n <= len(indexSegs) && !bNamed && !aNamed {
+			prev := len(w.buf)
 			for i := range n {
 				var bv, av any
 				if i < len(bsRaw) {
@@ -209,9 +288,46 @@ func walk(path string, before, after any, emit func(path string, old, new any)) 
 				if i < len(asRaw) {
 					av = asRaw[i]
 				}
-				walk(path+indexSegs[i], bv, av, emit)
+				if equalValue(bv, av) {
+					continue
+				}
+				w.buf = append(w.buf, indexSegs[i]...)
+				w.walk(bv, av)
+				w.buf = w.buf[:prev]
 			}
 			return
+		}
+		if (bNamed || len(bsRaw) == 0) && (aNamed || len(asRaw) == 0) {
+			bm, bOK := namedMap(bsRaw)
+			am, aOK := namedMap(asRaw)
+			if bOK && aOK {
+				var names []string
+				for k, bv := range bm {
+					if av := am[k]; !equalValue(bv, av) {
+						names = append(names, k)
+					}
+				}
+				for k, av := range am {
+					if _, ok := bm[k]; !ok && av != nil {
+						names = append(names, k)
+					}
+				}
+				if len(names) == 0 {
+					return
+				}
+				if len(names) > 1 {
+					slices.SortFunc(names, cmpBracketed)
+				}
+				prev := len(w.buf)
+				for _, k := range names {
+					w.buf = append(w.buf, '[')
+					w.buf = append(w.buf, k...)
+					w.buf = append(w.buf, ']')
+					w.walk(bm[k], am[k])
+					w.buf = w.buf[:prev]
+				}
+				return
+			}
 		}
 	}
 
@@ -221,28 +337,35 @@ func walk(path string, before, after any, emit func(path string, old, new any)) 
 		// An empty container that appears or disappears has no leaf to report it.
 		if len(bm) == 0 && len(am) == 0 {
 			if (before == nil) != (after == nil) {
-				emit(path, before, after)
+				w.emit(before, after)
 			}
 			return
 		}
-		keys := make([]string, 0, max(len(bm), len(am)))
-		for k := range bm {
-			keys = append(keys, k)
-		}
-		for k := range am {
-			if _, ok := bm[k]; !ok {
+		var keys []string
+		for k, bv := range bm {
+			if av := am[k]; !equalValue(bv, av) {
 				keys = append(keys, k)
 			}
 		}
-		slices.Sort(keys)
-		for _, k := range keys {
-			p := k
-			if path != "" && k[0] != '[' {
-				p = path + "." + k
-			} else if path != "" {
-				p = path + k
+		for k, av := range am {
+			if _, ok := bm[k]; !ok && av != nil {
+				keys = append(keys, k)
 			}
-			walk(p, bm[k], am[k], emit)
+		}
+		if len(keys) == 0 {
+			return
+		}
+		if len(keys) > 1 {
+			slices.Sort(keys)
+		}
+		prev := len(w.buf)
+		for _, k := range keys {
+			if prev > 0 && k[0] != '[' {
+				w.buf = append(w.buf, '.')
+			}
+			w.buf = append(w.buf, k...)
+			w.walk(bm[k], am[k])
+			w.buf = w.buf[:prev]
 		}
 		return
 	}
@@ -250,8 +373,20 @@ func walk(path string, before, after any, emit func(path string, old, new any)) 
 		return
 	}
 	if text(before) != text(after) || (before == nil) != (after == nil) {
-		emit(path, before, after)
+		w.emit(before, after)
 	}
+}
+
+func toNumber(v any) (float64, bool) {
+	switch v := v.(type) {
+	case float64:
+		return v, true
+	case int:
+		return float64(v), true
+	case int64:
+		return float64(v), true
+	}
+	return 0, false
 }
 
 func leafEqual(a, b any) bool {
@@ -266,10 +401,63 @@ func leafEqual(a, b any) bool {
 		bv, ok := b.(bool)
 		return ok && av == bv
 	case float64:
-		bv, ok := b.(float64)
+		bv, ok := toNumber(b)
 		return ok && av == bv && (av != 0 || math.Signbit(av) == math.Signbit(bv))
+	case int:
+		bv, ok := toNumber(b)
+		af := float64(av)
+		return ok && af == bv && (af != 0 || !math.Signbit(bv))
+	case int64:
+		bv, ok := toNumber(b)
+		af := float64(av)
+		return ok && af == bv && (af != 0 || !math.Signbit(bv))
 	}
 	return false
+}
+
+// equalValue reports whether two normalized JSON values are provably identical.
+func equalValue(a, b any) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	switch av := a.(type) {
+	case string:
+		bv, ok := b.(string)
+		return ok && av == bv
+	case bool:
+		bv, ok := b.(bool)
+		return ok && av == bv
+	case float64, int, int64:
+		return leafEqual(a, b)
+	case map[string]any:
+		bv, ok := b.(map[string]any)
+		if !ok || len(av) != len(bv) {
+			return false
+		}
+		for k, c := range av {
+			d, exists := bv[k]
+			if !exists || !equalValue(c, d) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		bv, ok := b.([]any)
+		if !ok || len(av) != len(bv) {
+			return false
+		}
+		return sliceEqual(av, bv)
+	}
+	return false
+}
+
+func sliceEqual(a, b []any) bool {
+	for i := range a {
+		if !equalValue(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // children returns the parts of an object or array keyed by path segment.
@@ -338,6 +526,10 @@ func text(v any) string {
 		return v
 	case bool:
 		return strconv.FormatBool(v)
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
 	case float64:
 		if v == math.Trunc(v) && v >= -1e15 && v <= 1e15 && (v != 0 || !math.Signbit(v)) {
 			return strconv.FormatInt(int64(v), 10)

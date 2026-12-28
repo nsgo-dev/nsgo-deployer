@@ -3,6 +3,8 @@ package fly
 import (
 	"fmt"
 	"testing"
+
+	"github.com/nsgo-dev/nsgo-deployer"
 )
 
 func sampleMachineConfig(image string, envCount int, mutate bool) map[string]any {
@@ -61,4 +63,52 @@ func BenchmarkCompareAndMasked(b *testing.B) {
 			b.Fatal("empty")
 		}
 	}
+}
+
+func BenchmarkRenderAndRedactJSON(b *testing.B) {
+	t := &Target{
+		cfg: Config{
+			Org:          "personal",
+			Region:       "nrt",
+			CPUs:         2,
+			MemoryMB:     512,
+			Public:       true,
+			MachinePatch: []byte(`{"auto_destroy":false,"metrics":{"port":9091,"path":"/metrics"}}`),
+		},
+	}
+	t.hide("sk_live_0123456789abcdef", "postgres://user:pass@host/db", "jwt-secret-key-value")
+	live := sampleMachineConfig("ghcr.io/acme/web:v1", 30, false)
+	env := make(map[string]string, 30)
+	for i := range 30 {
+		env[fmt.Sprintf("APP_VAR_%02d", i)] = fmt.Sprintf("val-%d", i)
+	}
+	app := deployer.App{
+		Name:       "web",
+		Image:      "ghcr.io/acme/web:v2",
+		Env:        env,
+		Secrets:    map[string]deployer.Secret{"API_KEY": deployer.NewSecret("sk_live_0123456789abcdef")},
+		Command:    []string{"/app/web", "--addr", ":8080"},
+		Port:       8080,
+		HealthPath: "/healthz",
+	}
+	b.Run("Render", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			cfg, err := t.render(app, live)
+			if err != nil || cfg == nil {
+				b.Fatal(cfg, err)
+			}
+		}
+	})
+	envNames := sortedKeys(env)
+	show := visible(envNames, patchPaths(t.cfg.MachinePatch), true)
+	doc := masked(live, show)
+	b.Run("RedactJSON_Clean", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if out := t.redactJSON(doc); len(out) == 0 {
+				b.Fatal("empty")
+			}
+		}
+	})
 }
