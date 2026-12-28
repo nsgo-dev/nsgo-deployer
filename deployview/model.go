@@ -448,6 +448,9 @@ func (r *review) notRunning() bool {
 
 // sameImage reports whether a and b name one image, as acme/web:1 and docker.io/acme/web:1 do.
 func sameImage(a, b string) bool {
+	if a == b {
+		return true
+	}
 	x, errA := reference.ParseDockerRef(a)
 	y, errB := reference.ParseDockerRef(b)
 	if errA != nil || errB != nil {

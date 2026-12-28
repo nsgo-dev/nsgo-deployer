@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"reflect"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -72,8 +72,19 @@ func recorded[T any](cfg map[string]any, key string) (v T) {
 	return v
 }
 
-// clone copies v through JSON, which also turns typed values into the plain ones a decoded config has.
+// clone copies v into a plain JSON-native map, avoiding a marshal/unmarshal round trip for JSON-native trees.
 func clone(v any) (map[string]any, error) {
+	if v == nil {
+		return map[string]any{}, nil
+	}
+	if m, ok := v.(map[string]any); ok {
+		if m == nil {
+			return map[string]any{}, nil
+		}
+		if out, ok := cloneMap(m); ok {
+			return out, nil
+		}
+	}
 	b, err := json.Marshal(v)
 	if err != nil {
 		return nil, err
@@ -84,6 +95,60 @@ func clone(v any) (map[string]any, error) {
 		out = map[string]any{}
 	}
 	return out, err
+}
+
+func cloneMap(m map[string]any) (map[string]any, bool) {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		cv, ok := cloneValue(v)
+		if !ok {
+			return nil, false
+		}
+		out[k] = cv
+	}
+	return out, true
+}
+
+func cloneValue(v any) (any, bool) {
+	switch v := v.(type) {
+	case nil, string, bool:
+		return v, true
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, false
+		}
+		return v, true
+	case int:
+		if int64(v) >= -(1<<53) && int64(v) <= (1<<53) {
+			return float64(v), true
+		}
+		return nil, false
+	case int64:
+		if v >= -(1<<53) && v <= (1<<53) {
+			return float64(v), true
+		}
+		return nil, false
+	case map[string]any:
+		if v == nil {
+			return nil, true
+		}
+		return cloneMap(v)
+	case []any:
+		if v == nil {
+			return nil, true
+		}
+		out := make([]any, len(v))
+		for i, c := range v {
+			cv, ok := cloneValue(c)
+			if !ok {
+				return nil, false
+			}
+			out[i] = cv
+		}
+		return out, true
+	default:
+		return nil, false
+	}
 }
 
 // overlay puts want over live. Keys of live that want does not name survive, and a nil in want removes a key. Arrays of equal length are combined element by element, so a setting added elsewhere to a service we also manage survives too.
@@ -384,7 +449,7 @@ func comparable(cfg map[string]any) map[string]any {
 	walk = func(key string, v any) any {
 		switch v := v.(type) {
 		case map[string]any:
-			out := map[string]any{}
+			out := make(map[string]any, len(v))
 			for k, c := range v {
 				if key == "env" || key == "metadata" {
 					out[k] = c
@@ -402,7 +467,16 @@ func comparable(cfg map[string]any) map[string]any {
 		case string:
 			switch key {
 			case "autostop":
-				return map[string]any{"off": false, "stop": true, "suspend": "suspend"}[v]
+				switch v {
+				case "off":
+					return false
+				case "stop":
+					return true
+				case "suspend":
+					return "suspend"
+				default:
+					return nil
+				}
 			case "interval", "timeout", "grace_period":
 				if d, err := fly.ParseDuration(v); err == nil {
 					return d.String()
@@ -434,6 +508,16 @@ func empty(v any) bool {
 	switch v := v.(type) {
 	case nil:
 		return true
+	case string:
+		return v == ""
+	case bool:
+		return !v
+	case float64:
+		return v == 0
+	case int:
+		return v == 0
+	case int64:
+		return v == 0
 	case map[string]any:
 		return len(v) == 0
 	case []any:
@@ -442,10 +526,67 @@ func empty(v any) bool {
 	return reflect.ValueOf(v).IsZero()
 }
 
-// ownSetting matches the paths this package writes itself from App and Config. They are never secret. A header or an env variable someone else added is.
-var ownSetting = regexp.MustCompile(`^(image|state|region|name|guest\.(cpu_kind|cpus|memory_mb)|restart\.policy|metadata\.` + metaApp +
-	`|init\.cmd\[\d+\]|services\[\d+\]\.(protocol|internal_port|autostart|autostop)|services\[\d+\]\.ports\[\d+\]\.(port|force_https|handlers\[\d+\])` +
-	`|(services\[\d+\]\.checks\[\d+\]|checks\.` + healthCheck + `)\.(type|method|path|port|interval|timeout|grace_period))$`)
+func trimIndexedPrefix(s, prefix string) (string, bool) {
+	rest, ok := strings.CutPrefix(s, prefix)
+	if !ok {
+		return "", false
+	}
+	i := 0
+	for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+		i++
+	}
+	if i == 0 || i >= len(rest) || rest[i] != ']' {
+		return "", false
+	}
+	return rest[i+1:], true
+}
+
+func isCheckField(s string) bool {
+	switch s {
+	case "type", "method", "path", "port", "interval", "timeout", "grace_period":
+		return true
+	}
+	return false
+}
+
+// isOwnSetting matches the paths this package writes itself from App and Config. They are never secret. A header or an env variable someone else added is.
+func isOwnSetting(path string) bool {
+	switch path {
+	case "image", "state", "region", "name",
+		"guest.cpu_kind", "guest.cpus", "guest.memory_mb",
+		"restart.policy", "metadata." + metaApp:
+		return true
+	}
+	if rest, ok := trimIndexedPrefix(path, "init.cmd["); ok {
+		return rest == ""
+	}
+	if rest, ok := strings.CutPrefix(path, "checks."+healthCheck+"."); ok {
+		return isCheckField(rest)
+	}
+	rest, ok := trimIndexedPrefix(path, "services[")
+	if !ok || !strings.HasPrefix(rest, ".") {
+		return false
+	}
+	rest = rest[1:]
+	switch rest {
+	case "protocol", "internal_port", "autostart", "autostop":
+		return true
+	}
+	if sub, ok := trimIndexedPrefix(rest, "ports["); ok && strings.HasPrefix(sub, ".") {
+		sub = sub[1:]
+		if sub == "port" || sub == "force_https" {
+			return true
+		}
+		if tail, ok := trimIndexedPrefix(sub, "handlers["); ok {
+			return tail == ""
+		}
+		return false
+	}
+	if sub, ok := trimIndexedPrefix(rest, "checks["); ok && strings.HasPrefix(sub, ".") {
+		return isCheckField(sub[1:])
+	}
+	return false
+}
 
 // visible returns which paths of a config may be shown. env holds the names whose values came from App.Env, patched the paths MachinePatch set, and command says that init.cmd came from App.Command: one that somebody else set may hold a password.
 func visible(env, patched []string, command bool) func(path string) bool {
@@ -476,7 +617,7 @@ func visible(env, patched []string, command bool) func(path string) bool {
 			_, ok := envSet[name]
 			return ok
 		}
-		return ownSetting.MatchString(path)
+		return isOwnSetting(path)
 	}
 }
 

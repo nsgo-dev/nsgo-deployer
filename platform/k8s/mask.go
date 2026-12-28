@@ -89,44 +89,128 @@ func (m *mask) shows(path string) bool {
 	return strings.HasSuffix(env, "].name") || strings.HasSuffix(env, "].valueFrom.secretKeyRef.name") || strings.HasSuffix(env, "].valueFrom.secretKeyRef.key")
 }
 
+func underBytes(path []byte, root string) bool {
+	if len(path) < len(root) {
+		return false
+	}
+	for i := range len(root) {
+		if path[i] != root[i] {
+			return false
+		}
+	}
+	return len(path) == len(root) || path[len(root)] == '.' || path[len(root)] == '['
+}
+
+func cutPrefixBytes(path []byte, prefix string) ([]byte, bool) {
+	if len(path) < len(prefix) {
+		return nil, false
+	}
+	for i := range len(prefix) {
+		if path[i] != prefix[i] {
+			return nil, false
+		}
+	}
+	return path[len(prefix):], true
+}
+
+func hasSuffixBytes(path []byte, suffix string) bool {
+	if len(path) < len(suffix) {
+		return false
+	}
+	off := len(path) - len(suffix)
+	for i := range len(suffix) {
+		if path[off+i] != suffix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *mask) showsBytes(path []byte) bool {
+	if plainFields[string(path)] {
+		return true
+	}
+	for _, p := range plainTrees {
+		if underBytes(path, p) {
+			return true
+		}
+	}
+	in, ok := cutPrefixBytes(path, m.container)
+	if !ok {
+		return false
+	}
+	for _, p := range plainContainers {
+		if underBytes(in, p) {
+			return true
+		}
+	}
+	if plainContainer[string(in)] {
+		return true
+	}
+	env, ok := cutPrefixBytes(in, ".env[")
+	if !ok {
+		return false
+	}
+	return hasSuffixBytes(env, "].name") || hasSuffixBytes(env, "].valueFrom.secretKeyRef.name") || hasSuffixBytes(env, "].valueFrom.secretKeyRef.key")
+}
+
+func (m *mask) valueBytes(path []byte, v string, known map[string]string) string {
+	if v == "" || v == diff.Shown("") {
+		return v
+	}
+	if k, ok := known[string(path)]; ok && k == v || m.showsBytes(path) {
+		return m.red.String(v)
+	}
+	return redact.Mask
+}
+
 // native renders an object with every hidden value masked.
 func (m *mask) native(object map[string]any) json.RawMessage {
-	b, err := json.Marshal(m.tree("", object))
+	buf := make([]byte, 0, 128)
+	b, err := json.Marshal(m.tree(buf, object))
 	if err != nil {
 		return nil // only strings, numbers, maps and lists go in
 	}
 	return b
 }
 
-func (m *mask) tree(path string, v any) any {
+func (m *mask) tree(path []byte, v any) any {
 	switch v := v.(type) {
 	case map[string]any:
 		out := make(map[string]any, len(v))
+		prev := len(path)
 		for k, c := range v {
-			p := k
-			if path != "" {
-				p = path + "." + k
+			if prev > 0 {
+				path = append(path, '.')
 			}
-			out[k] = m.tree(p, c)
+			path = append(path, k...)
+			out[k] = m.tree(path, c)
+			path = path[:prev]
 		}
 		return out
 	case []any:
 		out := make([]any, len(v))
+		prev := len(path)
 		for i, c := range v {
 			var key string
 			if e, ok := c.(map[string]any); ok {
 				key, _ = e["name"].(string)
 			}
-			if key == "" {
-				key = strconv.Itoa(i)
+			path = append(path, '[')
+			if key != "" {
+				path = append(path, key...)
+			} else {
+				path = strconv.AppendInt(path, int64(i), 10)
 			}
-			out[i] = m.tree(path+"["+key+"]", c)
+			path = append(path, ']')
+			out[i] = m.tree(path, c)
+			path = path[:prev]
 		}
 		return out
 	case string:
-		return m.value(path, v, m.after)
+		return m.valueBytes(path, v, m.after)
 	default:
-		if m.shows(path) {
+		if m.showsBytes(path) {
 			return v
 		}
 	}

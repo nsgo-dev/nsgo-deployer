@@ -6,6 +6,7 @@
 package fly
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -123,7 +124,17 @@ func New(cfg Config) (*Target, error) {
 
 // redactJSON hides values inside the strings of a JSON document. Replacing in its text could break it, because a hidden value can be a number such as 8080.
 func (t *Target) redactJSON(doc json.RawMessage) json.RawMessage {
+	if len(doc) == 0 {
+		return doc
+	}
 	r := t.redactor()
+	// Fast path: when there are no backslash escapes and no secret matches the raw JSON text, no string value can match.
+	if bytes.IndexByte(doc, '\\') < 0 {
+		s := string(doc)
+		if r.String(s) == s {
+			return doc
+		}
+	}
 	var walk func(v any) any
 	walk = func(v any) any {
 		switch v := v.(type) {

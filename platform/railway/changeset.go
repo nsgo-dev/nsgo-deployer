@@ -1,9 +1,9 @@
 package railway
 
 import (
+	"bytes"
 	"encoding/json"
 	"maps"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -181,11 +181,10 @@ type record struct {
 }
 
 const recordTag = "nsgo-deployer/1"
+const recordPrefix = "(" + recordTag + " "
 
 // maxWorked keeps the message, which people see in the dashboard, short.
 const maxWorked = 5
-
-var recordForm = regexp.MustCompile(`\(` + regexp.QuoteMeta(recordTag) + ` ([^()]*)\)$`)
 
 func (r record) message(app, title string) string {
 	parts := []string{"app=" + app}
@@ -225,13 +224,24 @@ func (r record) message(app, title string) string {
 
 // parseRecord returns the record in a commit message, and false if there is none for app. The closing bracket is required, so a message that was cut short counts as no record.
 func parseRecord(message, app string) (record, bool) {
-	m := recordForm.FindStringSubmatch(message)
-	if m == nil {
+	if !strings.HasSuffix(message, ")") {
+		return record{}, false
+	}
+	i := strings.LastIndex(message, recordPrefix)
+	if i < 0 {
+		return record{}, false
+	}
+	body := message[i+len(recordPrefix) : len(message)-1]
+	if strings.ContainsAny(body, "()") {
+		return record{}, false
+	}
+	// Fast reject when the target app does not appear at all.
+	if app != "" && !strings.Contains(body, "app="+app) {
 		return record{}, false
 	}
 	var r record
 	var owner string
-	for _, part := range strings.Fields(m[1]) {
+	for _, part := range strings.Fields(body) {
 		key, value, _ := strings.Cut(part, "=")
 		switch key {
 		case "app":
@@ -281,21 +291,22 @@ type history struct {
 }
 
 func readHistory(patches []patch, app, serviceID string) history {
-	patches = slices.Clone(patches)
-	slices.SortStableFunc(patches, func(a, b patch) int { return b.time().Compare(a.time()) })
+	if !slices.IsSortedFunc(patches, func(a, b patch) int { return b.time().Compare(a.time()) }) {
+		patches = slices.Clone(patches)
+		slices.SortStableFunc(patches, func(a, b patch) int { return b.time().Compare(a.time()) })
+	}
 	var h history
 	var found bool
-	// One that only claims an app changes no service.
-	if i := slices.IndexFunc(patches, func(p patch) bool {
-		_, ours := parseRecord(p.Message, app)
-		return ours && p.Status == "COMMITTED" && len(p.Patch.services()) > 0
-	}); i >= 0 {
-		_, h.touched = patches[i].Patch.services()[serviceID]
+	var quotedServiceID []byte
+	if serviceID != "" {
+		quotedServiceID, _ = json.Marshal(serviceID)
 	}
-	for _, p := range patches {
+	for idx, p := range patches {
 		r, ours := parseRecord(p.Message, app)
+		firstOurs := false
 		if ours && !found {
 			found = true
+			firstOurs = true
 			h.newest.record, h.newest.services = r, p.Patch.services()
 		}
 		if p.Status != "COMMITTED" {
@@ -303,25 +314,63 @@ func readHistory(patches []patch, app, serviceID string) history {
 		}
 		if ours {
 			h.last, h.known, h.at = r, true, p.time()
+			// Determine h.touched from the newest committed patch of ours that touched any service.
+			var svcs map[string]json.RawMessage
+			if firstOurs {
+				svcs = h.newest.services
+			} else {
+				svcs = p.Patch.services()
+			}
+			if len(svcs) > 0 {
+				_, h.touched = svcs[serviceID]
+			} else {
+				for _, earlier := range patches[idx+1:] {
+					if earlier.Status != "COMMITTED" {
+						continue
+					}
+					if _, eOurs := parseRecord(earlier.Message, app); !eOurs {
+						continue
+					}
+					if eSvcs := earlier.Patch.services(); len(eSvcs) > 0 {
+						_, h.touched = eSvcs[serviceID]
+						break
+					}
+				}
+			}
 			return h
 		}
+		rawSvcs := p.Patch["services"]
+		if len(rawSvcs) == 0 {
+			continue
+		}
+		if len(quotedServiceID) > 0 && bytes.IndexByte(rawSvcs, '\\') < 0 && !bytes.Contains(rawSvcs, quotedServiceID) {
+			continue
+		}
+		rawSvc := p.Patch.services()[serviceID]
+		if len(rawSvc) == 0 {
+			continue
+		}
 		var parts map[string]json.RawMessage
-		_ = json.Unmarshal(p.Patch.services()[serviceID], &parts) // not in the patch: not touched
-		delete(parts, "networking")                               // where Railway keeps domains, which this package sets outside change sets
+		_ = json.Unmarshal(rawSvc, &parts) // not in the patch: not touched
+		delete(parts, "networking")        // where Railway keeps domains, which this package sets outside change sets
 		if len(parts) > 0 {
 			h.others++
 		}
-		var vars map[string]any
-		_ = json.Unmarshal(parts["variables"], &vars)
-		for name, v := range vars {
-			if v != nil { // null deletes it
-				h.theirs = append(h.theirs, name)
+		if rawVars := parts["variables"]; len(rawVars) > 0 {
+			var vars map[string]any
+			_ = json.Unmarshal(rawVars, &vars)
+			for name, v := range vars {
+				if v != nil { // null deletes it
+					h.theirs = append(h.theirs, name)
+				}
 			}
 		}
-		var settings map[string]any
-		_ = json.Unmarshal(parts["deploy"], &settings)
-		h.theirCommand = h.theirCommand || settings["startCommand"] != nil
-		h.theirRelease = h.theirRelease || settings["preDeployCommand"] != nil
+		if rawDeploy := parts["deploy"]; len(rawDeploy) > 0 {
+			var settings map[string]any
+			_ = json.Unmarshal(rawDeploy, &settings)
+			h.theirCommand = h.theirCommand || settings["startCommand"] != nil
+			h.theirRelease = h.theirRelease || settings["preDeployCommand"] != nil
+		}
 	}
 	h.others, h.theirs, h.theirCommand, h.theirRelease = 0, nil, false, false // nothing of ours to compare with
 	return h

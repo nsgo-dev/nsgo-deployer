@@ -1213,8 +1213,27 @@ func TestLinesStayBounded(t *testing.T) {
 		t.Errorf("asked %d times for one take", asked)
 	}
 	k := lines{}.with(tl.take()).with([]deployer.LogLine{{Text: "last"}})
-	if len(k.all) != maxLines || k.all[maxLines-1].Text != "last" || k.first == 0 {
+	if len(k.all) != maxLines || k.at(maxLines-1).Text != "last" || k.first == 0 {
 		t.Errorf("%d lines from %d", len(k.all), k.first)
+	}
+	// Verify ring buffer wraparound preserves chronological order in both at() and text().
+	ring := lines{}
+	batch := make([]deployer.LogLine, maxLines)
+	for i := range batch {
+		batch[i] = deployer.LogLine{Instance: "a", Text: fmt.Sprintf("line-%d", i)}
+	}
+	ring = ring.with(batch)
+	ring = ring.with([]deployer.LogLine{
+		{Instance: "a", Text: "extra-1"},
+		{Instance: "a", Text: "extra-2"},
+		{Instance: "b", Text: "extra-3"},
+	})
+	if ring.first != 3 || !ring.several || ring.at(0).Text != "line-3" || ring.at(maxLines-3).Text != "extra-1" || ring.at(maxLines-1).Text != "extra-3" {
+		t.Errorf("ring wrap mismatch: first=%d several=%v at0=%q last=%q", ring.first, ring.several, ring.at(0).Text, ring.at(maxLines-1).Text)
+	}
+	txt := ring.text()
+	if !strings.HasPrefix(txt, "a line-3\n") || !strings.HasSuffix(txt, "b extra-3\n") {
+		t.Errorf("ring text order wrong")
 	}
 }
 

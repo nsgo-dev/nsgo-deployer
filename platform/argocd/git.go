@@ -477,10 +477,24 @@ type treeFile struct{ path, mode, id string }
 
 // parseTree reads the output of git ls-tree -z: "<mode> <type> <id>\t<path>".
 func parseTree(out string) []treeFile {
-	var all []treeFile
-	for line := range strings.SplitSeq(strings.TrimSuffix(out, "\x00"), "\x00") {
+	out = strings.TrimSuffix(out, "\x00")
+	if out == "" {
+		return nil
+	}
+	all := make([]treeFile, 0, strings.Count(out, "\x00")+1)
+	for line := range strings.SplitSeq(out, "\x00") {
 		head, path, ok := strings.Cut(line, "\t")
-		if f := strings.Fields(head); ok && len(f) == 3 {
+		if !ok {
+			continue
+		}
+		mode, rest, ok1 := strings.Cut(head, " ")
+		if ok1 && mode != "" {
+			if typ, id, ok2 := strings.Cut(rest, " "); ok2 && typ != "" && id != "" && strings.IndexByte(id, ' ') < 0 {
+				all = append(all, treeFile{path: path, mode: mode, id: id})
+				continue
+			}
+		}
+		if f := strings.Fields(head); len(f) == 3 {
 			all = append(all, treeFile{path: path, mode: f[0], id: f[2]})
 		}
 	}

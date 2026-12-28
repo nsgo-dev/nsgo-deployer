@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
@@ -137,4 +138,79 @@ func BenchmarkFields(b *testing.B) {
 			b.Fatal(got, err)
 		}
 	}
+}
+
+func BenchmarkVisible(b *testing.B) {
+	doc := benchDeploymentObj(60, "v1")
+	meta := doc["metadata"].(map[string]any)
+	meta["resourceVersion"] = "123456"
+	meta["uid"] = "00000000-0000-0000-0000-000000000001"
+	meta["generation"] = int64(7)
+	meta["namespace"] = "production"
+	meta["annotations"] = map[string]any{
+		templateAnnotation:                  `{"spec":{"containers":[{"name":"web"}]}}`,
+		"deployment.kubernetes.io/revision": "7",
+		"custom/keep":                       "yes",
+	}
+	meta["managedFields"] = []any{
+		map[string]any{
+			"manager":    fieldManager,
+			"operation":  "Apply",
+			"apiVersion": "apps/v1",
+			"fieldsV1": map[string]any{
+				"f:spec": map[string]any{
+					"f:replicas": map[string]any{},
+					"f:template": map[string]any{"f:spec": map[string]any{"f:containers": map[string]any{}}},
+				},
+			},
+		},
+	}
+	doc["status"] = map[string]any{
+		"observedGeneration": int64(7),
+		"replicas":           int64(3),
+		"updatedReplicas":    int64(3),
+		"readyReplicas":      int64(3),
+		"availableReplicas":  int64(3),
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		v := visible(doc)
+		if v["status"] != nil {
+			b.Fatal("status remained")
+		}
+	}
+}
+
+func BenchmarkPlainEnvAndMixed(b *testing.B) {
+	doc := benchDeploymentObj(60, "v1")
+	tpl := podTemplate(doc)
+	names := make([]any, 60)
+	envVars := make([]corev1.EnvVar, 60)
+	for i := range 60 {
+		n := fmt.Sprintf("VAR_%02d", i)
+		names[i] = n
+		envVars[i] = corev1.EnvVar{Name: n, Value: fmt.Sprintf("val-v1-%d", i)}
+	}
+	rec := map[string]any{
+		"env":  names,
+		"spec": tpl["spec"],
+	}
+	l := &live{container: "web", env: envVars, record: rec}
+	w := &want{deployment: benchDeploymentObj(60, "v2")}
+	b.Run("plainEnv", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if out := plainEnv(rec, "web"); len(out) != 60 {
+				b.Fatalf("len=%d", len(out))
+			}
+		}
+	})
+	b.Run("mixed", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if out := l.mixed(w); len(out) != 0 {
+				b.Fatalf("len=%d", len(out))
+			}
+		}
+	})
 }

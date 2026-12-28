@@ -2,6 +2,7 @@
 package project
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -124,38 +125,70 @@ func Load(path string) (*File, error) {
 
 // Parse reads and checks the contents of a project file. An unknown key is an error, so a typo cannot silently drop a setting.
 func Parse(b []byte) (*File, error) {
-	if err := checkRawYAML(b); err != nil {
+	jb, err := yaml.YAMLToJSONStrict(b)
+	if err != nil {
+		if err := checkRawYAML(b); err != nil {
+			return nil, err
+		}
+		var f File
+		if err := yaml.UnmarshalStrict(b, &f); err != nil {
+			return nil, err
+		}
+		return &f, f.validate()
+	}
+	if err := checkRawJSON(jb); err != nil {
 		return nil, err
 	}
 	var f File
-	if err := yaml.UnmarshalStrict(b, &f); err != nil {
-		return nil, err
+	dec := json.NewDecoder(bytes.NewReader(jb))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&f); err != nil {
+		var f2 File
+		if err2 := yaml.UnmarshalStrict(b, &f2); err2 != nil {
+			return nil, err2
+		}
+		return &f2, f2.validate()
 	}
 	return &f, f.validate()
+}
+
+type rawPart struct {
+	Name           json.RawMessage `json:"name"`
+	Env            map[string]any  `json:"env"`
+	Command        any             `json:"command"`
+	ReleaseCommand any             `json:"releaseCommand"`
+}
+
+type rawFile struct {
+	App struct {
+		rawPart
+		Secrets []any `json:"secrets"`
+	} `json:"app"`
+	Targets map[string]rawPart `json:"targets"`
 }
 
 // checkRawYAML validates YAML-level typing and empty target names in a single YAML pass:
 // - refuses a variable, a secret or an argument of a command whose name or value YAML did not read as text (1.10 -> 1.1, 0022 -> 18, NO -> false);
 // - refuses a target whose name is written but empty, as a template leaves it when its variable is not set.
 func checkRawYAML(b []byte) error {
-	type part struct {
-		Name           json.RawMessage `json:"name"`
-		Env            map[string]any  `json:"env"`
-		Command        any             `json:"command"`
-		ReleaseCommand any             `json:"releaseCommand"`
-	}
-	var file struct {
-		App struct {
-			part
-			Secrets []any `json:"secrets"`
-		} `json:"app"`
-		Targets map[string]part `json:"targets"`
-	}
+	var file rawFile
 	if err := yaml.Unmarshal(b, &file); err != nil {
 		return err
 	}
+	return checkRaw(&file)
+}
+
+func checkRawJSON(jb []byte) error {
+	var file rawFile
+	if err := json.Unmarshal(jb, &file); err != nil {
+		return err
+	}
+	return checkRaw(&file)
+}
+
+func checkRaw(file *rawFile) error {
 	var errs []error
-	check := func(where string, p part) {
+	check := func(where string, p rawPart) {
 		env := p.Env
 		envBad := false
 		for name, val := range env {
@@ -196,7 +229,7 @@ func checkRawYAML(b []byte) error {
 			}
 		}
 	}
-	check("app", file.App.part)
+	check("app", file.App.rawPart)
 	for _, name := range file.App.Secrets {
 		if _, ok := name.(string); !ok {
 			errs = append(errs, fmt.Errorf("app: secrets has a name that YAML reads as %v: put the name in quotes", name))
@@ -235,10 +268,11 @@ func (f *File) validate() error {
 	if len(f.Targets) == 0 {
 		return errors.New("no targets")
 	}
+	names := f.TargetNames()
 	var errs []error
-	for _, name := range f.TargetNames() {
+	for _, name := range names {
 		t, set := f.Targets[name], 0
-		for _, ok := range []bool{t.K8s != nil, t.Fly != nil, t.Railway != nil, t.DockerHost != nil, t.ArgoCD != nil} {
+		for _, ok := range [5]bool{t.K8s != nil, t.Fly != nil, t.Railway != nil, t.DockerHost != nil, t.ArgoCD != nil} {
 			if ok {
 				set++
 			}
@@ -257,34 +291,32 @@ func (f *File) validate() error {
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
-	return f.checkDistinct()
+	return f.checkDistinct(names)
 }
 
 // checkDistinct refuses two targets that are one app. No platform can tell: a deploy to the second finds an app this library made and changes it, so staging would take the place of production.
 //
 // Only what the file proves counts. Whether a context left out is the one another target names, an environment's name belongs to another target's ID, or an Application has only one Deployment, which it then uses for every name, takes a kubeconfig or a server to know.
-func (f *File) checkDistinct() error {
+func (f *File) checkDistinct(names []string) error {
 	var errs []error
-	names := f.TargetNames()
-	for i, name := range names {
+	seen := make(map[string]string, len(names))
+	for _, name := range names {
 		t := f.Targets[name]
 		app := t.identity(f.App.Name)
-		for _, other := range names[:i] {
-			o := f.Targets[other]
-			if app != o.identity(f.App.Name) {
-				continue
-			}
+		key := app
+		if t.ArgoCD != nil {
+			// One Application can run several Deployments, and a target that does not say which means the one with its name.
+			key = app + "\x00" + cmp.Or(t.ArgoCD.Deployment, t.Name, f.App.Name)
+		}
+		if other, dup := seen[key]; dup {
 			fix := `give one of them a name of its own with "name:"`
 			if t.ArgoCD != nil {
-				// One Application can run several Deployments, and a target that does not say which means the one with its name.
-				if cmp.Or(t.ArgoCD.Deployment, t.Name, f.App.Name) != cmp.Or(o.ArgoCD.Deployment, o.Name, f.App.Name) {
-					continue
-				}
 				fix = `name another Application for one of them with "application:", or if this one runs several Deployments, give each target its own with "deployment:"`
 			}
 			errs = append(errs, fmt.Errorf("targets %s and %s are the same app, %s: %s", other, name, app, fix))
-			break
+			continue
 		}
+		seen[key] = name
 	}
 	return errors.Join(errs...)
 }

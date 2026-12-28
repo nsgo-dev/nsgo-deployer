@@ -3,6 +3,7 @@ package kube
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -70,9 +71,22 @@ func Patience(d *appsv1.Deployment, grace, limit time.Duration) time.Duration {
 
 // SameTemplate compares pod templates the way the Deployment controller does.
 func SameTemplate(a, b corev1.PodTemplateSpec) bool {
-	a, b = *a.DeepCopy(), *b.DeepCopy()
-	delete(a.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
-	delete(b.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
+	if len(a.Spec.Containers) != len(b.Spec.Containers) || len(a.Spec.InitContainers) != len(b.Spec.InitContainers) {
+		return false
+	}
+	for i := range a.Spec.Containers {
+		if a.Spec.Containers[i].Image != b.Spec.Containers[i].Image || a.Spec.Containers[i].Name != b.Spec.Containers[i].Name {
+			return false
+		}
+	}
+	if _, ok := a.Labels[appsv1.DefaultDeploymentUniqueLabelKey]; ok {
+		a.Labels = maps.Clone(a.Labels)
+		delete(a.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
+	}
+	if _, ok := b.Labels[appsv1.DefaultDeploymentUniqueLabelKey]; ok {
+		b.Labels = maps.Clone(b.Labels)
+		delete(b.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
+	}
 	return equality.Semantic.DeepEqual(a, b)
 }
 
@@ -119,27 +133,38 @@ func Diagnose(p *corev1.Pod) Trouble {
 	say := func(reason, message string) string {
 		return strings.TrimSuffix(fmt.Sprintf("pod %s: %s: %s", p.Name, reason, message), ": ")
 	}
-	for _, c := range slices.Concat(p.Status.InitContainerStatuses, p.Status.ContainerStatuses) {
-		w := c.State.Waiting
-		if w != nil && w.Reason == "CrashLoopBackOff" {
-			text := say(w.Reason, w.Message)
-			if last := c.LastTerminationState.Terminated; last != nil {
-				text = say(w.Reason, fmt.Sprintf("the container exited with code %d (%s), restarts: %d", last.ExitCode, last.Reason, c.RestartCount))
+	for _, list := range [2][]corev1.ContainerStatus{p.Status.InitContainerStatuses, p.Status.ContainerStatuses} {
+		for i := range list {
+			c := &list[i]
+			w := c.State.Waiting
+			if w != nil && w.Reason == "CrashLoopBackOff" {
+				text := say(w.Reason, w.Message)
+				if last := c.LastTerminationState.Terminated; last != nil {
+					text = say(w.Reason, fmt.Sprintf("the container exited with code %d (%s), restarts: %d", last.ExitCode, last.Reason, c.RestartCount))
+				}
+				return Trouble{Text: text, Failing: c.RestartCount > 0}
 			}
-			return Trouble{Text: text, Failing: c.RestartCount > 0}
-		}
-		if w != nil && w.Reason != "" && w.Reason != "ContainerCreating" && w.Reason != "PodInitializing" {
-			return Trouble{Text: say(w.Reason, w.Message), Failing: true, Final: w.Reason == "InvalidImageName" || w.Reason == "ErrImageNeverPull"}
+			if w != nil && w.Reason != "" && w.Reason != "ContainerCreating" && w.Reason != "PodInitializing" {
+				return Trouble{Text: say(w.Reason, w.Message), Failing: true, Final: w.Reason == "InvalidImageName" || w.Reason == "ErrImageNeverPull"}
+			}
 		}
 	}
 	// An init container is meant to finish, the others are not, not even with code 0.
-	for i, c := range slices.Concat(p.Status.ContainerStatuses, p.Status.InitContainerStatuses) {
-		if term := c.State.Terminated; term != nil && (term.ExitCode != 0 || i < len(p.Status.ContainerStatuses)) {
+	for i := range p.Status.ContainerStatuses {
+		c := &p.Status.ContainerStatuses[i]
+		if term := c.State.Terminated; term != nil {
 			// The first crash is often an app that started before its database, so one alone is no failure.
 			return Trouble{Text: say(term.Reason, fmt.Sprintf("the container exited with code %d, restarts: %d", term.ExitCode, c.RestartCount)), Failing: c.RestartCount > 0}
 		}
 	}
-	for _, c := range p.Status.Conditions {
+	for i := range p.Status.InitContainerStatuses {
+		c := &p.Status.InitContainerStatuses[i]
+		if term := c.State.Terminated; term != nil && term.ExitCode != 0 {
+			return Trouble{Text: say(term.Reason, fmt.Sprintf("the container exited with code %d, restarts: %d", term.ExitCode, c.RestartCount)), Failing: c.RestartCount > 0}
+		}
+	}
+	for i := range p.Status.Conditions {
+		c := &p.Status.Conditions[i]
 		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse {
 			// An autoscaler may be adding a node, so this alone never fails a release.
 			return Trouble{Text: fmt.Sprintf("pod %s: %s: %s", p.Name, c.Reason, c.Message)}
@@ -158,24 +183,31 @@ func Ready(p *corev1.Pod) bool {
 // SecretNames returns the Secrets whose values a pod can see. Its log and the messages about it may repeat them.
 func SecretNames(p corev1.PodSpec) []string {
 	var out []string
-	for _, c := range slices.Concat(p.InitContainers, p.Containers) {
-		for _, e := range c.Env {
-			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil {
-				out = append(out, e.ValueFrom.SecretKeyRef.Name)
+	for _, list := range [2][]corev1.Container{p.InitContainers, p.Containers} {
+		for i := range list {
+			c := &list[i]
+			for j := range c.Env {
+				e := &c.Env[j]
+				if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil {
+					out = append(out, e.ValueFrom.SecretKeyRef.Name)
+				}
 			}
-		}
-		for _, f := range c.EnvFrom {
-			if f.SecretRef != nil {
-				out = append(out, f.SecretRef.Name)
+			for j := range c.EnvFrom {
+				f := &c.EnvFrom[j]
+				if f.SecretRef != nil {
+					out = append(out, f.SecretRef.Name)
+				}
 			}
 		}
 	}
-	for _, v := range p.Volumes {
+	for i := range p.Volumes {
+		v := &p.Volumes[i]
 		if v.Secret != nil {
 			out = append(out, v.Secret.SecretName)
 		}
 		if v.Projected != nil {
-			for _, from := range v.Projected.Sources {
+			for j := range v.Projected.Sources {
+				from := &v.Projected.Sources[j]
 				if from.Secret != nil {
 					out = append(out, from.Secret.Name)
 				}
