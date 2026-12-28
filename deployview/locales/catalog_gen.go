@@ -246,25 +246,159 @@ var keyOfText = [numTexts]string{
 	"releasesFailed",
 }
 
-// textsEn are the messages without arguments in en.
-var textsEn = i18n.NewTexts("Not deployedUpdatingRunningStoppedFailingImageReleaseAddressProblemsLoading…RefreshMore actionsReview changesRoll backRoll back to the last healthy releaseDestroyDestroy…Try againTake over…CancelCloseReleasesLogsReleases or logsNo releases yetCurrentHealthyNot verifiedLast healthyWorking out what would change…Could not planAlready up to dateNothing to change, not running yetWait until healthyIt is not known whether this release was healthy.WarningsCreateUpdateDeleteremovedChanged outsideCopyStopStopping…ApplyingWaiting until healthyDoneNot doneDeployed and healthyRolled back and healthyDestroyedNot deployed yetStoppedChanges already made stay, and the platform may go on with the rollout. Plan again to complete it.The live state changed after this plan was madeNothing more was changed. Plan again to see what is different now.The new release did not become healthyThe release command failedCould not finishPlan againFollowTime rangeLast 15 minutesLast hourLast 24 hoursEverythingNo log linesWaiting for log linesThe log stream brokeReloadCopy all linesCould not read what is runningCould not read the releases",
-	[]uint16{
-		12, 8, 7, 7, 7, 5, 7, 7, 8, 10, 7, 12, 14, 9, 37, 7,
-		10, 9, 12, 6, 5, 8, 4, 16, 15, 7, 7, 12, 12, 32, 14, 18,
-		34, 18, 49, 8, 6, 6, 6, 7, 15, 4, 4, 11, 8, 21, 4, 8,
-		20, 23, 9, 16, 7, 98, 47, 66, 38, 26, 16, 10, 6, 10, 15, 9,
-		13, 10, 12, 21, 20, 6, 14, 30, 27,
-	})
+// textsEn are the messages without arguments in en, one a line.
+var textsEn = i18n.NewTextLines(`
+Not deployed
+Updating
+Running
+Stopped
+Failing
+Image
+Release
+Address
+Problems
+Loading…
+Refresh
+More actions
+Review changes
+Roll back
+Roll back to the last healthy release
+Destroy
+Destroy…
+Try again
+Take over…
+Cancel
+Close
+Releases
+Logs
+Releases or logs
+No releases yet
+Current
+Healthy
+Not verified
+Last healthy
+Working out what would change…
+Could not plan
+Already up to date
+Nothing to change, not running yet
+Wait until healthy
+It is not known whether this release was healthy.
+Warnings
+Create
+Update
+Delete
+removed
+Changed outside
+Copy
+Stop
+Stopping…
+Applying
+Waiting until healthy
+Done
+Not done
+Deployed and healthy
+Rolled back and healthy
+Destroyed
+Not deployed yet
+Stopped
+Changes already made stay, and the platform may go on with the rollout. Plan again to complete it.
+The live state changed after this plan was made
+Nothing more was changed. Plan again to see what is different now.
+The new release did not become healthy
+The release command failed
+Could not finish
+Plan again
+Follow
+Time range
+Last 15 minutes
+Last hour
+Last 24 hours
+Everything
+No log lines
+Waiting for log lines
+The log stream broke
+Reload
+Copy all lines
+Could not read what is running
+Could not read the releases
+`)
 
-// textsZhHans are the messages without arguments in zh-Hans.
-var textsZhHans = i18n.NewTexts("未部署更新中运行中已停止异常镜像版本地址问题加载中…刷新更多操作查看变更回滚回滚到上一个健康版本销毁销毁…重试接管…取消关闭版本日志版本或日志还没有版本当前健康未验证上一个健康版本正在计算变更…无法生成计划已是最新无需变更，但尚未运行等待健康不清楚这个版本是否健康过。注意创建更新删除已移除外部修改复制停止正在停止…正在应用等待健康完成未完成已部署，运行健康已回滚，运行健康已销毁尚未部署已停止已做的变更会保留，平台可能会继续发布。重新计划即可接着完成。生成计划后，线上状态发生了变化没有再做任何变更。重新计划即可看到现在的差异。新版本未能达到健康状态发布命令失败未能完成重新计划跟随时间范围最近 15 分钟最近 1 小时最近 24 小时全部没有日志等待日志日志流中断重新加载复制全部日志无法读取运行状态无法读取版本",
-	[]uint16{
-		9, 9, 9, 9, 6, 6, 6, 6, 6, 12, 6, 12, 12, 6, 30, 6,
-		9, 6, 9, 6, 6, 6, 6, 15, 15, 6, 6, 9, 21, 21, 18, 12,
-		30, 12, 39, 6, 6, 6, 6, 9, 12, 6, 6, 15, 12, 12, 6, 9,
-		24, 24, 9, 12, 9, 90, 45, 69, 33, 18, 12, 12, 6, 12, 16, 15,
-		16, 6, 12, 12, 15, 12, 18, 24, 18,
-	})
+// textsZhHans are the messages without arguments in zh-Hans, one a line.
+var textsZhHans = i18n.NewTextLines(`
+未部署
+更新中
+运行中
+已停止
+异常
+镜像
+版本
+地址
+问题
+加载中…
+刷新
+更多操作
+查看变更
+回滚
+回滚到上一个健康版本
+销毁
+销毁…
+重试
+接管…
+取消
+关闭
+版本
+日志
+版本或日志
+还没有版本
+当前
+健康
+未验证
+上一个健康版本
+正在计算变更…
+无法生成计划
+已是最新
+无需变更，但尚未运行
+等待健康
+不清楚这个版本是否健康过。
+注意
+创建
+更新
+删除
+已移除
+外部修改
+复制
+停止
+正在停止…
+正在应用
+等待健康
+完成
+未完成
+已部署，运行健康
+已回滚，运行健康
+已销毁
+尚未部署
+已停止
+已做的变更会保留，平台可能会继续发布。重新计划即可接着完成。
+生成计划后，线上状态发生了变化
+没有再做任何变更。重新计划即可看到现在的差异。
+新版本未能达到健康状态
+发布命令失败
+未能完成
+重新计划
+跟随
+时间范围
+最近 15 分钟
+最近 1 小时
+最近 24 小时
+全部
+没有日志
+等待日志
+日志流中断
+重新加载
+复制全部日志
+无法读取运行状态
+无法读取版本
+`)
 
 // texts returns the messages without arguments in lang, nil for a
 // language the catalog lacks.
