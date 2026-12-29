@@ -2,7 +2,6 @@
 package project
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -16,6 +15,8 @@ import (
 	"strings"
 
 	"github.com/distribution/reference"
+	segjson "github.com/segmentio/encoding/json"
+	"github.com/tidwall/gjson"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/yaml"
 
@@ -140,9 +141,7 @@ func Parse(b []byte) (*File, error) {
 		return nil, err
 	}
 	var f File
-	dec := json.NewDecoder(bytes.NewReader(jb))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&f); err != nil {
+	if _, err := segjson.Parse(jb, &f, segjson.DisallowUnknownFields); err != nil {
 		var f2 File
 		if err2 := yaml.UnmarshalStrict(b, &f2); err2 != nil {
 			return nil, err2
@@ -179,11 +178,150 @@ func checkRawYAML(b []byte) error {
 }
 
 func checkRawJSON(jb []byte) error {
-	var file rawFile
-	if err := json.Unmarshal(jb, &file); err != nil {
-		return err
+	root := gjson.ParseBytes(jb)
+	if !root.IsObject() {
+		var file rawFile
+		if err := segjson.Unmarshal(jb, &file); err != nil {
+			return err
+		}
+		return checkRaw(&file)
 	}
-	return checkRaw(&file)
+	var errs []error
+	partHasError := func(part gjson.Result) bool {
+		if !part.IsObject() {
+			return false
+		}
+		bad := false
+		if env := part.Get("env"); env.IsObject() {
+			env.ForEach(func(k, v gjson.Result) bool {
+				if k.Str == "true" || k.Str == "false" || v.Type != gjson.String {
+					bad = true
+					return false
+				}
+				return true
+			})
+			if bad {
+				return true
+			}
+		}
+		for _, key := range [2]string{"command", "releaseCommand"} {
+			val := part.Get(key)
+			if !val.Exists() || val.Type == gjson.Null {
+				continue
+			}
+			if !val.IsArray() {
+				return true
+			}
+			val.ForEach(func(_, arg gjson.Result) bool {
+				if arg.Type != gjson.String {
+					bad = true
+					return false
+				}
+				return true
+			})
+			if bad {
+				return true
+			}
+		}
+		return false
+	}
+	checkPart := func(where string, part gjson.Result) {
+		if !part.IsObject() {
+			return
+		}
+		if env := part.Get("env"); env.IsObject() {
+			var names []string
+			vals := map[string]gjson.Result{}
+			env.ForEach(func(k, v gjson.Result) bool {
+				names = append(names, k.Str)
+				vals[k.Str] = v
+				return true
+			})
+			slices.Sort(names)
+			for _, name := range names {
+				if name == "true" || name == "false" {
+					errs = append(errs, fmt.Errorf("%s: env has a name that YAML reads as %s, such as Y, N, ON or NO: put the name in quotes", where, name))
+				} else if vals[name].Type != gjson.String {
+					errs = append(errs, fmt.Errorf("%s: env %s is not text: put the value in quotes", where, name))
+				}
+			}
+		}
+		for _, c := range [2]struct{ key, name, example string }{
+			{"command", "command", "[bundle, exec, sidekiq]"},
+			{"releaseCommand", "release command", "[bin/rails, db:migrate]"},
+		} {
+			val := part.Get(c.key)
+			if !val.Exists() || val.Type == gjson.Null {
+				continue
+			}
+			if !val.IsArray() {
+				errs = append(errs, fmt.Errorf("%s: %s is not a list: write each argument as an element of its own, such as %s", where, c.key, c.example))
+				continue
+			}
+			i := 0
+			val.ForEach(func(_, arg gjson.Result) bool {
+				if arg.Type != gjson.String {
+					errs = append(errs, fmt.Errorf("%s: argument %d of the %s is not text: put it in quotes", where, i+1, c.name))
+				}
+				i++
+				return true
+			})
+		}
+	}
+	app := root.Get("app")
+	if partHasError(app) {
+		checkPart("app", app)
+	}
+	if secrets := app.Get("secrets"); secrets.IsArray() {
+		secrets.ForEach(func(_, item gjson.Result) bool {
+			if item.Type != gjson.String {
+				errs = append(errs, fmt.Errorf("app: secrets has a name that YAML reads as %v: put the name in quotes", item.Value()))
+			}
+			return true
+		})
+	}
+	targets := root.Get("targets")
+	var emptyTargetNames []string
+	if targets.IsObject() {
+		targetsBad := false
+		targets.ForEach(func(k, v gjson.Result) bool {
+			if partHasError(v) {
+				targetsBad = true
+			}
+			if v.IsObject() {
+				if name := v.Get("name"); name.Exists() && (name.Type == gjson.Null || (name.Type == gjson.String && name.Str == "")) {
+					emptyTargetNames = append(emptyTargetNames, k.Str)
+				}
+			}
+			return true
+		})
+		if targetsBad {
+			var targetNames []string
+			targetMap := map[string]gjson.Result{}
+			targets.ForEach(func(k, v gjson.Result) bool {
+				targetNames = append(targetNames, k.Str)
+				targetMap[k.Str] = v
+				return true
+			})
+			slices.Sort(targetNames)
+			for _, name := range targetNames {
+				if partHasError(targetMap[name]) {
+					checkPart("target "+name, targetMap[name])
+				}
+			}
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	if len(emptyTargetNames) > 0 {
+		slices.Sort(emptyTargetNames)
+		for _, target := range emptyTargetNames {
+			errs = append(errs, fmt.Errorf("target %s: name is empty: leave it out to use the app's name", target))
+		}
+		return errors.Join(errs...)
+	}
+	return nil
 }
 
 func checkRaw(file *rawFile) error {

@@ -9,6 +9,9 @@ import (
 	"strings"
 	"time"
 
+	segjson "github.com/segmentio/encoding/json"
+	"github.com/tidwall/gjson"
+
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
 
@@ -143,7 +146,7 @@ func native(cs changeSet, show func(name string) bool, values *redact.Redactor) 
 			cs.Changes[i].Resource = &r
 		}
 	}
-	out, err := json.Marshal(cs)
+	out, err := segjson.Marshal(cs)
 	if err != nil {
 		return nil // only strings, numbers and maps of them go in
 	}
@@ -241,7 +244,7 @@ func parseRecord(message, app string) (record, bool) {
 	}
 	var r record
 	var owner string
-	for _, part := range strings.Fields(body) {
+	for part := range strings.FieldsSeq(body) {
 		key, value, _ := strings.Cut(part, "=")
 		switch key {
 		case "app":
@@ -297,10 +300,7 @@ func readHistory(patches []patch, app, serviceID string) history {
 	}
 	var h history
 	var found bool
-	var quotedServiceID []byte
-	if serviceID != "" {
-		quotedServiceID, _ = json.Marshal(serviceID)
-	}
+	escapedServiceID := gjson.Escape(serviceID)
 	for idx, p := range patches {
 		r, ours := parseRecord(p.Message, app)
 		firstOurs := false
@@ -339,37 +339,45 @@ func readHistory(patches []patch, app, serviceID string) history {
 			}
 			return h
 		}
-		rawSvcs := p.Patch["services"]
-		if len(rawSvcs) == 0 {
+		rawSvcs := bytes.TrimSpace(p.Patch["services"])
+		if len(rawSvcs) == 0 || rawSvcs[0] != '{' || serviceID == "" {
 			continue
 		}
-		if len(quotedServiceID) > 0 && bytes.IndexByte(rawSvcs, '\\') < 0 && !bytes.Contains(rawSvcs, quotedServiceID) {
+		svcRes := gjson.GetBytes(rawSvcs, escapedServiceID)
+		if !svcRes.Exists() || !svcRes.IsObject() {
 			continue
 		}
-		rawSvc := p.Patch.services()[serviceID]
-		if len(rawSvc) == 0 {
-			continue
-		}
-		var parts map[string]json.RawMessage
-		_ = json.Unmarshal(rawSvc, &parts) // not in the patch: not touched
-		delete(parts, "networking")        // where Railway keeps domains, which this package sets outside change sets
-		if len(parts) > 0 {
-			h.others++
-		}
-		if rawVars := parts["variables"]; len(rawVars) > 0 {
-			var vars map[string]any
-			_ = json.Unmarshal(rawVars, &vars)
-			for name, v := range vars {
-				if v != nil { // null deletes it
-					h.theirs = append(h.theirs, name)
+		touchedOther := false
+		svcRes.ForEach(func(k, v gjson.Result) bool {
+			key := k.Str
+			if key == "networking" {
+				return true
+			}
+			touchedOther = true
+			switch key {
+			case "variables":
+				if v.IsObject() {
+					v.ForEach(func(vk, vv gjson.Result) bool {
+						if vv.Type != gjson.Null {
+							h.theirs = append(h.theirs, vk.Str)
+						}
+						return true
+					})
+				}
+			case "deploy":
+				if v.IsObject() {
+					if sc := v.Get("startCommand"); sc.Exists() && sc.Type != gjson.Null {
+						h.theirCommand = true
+					}
+					if pd := v.Get("preDeployCommand"); pd.Exists() && pd.Type != gjson.Null {
+						h.theirRelease = true
+					}
 				}
 			}
-		}
-		if rawDeploy := parts["deploy"]; len(rawDeploy) > 0 {
-			var settings map[string]any
-			_ = json.Unmarshal(rawDeploy, &settings)
-			h.theirCommand = h.theirCommand || settings["startCommand"] != nil
-			h.theirRelease = h.theirRelease || settings["preDeployCommand"] != nil
+			return true
+		})
+		if touchedOther {
+			h.others++
 		}
 	}
 	h.others, h.theirs, h.theirCommand, h.theirRelease = 0, nil, false, false // nothing of ours to compare with
@@ -397,7 +405,7 @@ func parseDiagnostics(raw json.RawMessage) (errs, warnings []string) {
 		return nil, nil
 	}
 	var all []diagnostic
-	if json.Unmarshal(raw, &all) != nil {
+	if segjson.Unmarshal(raw, &all) != nil {
 		return []string{"Railway reported problems in a form this version does not know"}, nil
 	}
 	for _, d := range all {

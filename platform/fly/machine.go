@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	jsonpatch "github.com/evanphx/json-patch/v5"
+	segjson "github.com/segmentio/encoding/json"
+
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/internal/diff"
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
@@ -63,12 +65,14 @@ func record(v any) string {
 	if reflect.ValueOf(v).Len() == 0 {
 		return ""
 	}
-	b, _ := json.Marshal(v)
+	b, _ := segjson.Marshal(v)
 	return string(b)
 }
 
 func recorded[T any](cfg map[string]any, key string) (v T) {
-	_ = json.Unmarshal([]byte(metaOf(cfg, key)), &v)
+	if s := metaOf(cfg, key); s != "" {
+		_ = segjson.Unmarshal([]byte(s), &v)
+	}
 	return v
 }
 
@@ -85,12 +89,12 @@ func clone(v any) (map[string]any, error) {
 			return out, nil
 		}
 	}
-	b, err := json.Marshal(v)
+	b, err := segjson.Marshal(v)
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]any{}
-	err = json.Unmarshal(b, &out)
+	err = segjson.Unmarshal(b, &out)
 	if out == nil {
 		out = map[string]any{}
 	}
@@ -220,10 +224,10 @@ func (t *Target) render(app deployer.App, live map[string]any) (map[string]any, 
 	switch {
 	case t.cfg.Public && app.Port != 0:
 		service := map[string]any{
-			"protocol": "tcp", "internal_port": app.Port, "autostart": true, "autostop": false, "checks": nil,
+			"protocol": "tcp", "internal_port": float64(app.Port), "autostart": true, "autostop": false, "checks": nil,
 			"ports": []any{
-				map[string]any{"port": 80, "handlers": []any{"http"}, "force_https": true},
-				map[string]any{"port": 443, "handlers": []any{"tls", "http"}},
+				map[string]any{"port": float64(80), "handlers": []any{"http"}, "force_https": true},
+				map[string]any{"port": float64(443), "handlers": []any{"tls", "http"}},
 			},
 		}
 		if check != nil {
@@ -231,7 +235,7 @@ func (t *Target) render(app deployer.App, live map[string]any) (map[string]any, 
 		}
 		want["services"] = []any{service}
 	case check != nil:
-		check["port"] = app.Port
+		check["port"] = float64(app.Port)
 		want["checks"] = map[string]any{healthCheck: check}
 	}
 	command := ""
@@ -242,10 +246,7 @@ func (t *Target) render(app deployer.App, live map[string]any) (map[string]any, 
 	} else if metaOf(live, metaCommand) != "" {
 		want["init"] = map[string]any{"cmd": nil}
 	}
-	before, err := clone(overlay(base, want))
-	if err != nil {
-		return nil, err
-	}
+	before, _ := overlay(base, want).(map[string]any)
 	cfg, err := t.patch(before)
 	if err != nil {
 		return nil, err
@@ -260,7 +261,7 @@ func (t *Target) render(app deployer.App, live map[string]any) (map[string]any, 
 	}
 	setMeta(cfg, metaCommand, command)
 	setMeta(cfg, metaEnv, record(sortedKeys(env)))
-	setMeta(cfg, metaPatch, record(patchPaths(t.cfg.MachinePatch)))
+	setMeta(cfg, metaPatch, t.patchMeta())
 	return cfg, nil
 }
 
@@ -286,7 +287,7 @@ func (t *Target) guest(live any) map[string]any {
 	} else {
 		mem = max(mem, cpus*perCPU)
 	}
-	return map[string]any{"cpu_kind": kind, "cpus": cpus, "memory_mb": mem}
+	return map[string]any{"cpu_kind": kind, "cpus": float64(cpus), "memory_mb": float64(mem)}
 }
 
 func number(v any) int {
@@ -299,7 +300,7 @@ func (t *Target) patch(cfg map[string]any) (map[string]any, error) {
 	if len(t.cfg.MachinePatch) == 0 {
 		return cfg, nil
 	}
-	doc, err := json.Marshal(cfg)
+	doc, err := segjson.Marshal(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -308,7 +309,7 @@ func (t *Target) patch(cfg map[string]any) (map[string]any, error) {
 		return nil, fmt.Errorf("MachinePatch: %w", err)
 	}
 	out := map[string]any{}
-	if err := json.Unmarshal(merged, &out); err != nil {
+	if err := segjson.Unmarshal(merged, &out); err != nil {
 		return nil, fmt.Errorf("MachinePatch: %w", err)
 	}
 	if out["image"] != cfg["image"] {
@@ -395,7 +396,7 @@ func patchPaths(patch json.RawMessage) (out []string) {
 		}
 	}
 	var v any
-	if json.Unmarshal(patch, &v) == nil && v != nil {
+	if segjson.Unmarshal(patch, &v) == nil && v != nil {
 		walk("", v)
 	}
 	return out
@@ -418,7 +419,7 @@ func pause(cfg map[string]any) {
 			touched = append(touched, i)
 		}
 	}
-	b, _ := json.Marshal(touched)
+	b, _ := segjson.Marshal(touched)
 	setMeta(cfg, metaPaused, string(b))
 }
 
@@ -531,14 +532,11 @@ func trimIndexedPrefix(s, prefix string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	i := 0
-	for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
-		i++
-	}
-	if i == 0 || i >= len(rest) || rest[i] != ']' {
+	idx, after, ok := strings.Cut(rest, "]")
+	if !ok || len(idx) == 0 || strings.TrimLeft(idx, "0123456789") != "" {
 		return "", false
 	}
-	return rest[i+1:], true
+	return after, true
 }
 
 func isCheckField(s string) bool {
@@ -631,32 +629,40 @@ func compare(before, after map[string]any, show func(string) bool) ([]deployer.F
 
 // masked returns the object as it is sent to Fly, with every value that may be secret hidden and our own records left out.
 func masked(cfg map[string]any, show func(string) bool) json.RawMessage {
-	var walk func(path string, v any) any
-	walk = func(path string, v any) any {
+	var buf [128]byte
+	var walk func(path []byte, v any) any
+	walk = func(path []byte, v any) any {
 		switch v := v.(type) {
 		case map[string]any:
 			out := make(map[string]any, len(v))
+			prev := len(path)
 			for k, c := range v {
-				p := k
-				if path != "" {
-					p = path + "." + k
+				if prev > 0 {
+					path = append(path, '.')
 				}
-				out[k] = walk(p, c)
+				path = append(path, k...)
+				out[k] = walk(path, c)
+				path = path[:prev]
 			}
 			return out
 		case []any:
 			out := make([]any, len(v))
+			prev := len(path)
 			for i, c := range v {
-				out[i] = walk(path+"["+strconv.Itoa(i)+"]", c)
+				path = append(path, '[')
+				path = strconv.AppendInt(path, int64(i), 10)
+				path = append(path, ']')
+				out[i] = walk(path, c)
+				path = path[:prev]
 			}
 			return out
 		}
-		if show(path) {
+		if show(string(path)) {
 			return v
 		}
 		return redact.Mask
 	}
-	b, _ := json.Marshal(map[string]any{"config": walk("", comparable(cfg))})
+	b, _ := segjson.Marshal(map[string]any{"config": walk(buf[:0], comparable(cfg))})
 	return b
 }
 
@@ -681,7 +687,7 @@ func patchSecrets(patch json.RawMessage) (out []string) {
 		}
 	}
 	var v any
-	if json.Unmarshal(patch, &v) == nil {
+	if segjson.Unmarshal(patch, &v) == nil {
 		walk("", v)
 	}
 	return out

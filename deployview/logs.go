@@ -45,6 +45,7 @@ func (l lines) at(i int) deployer.LogLine {
 type tail struct {
 	mu        sync.Mutex
 	pending   []deployer.LogLine
+	lastCap   int
 	posted    bool
 	hidden    *redact.Redactor
 	lastRaw   string
@@ -64,6 +65,9 @@ func (t *tail) add(line deployer.LogLine) bool {
 	line.Text = printable.LogLine(t.hidden.String(line.Text))
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.pending == nil && t.lastCap > 0 {
+		t.pending = make([]deployer.LogLine, 0, t.lastCap)
+	}
 	t.pending = append(t.pending, line)
 	if n := len(t.pending); n > 2*maxLines {
 		copy(t.pending, t.pending[n-maxLines:])
@@ -79,6 +83,9 @@ func (t *tail) take() []deployer.LogLine {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	out := t.pending
+	if n := len(out); n > t.lastCap {
+		t.lastCap = min(n, maxLines)
+	}
 	t.pending, t.posted = nil, false
 	return out
 }

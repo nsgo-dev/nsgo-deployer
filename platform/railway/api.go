@@ -7,6 +7,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	segjson "github.com/segmentio/encoding/json"
 )
 
 // This file holds every request the package can send, each with the place its shape comes from. "Schema" is the live public schema at https://backboard.railway.com/graphql/v2, introspected on 2026-12-24 17:06 UTC. "CLI" is github.com/railwayapp/cli at commit 3124fb465b30efec42e96aaf9e0b66a0aba9bb93 (2026-12-18). All documents below were validated against that schema.
@@ -385,7 +387,7 @@ type environmentTouched map[string]json.RawMessage
 // services returns the keys of the services the patch touches.
 func (t environmentTouched) services() map[string]json.RawMessage {
 	var out map[string]json.RawMessage
-	_ = json.Unmarshal(t["services"], &out) // anything but an object touches no service
+	_ = segjson.Unmarshal(t["services"], &out) // anything but an object touches no service
 	return out
 }
 

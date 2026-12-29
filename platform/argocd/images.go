@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/distribution/reference"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -88,12 +89,26 @@ func split(image string) (repository, tag, digest string) {
 	return repository, tag, digest
 }
 
+var (
+	normalRepoCache, _  = lru.New[string, string](512)
+	imageNameReCache, _ = lru.New[string, *regexp.Regexp](256)
+)
+
 // normal returns the full name of a repository: nginx is docker.io/library/nginx. A name that still has a tag, as in the broken image web:1:2, is none.
 func normal(repository string) string {
-	if n, err := reference.ParseNormalizedNamed(repository); err == nil && reference.IsNameOnly(n) {
-		return n.Name()
+	if len(repository) <= 256 {
+		if cached, ok := normalRepoCache.Get(repository); ok {
+			return cached
+		}
 	}
-	return repository
+	out := repository
+	if n, err := reference.ParseNormalizedNamed(repository); err == nil && reference.IsNameOnly(n) {
+		out = n.Name()
+	}
+	if len(repository) <= 256 {
+		normalRepoCache.Add(repository, out)
+	}
+	return out
 }
 
 func sameImage(a, b string) bool {
@@ -208,9 +223,26 @@ type change struct {
 
 // walk takes the content of the files in known from there instead of from t.
 func walk(ctx context.Context, t tree, s source, known map[string][]byte) (*walker, error) {
-	w := &walker{t: t, s: s, files: map[string][]byte{}, docs: map[string][]*yaml.Node{}, lists: map[string][]entry{}, kusts: map[string]*kustomization{}}
+	return walkCached(ctx, t, s, known, nil, nil)
+}
+
+func walkCached(ctx context.Context, t tree, s source, known map[string][]byte, docs map[string][]*yaml.Node, lists map[string][]entry) (*walker, error) {
+	w := &walker{
+		t:     t,
+		s:     s,
+		files: make(map[string][]byte, len(known)),
+		docs:  make(map[string][]*yaml.Node, len(docs)),
+		lists: make(map[string][]entry, len(lists)),
+		kusts: map[string]*kustomization{},
+	}
 	for file, data := range known {
 		w.files[file] = data
+	}
+	for file, ds := range docs {
+		w.docs[file] = ds
+	}
+	for dir, es := range lists {
+		w.lists[dir] = es
 	}
 	if !s.kustomize {
 		return w, w.directory(ctx)
@@ -732,9 +764,25 @@ func (p patch) apply(rs []record, kustomization string, docs []*yaml.Node, open 
 	return rs
 }
 
+func compileImageName(pattern string) (*regexp.Regexp, error) {
+	if len(pattern) <= 256 {
+		if re, ok := imageNameReCache.Get(pattern); ok {
+			return re, nil
+		}
+	}
+	re, err := regexp.Compile("^" + pattern + "(:[a-zA-Z0-9_.{}-]*)?(@sha256:[a-zA-Z0-9_.{}-]*)?$")
+	if err != nil {
+		return nil, err
+	}
+	if len(pattern) <= 256 {
+		imageNameReCache.Add(pattern, re)
+	}
+	return re, nil
+}
+
 // apply does what the image transformer of Kustomize does, down to reading the name as a regular expression.
 func (c change) apply(rs []record) error {
-	name, err := regexp.Compile("^" + c.name + "(:[a-zA-Z0-9_.{}-]*)?(@sha256:[a-zA-Z0-9_.{}-]*)?$")
+	name, err := compileImageName(c.name)
 	if err != nil {
 		return fmt.Errorf("%s: %s: %w", c.at.file, c.at.path, err)
 	}
@@ -772,14 +820,11 @@ func (c change) set(r *record, name *regexp.Regexp, newNameHasSep bool) {
 // isUsual matches ^(items\[\d+\]\.)?spec\.(template\.spec\.)?(containers|initContainers)\[.
 func isUsual(path string) bool {
 	if rest, ok := strings.CutPrefix(path, "items["); ok {
-		i := 0
-		for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
-			i++
-		}
-		if i == 0 || i+1 >= len(rest) || rest[i] != ']' || rest[i+1] != '.' {
+		idx, after, ok := strings.Cut(rest, "].")
+		if !ok || len(idx) == 0 || strings.TrimLeft(idx, "0123456789") != "" {
 			return false
 		}
-		path = rest[i+2:]
+		path = after
 	}
 	rest, ok := strings.CutPrefix(path, "spec.")
 	if !ok {
@@ -931,7 +976,9 @@ func literals(file string, docs []*yaml.Node) []record {
 		if kind != "" && name != "" {
 			out = append(out, record{id: id{file: file, doc: kind + "/" + name}, kind: kind, name: name})
 		}
-		containers(n, at, func(p string, image *yaml.Node) {
+		var pathBuf [128]byte
+		buf := append(pathBuf[:0], at...)
+		containers(n, buf, func(p string, image *yaml.Node) {
 			r := record{id: id{file, kind + "/" + name, p}, kind: kind, name: name, hook: hook, at: place{file: file, path: kind + "/" + name + " " + p, node: image}}
 			r.repository, r.tag, r.digest = split(scalar(image))
 			out = append(out, r)
@@ -971,19 +1018,23 @@ func hasContainerKey(n *yaml.Node) bool {
 }
 
 // containers calls found for the image of every element of a list named containers or initContainers.
-func containers(n *yaml.Node, at string, found func(path string, image *yaml.Node)) {
+func containers(n *yaml.Node, at []byte, found func(path string, image *yaml.Node)) {
 	switch n.Kind {
 	case yaml.SequenceNode:
 		if !hasContainerKey(n) {
 			return
 		}
 		names := indexes(n)
+		prev := len(at)
 		for i, e := range n.Content {
 			if (e.Kind == yaml.MappingNode || e.Kind == yaml.SequenceNode) && hasContainerKey(e) {
-				containers(e, at+names[i], found)
+				at = append(at, names[i]...)
+				containers(e, at, found)
+				at = at[:prev]
 			}
 		}
 	case yaml.MappingNode:
+		prev := len(at)
 		for i := 0; i+1 < len(n.Content); i += 2 {
 			v := n.Content[i+1]
 			if v.Kind != yaml.MappingNode && v.Kind != yaml.SequenceNode {
@@ -991,30 +1042,33 @@ func containers(n *yaml.Node, at string, found func(path string, image *yaml.Nod
 			}
 			key := n.Content[i].Value
 			isContainerList := v.Kind == yaml.SequenceNode && (key == "containers" || key == "initContainers")
-			if !isContainerList && !hasContainerKey(v) {
-				continue
+			if prev > 0 && at[prev-1] != '.' {
+				at = append(at, '.')
 			}
-			p := key
-			if at != "" && !strings.HasSuffix(at, ".") {
-				p = at + "." + key
-			} else if at != "" {
-				p = at + key
-			}
+			at = append(at, key...)
 			if isContainerList {
 				names := indexes(v)
+				base := len(at)
 				for j, e := range v.Content {
 					if (e.Kind == yaml.MappingNode || e.Kind == yaml.SequenceNode) && hasContainerKey(e) {
-						containers(e, p+names[j], found)
+						at = append(at, names[j]...)
+						containers(e, at, found)
+						at = at[:base]
 					}
 				}
 				for j, e := range v.Content {
 					if _, image := get(e, "image"); scalar(image) != "" {
-						found(p+names[j]+".image", image)
+						at = append(at, names[j]...)
+						at = append(at, ".image"...)
+						found(string(at), image)
+						at = at[:base]
 					}
 				}
+				at = at[:prev]
 				continue
 			}
-			containers(v, p, found)
+			containers(v, at, found)
+			at = at[:prev]
 		}
 	}
 }

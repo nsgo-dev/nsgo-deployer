@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strconv"
 
+	segjson "github.com/segmentio/encoding/json"
+
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
@@ -27,18 +29,22 @@ func Fields(before, after any, show func(path string) bool) ([]deployer.FieldCha
 	if err != nil {
 		return nil, err
 	}
+	var stackBuf [128]byte
+	var keysArr [16]string
 	w := diffWalker{
-		show: show,
-		buf:  make([]byte, 0, 128),
+		show:    show,
+		buf:     stackBuf[:0],
+		keysBuf: keysArr[:0],
 	}
 	w.walk(b, a)
 	return w.out, nil
 }
 
 type diffWalker struct {
-	show func(path string) bool
-	buf  []byte
-	out  []deployer.FieldChange
+	show    func(path string) bool
+	buf     []byte
+	keysBuf []string
+	out     []deployer.FieldChange
 }
 
 func (w *diffWalker) emit(old, new any) {
@@ -68,39 +74,39 @@ func normalize(v any) (any, error) {
 
 // normalizeValue validates JSON-native trees in place without cloning maps/slices or round-tripping through encoding/json, falling back to encoding/json for structs and other Go types.
 func normalizeValue(v any) (any, bool, error) {
-	switch v := v.(type) {
+	switch x := v.(type) {
 	case nil:
 		return nil, false, nil
 	case string, bool:
 		return v, false, nil
 	case float64:
-		if math.IsNaN(v) || math.IsInf(v, 0) {
+		if math.IsNaN(x) || math.IsInf(x, 0) {
 			return normalizeJSON(v)
 		}
 		return v, false, nil
 	case int:
-		if int64(v) >= -(1<<53) && int64(v) <= (1<<53) {
+		if int64(x) >= -(1<<53) && int64(x) <= (1<<53) {
 			return v, false, nil
 		}
 		return normalizeJSON(v)
 	case int64:
-		if v >= -(1<<53) && v <= (1<<53) {
+		if x >= -(1<<53) && x <= (1<<53) {
 			return v, false, nil
 		}
 		return normalizeJSON(v)
 	case map[string]any:
-		if v == nil {
+		if x == nil {
 			return nil, true, nil
 		}
 		var out map[string]any
-		for k, c := range v {
+		for k, c := range x {
 			nv, changed, err := normalizeValue(c)
 			if err != nil {
 				return nil, false, err
 			}
 			if changed {
 				if out == nil {
-					out = maps.Clone(v)
+					out = maps.Clone(x)
 				}
 				out[k] = nv
 			}
@@ -110,18 +116,18 @@ func normalizeValue(v any) (any, bool, error) {
 		}
 		return v, false, nil
 	case []any:
-		if v == nil {
+		if x == nil {
 			return nil, true, nil
 		}
 		var out []any
-		for i, c := range v {
+		for i, c := range x {
 			nv, changed, err := normalizeValue(c)
 			if err != nil {
 				return nil, false, err
 			}
 			if changed {
 				if out == nil {
-					out = slices.Clone(v)
+					out = slices.Clone(x)
 				}
 				out[i] = nv
 			}
@@ -131,23 +137,23 @@ func normalizeValue(v any) (any, bool, error) {
 		}
 		return v, false, nil
 	case json.RawMessage:
-		if len(v) == 0 {
+		if len(x) == 0 {
 			return nil, true, nil
 		}
 		var out any
-		return out, true, json.Unmarshal(v, &out)
+		return out, true, segjson.Unmarshal(x, &out)
 	default:
 		return normalizeJSON(v)
 	}
 }
 
 func normalizeJSON(v any) (any, bool, error) {
-	b, err := json.Marshal(v)
+	b, err := segjson.Marshal(v)
 	if err != nil {
 		return nil, false, err
 	}
 	var out any
-	return out, true, json.Unmarshal(b, &out)
+	return out, true, segjson.Unmarshal(b, &out)
 }
 
 func needsKeyEscape(m map[string]any) bool {
@@ -233,25 +239,27 @@ func (w *diffWalker) walk(before, after any) {
 			return
 		}
 		if !needsKeyEscape(bmRaw) && !needsKeyEscape(amRaw) {
-			var keys []string
+			keyBase := len(w.keysBuf)
 			for k, bv := range bmRaw {
 				if av := amRaw[k]; !equalValue(bv, av) {
-					keys = append(keys, k)
+					w.keysBuf = append(w.keysBuf, k)
 				}
 			}
 			for k, av := range amRaw {
 				if _, ok := bmRaw[k]; !ok && av != nil {
-					keys = append(keys, k)
+					w.keysBuf = append(w.keysBuf, k)
 				}
 			}
-			if len(keys) == 0 {
+			keyEnd := len(w.keysBuf)
+			if keyEnd == keyBase {
 				return
 			}
-			if len(keys) > 1 {
-				slices.Sort(keys)
+			if keyEnd-keyBase > 1 {
+				slices.Sort(w.keysBuf[keyBase:keyEnd])
 			}
 			prev := len(w.buf)
-			for _, k := range keys {
+			for i := keyBase; i < keyEnd; i++ {
+				k := w.keysBuf[i]
 				if prev > 0 {
 					w.buf = append(w.buf, '.')
 				}
@@ -259,6 +267,7 @@ func (w *diffWalker) walk(before, after any) {
 				w.walk(bmRaw[k], amRaw[k])
 				w.buf = w.buf[:prev]
 			}
+			w.keysBuf = w.keysBuf[:keyBase]
 			return
 		}
 	}
@@ -301,31 +310,34 @@ func (w *diffWalker) walk(before, after any) {
 			bm, bOK := namedMap(bsRaw)
 			am, aOK := namedMap(asRaw)
 			if bOK && aOK {
-				var names []string
+				keyBase := len(w.keysBuf)
 				for k, bv := range bm {
 					if av := am[k]; !equalValue(bv, av) {
-						names = append(names, k)
+						w.keysBuf = append(w.keysBuf, k)
 					}
 				}
 				for k, av := range am {
 					if _, ok := bm[k]; !ok && av != nil {
-						names = append(names, k)
+						w.keysBuf = append(w.keysBuf, k)
 					}
 				}
-				if len(names) == 0 {
+				keyEnd := len(w.keysBuf)
+				if keyEnd == keyBase {
 					return
 				}
-				if len(names) > 1 {
-					slices.SortFunc(names, cmpBracketed)
+				if keyEnd-keyBase > 1 {
+					slices.SortFunc(w.keysBuf[keyBase:keyEnd], cmpBracketed)
 				}
 				prev := len(w.buf)
-				for _, k := range names {
+				for i := keyBase; i < keyEnd; i++ {
+					k := w.keysBuf[i]
 					w.buf = append(w.buf, '[')
 					w.buf = append(w.buf, k...)
 					w.buf = append(w.buf, ']')
 					w.walk(bm[k], am[k])
 					w.buf = w.buf[:prev]
 				}
+				w.keysBuf = w.keysBuf[:keyBase]
 				return
 			}
 		}
@@ -341,25 +353,27 @@ func (w *diffWalker) walk(before, after any) {
 			}
 			return
 		}
-		var keys []string
+		keyBase := len(w.keysBuf)
 		for k, bv := range bm {
 			if av := am[k]; !equalValue(bv, av) {
-				keys = append(keys, k)
+				w.keysBuf = append(w.keysBuf, k)
 			}
 		}
 		for k, av := range am {
 			if _, ok := bm[k]; !ok && av != nil {
-				keys = append(keys, k)
+				w.keysBuf = append(w.keysBuf, k)
 			}
 		}
-		if len(keys) == 0 {
+		keyEnd := len(w.keysBuf)
+		if keyEnd == keyBase {
 			return
 		}
-		if len(keys) > 1 {
-			slices.Sort(keys)
+		if keyEnd-keyBase > 1 {
+			slices.Sort(w.keysBuf[keyBase:keyEnd])
 		}
 		prev := len(w.buf)
-		for _, k := range keys {
+		for i := keyBase; i < keyEnd; i++ {
+			k := w.keysBuf[i]
 			if prev > 0 && k[0] != '[' {
 				w.buf = append(w.buf, '.')
 			}
@@ -367,6 +381,7 @@ func (w *diffWalker) walk(before, after any) {
 			w.walk(bm[k], am[k])
 			w.buf = w.buf[:prev]
 		}
+		w.keysBuf = w.keysBuf[:keyBase]
 		return
 	}
 	if leafEqual(before, after) {
@@ -543,6 +558,6 @@ func text(v any) string {
 			return "[]"
 		}
 	}
-	b, _ := json.Marshal(v)
+	b, _ := segjson.Marshal(v)
 	return string(b)
 }
