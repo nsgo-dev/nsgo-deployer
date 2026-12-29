@@ -184,6 +184,7 @@ type walker struct {
 	s       source
 	files   map[string][]byte
 	docs    map[string][]*yaml.Node
+	lits    map[string][]record
 	lists   map[string][]entry
 	kusts   map[string]*kustomization // by directory
 	size    int                       // bytes read
@@ -223,26 +224,41 @@ type change struct {
 
 // walk takes the content of the files in known from there instead of from t.
 func walk(ctx context.Context, t tree, s source, known map[string][]byte) (*walker, error) {
-	return walkCached(ctx, t, s, known, nil, nil)
+	files := make(map[string][]byte, len(known))
+	for file, data := range known {
+		files[file] = data
+	}
+	return walkOwned(ctx, t, s, files, map[string][]*yaml.Node{}, map[string][]record{}, map[string][]entry{})
 }
 
-func walkCached(ctx context.Context, t tree, s source, known map[string][]byte, docs map[string][]*yaml.Node, lists map[string][]entry) (*walker, error) {
+// walkOwned runs a walk taking ownership of the provided files, docs, and lits maps.
+func walkOwned(ctx context.Context, t tree, s source, files map[string][]byte, docs map[string][]*yaml.Node, lits map[string][]record, lists map[string][]entry) (*walker, error) {
+	if files == nil {
+		files = map[string][]byte{}
+	}
+	if docs == nil {
+		docs = map[string][]*yaml.Node{}
+	}
+	if lits == nil {
+		lits = map[string][]record{}
+	}
+	if lists == nil {
+		lists = map[string][]entry{}
+	} else {
+		copied := make(map[string][]entry, len(lists))
+		for dir, es := range lists {
+			copied[dir] = es
+		}
+		lists = copied
+	}
 	w := &walker{
 		t:     t,
 		s:     s,
-		files: make(map[string][]byte, len(known)),
-		docs:  make(map[string][]*yaml.Node, len(docs)),
-		lists: make(map[string][]entry, len(lists)),
+		files: files,
+		docs:  docs,
+		lits:  lits,
+		lists: lists,
 		kusts: map[string]*kustomization{},
-	}
-	for file, data := range known {
-		w.files[file] = data
-	}
-	for file, ds := range docs {
-		w.docs[file] = ds
-	}
-	for dir, es := range lists {
-		w.lists[dir] = es
 	}
 	if !s.kustomize {
 		return w, w.directory(ctx)
@@ -679,11 +695,16 @@ func (w *walker) visit(dir string, in []record, above []string) ([]record, error
 				return nil, err
 			}
 		} else {
-			docs, err := w.parse(r.path)
-			if err != nil {
-				return nil, err
+			if cached, ok := w.lits[r.path]; ok {
+				more = cached
+			} else {
+				docs, err := w.parse(r.path)
+				if err != nil {
+					return nil, err
+				}
+				more = literals(r.path, docs)
+				w.lits[r.path] = more
 			}
-			more = literals(r.path, docs)
 		}
 		if rs = append(rs, more...); len(rs) > maxRecords {
 			return nil, errTooMany
@@ -1021,13 +1042,13 @@ func hasContainerKey(n *yaml.Node) bool {
 func containers(n *yaml.Node, at []byte, found func(path string, image *yaml.Node)) {
 	switch n.Kind {
 	case yaml.SequenceNode:
-		if !hasContainerKey(n) {
-			return
-		}
-		names := indexes(n)
+		var names []string
 		prev := len(at)
 		for i, e := range n.Content {
 			if (e.Kind == yaml.MappingNode || e.Kind == yaml.SequenceNode) && hasContainerKey(e) {
+				if names == nil {
+					names = indexes(n)
+				}
 				at = append(at, names[i]...)
 				containers(e, at, found)
 				at = at[:prev]

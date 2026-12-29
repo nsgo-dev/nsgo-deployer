@@ -2,7 +2,6 @@ package k8s
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -12,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	segjson "github.com/segmentio/encoding/json"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -201,10 +201,24 @@ func literal(v string) (out string, ok bool) {
 func plainEnv(record map[string]any, container string) map[string]string {
 	names, _ := record["env"].([]any)
 	out := make(map[string]string, len(names))
-	envByName := namedMap(containerOf(record, container)["env"])
 	for _, n := range names {
 		if name, ok := n.(string); ok {
-			out[name], _ = envByName[name]["value"].(string)
+			out[name] = ""
+		}
+	}
+	if len(out) == 0 {
+		return out
+	}
+	envList, _ := containerOf(record, container)["env"].([]any)
+	// Walk in reverse so the first entry with a given name wins, matching namedMap.
+	for i := len(envList) - 1; i >= 0; i-- {
+		if m, ok := envList[i].(map[string]any); ok {
+			if name, ok := m["name"].(string); ok {
+				if _, want := out[name]; want {
+					val, _ := m["value"].(string)
+					out[name] = val
+				}
+			}
 		}
 	}
 	return out
@@ -227,13 +241,33 @@ func plainArgs(record map[string]any, container string) []string {
 // mixed lists the variables that someone else changed to a kind that cannot be merged with the one we want.
 func (l *live) mixed(w *want) []string {
 	var out []string
-	wanted := namedMap(containerOf(podTemplate(w.deployment), l.container)["env"])
-	sent := namedMap(containerOf(l.record, l.container)["env"])
-	for _, e := range l.env {
-		m := wanted[e.Name]
+	wantedRaw := containerOf(podTemplate(w.deployment), l.container)["env"]
+	wantedList, _ := wantedRaw.([]any)
+	var wanted map[string]map[string]any
+	var sent map[string]map[string]any
+	sentBuilt := false
+	for i, e := range l.env {
+		var m map[string]any
+		if wanted == nil {
+			if i < len(wantedList) {
+				if cand, ok := wantedList[i].(map[string]any); ok && cand["name"] == e.Name {
+					m = cand
+				}
+			}
+			if m == nil {
+				wanted = namedMap(wantedRaw)
+				m = wanted[e.Name]
+			}
+		} else {
+			m = wanted[e.Name]
+		}
 		_, plain := m["value"]
 		if m == nil || plain == (e.ValueFrom == nil) && (plain || secretRef(e) != nil) {
 			continue
+		}
+		if !sentBuilt {
+			sent = namedMap(containerOf(l.record, l.container)["env"])
+			sentBuilt = true
 		}
 		// What we sent ourselves, apply replaces without help.
 		before := sent[e.Name]
@@ -690,7 +724,7 @@ func (t *Target) build(w *want, l *live, template map[string]any, port int, patc
 
 // applyPatch applies the caller's strategic merge patch and refuses one that would make App, Status or the ownership check untrue.
 func applyPatch(doc map[string]any, patch []byte, container string) (map[string]any, error) {
-	before, err := json.Marshal(doc)
+	before, err := segjson.Marshal(doc)
 	if err != nil {
 		return nil, err
 	}
@@ -749,7 +783,7 @@ func withoutTemplate(patch []byte) ([]byte, error) {
 		return nil, err
 	}
 	unstructured.RemoveNestedField(m, "spec", "template")
-	return json.Marshal(m)
+	return segjson.Marshal(m)
 }
 
 // object is one step of a plan.
@@ -827,7 +861,7 @@ func (t *Target) finish(ctx context.Context, l *live, w *want, given []string) (
 		if delete(sent, "releaseCommand"); ran {
 			sent["releaseCommand"] = true
 		}
-		record, err := json.Marshal(sent)
+		record, err := segjson.Marshal(sent)
 		if err != nil {
 			return err
 		}
@@ -1058,12 +1092,13 @@ func (t *Target) fields(o *object, l *live, preview *unstructured.Unstructured, 
 		if element, isName := strings.CutSuffix(f.Path, "].name"); isName && hasSibling(i, element) {
 			continue
 		}
-		if name, isValue := strings.CutSuffix(f.Path, "].value"); isValue && !hasSibling(i, name) {
+		name, isValue := strings.CutSuffix(f.Path, "].value")
+		if isValue && !hasSibling(i, name) {
 			// The API server leaves out an empty value. Nothing else about the variable changes, so it is there before and after.
 			f.Old, f.New = diff.Shown(f.Old), diff.Shown(f.New)
 		}
 		f.Old, f.New = shown.value(f.Path, f.Old, shown.before), shown.value(f.Path, f.New, shown.after)
-		if strings.HasSuffix(f.Path, "].value") || strings.HasPrefix(f.Path, shown.args()) {
+		if isValue || strings.HasPrefix(f.Path, shown.args()) {
 			// As declared, not as Kubernetes wants it written.
 			f.Old, _ = literal(f.Old)
 			f.New, _ = literal(f.New)

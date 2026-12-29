@@ -138,6 +138,11 @@ func (r *Redactor) hasMatch(s string) bool {
 		return false
 	}
 	m := r.matcher()
+	if len(s) <= 512 {
+		var stack [512]byte
+		n := copy(stack[:], s)
+		return m.Contains(stack[:n])
+	}
 	bp := scanBufPool.Get().(*[]byte)
 	buf := append((*bp)[:0], s...)
 	matched := m.Contains(buf)

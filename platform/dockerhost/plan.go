@@ -520,8 +520,16 @@ func compare(old release, info *container.InspectResponse, env map[string]string
 		return nil, err
 	}
 	// A variable that becomes a secret or the other way round is a change even with the same value: the record has to say so, and a secret must leave it.
-	for _, k := range slices.Sorted(maps.Keys(values)) {
-		if v, had := env[k]; had && v == values[k] && old.kind(k) != want.kind(k) {
+	var kindChanged []string
+	for k, wv := range values {
+		if v, had := env[k]; had && v == wv && old.kind(k) != want.kind(k) {
+			kindChanged = append(kindChanged, k)
+		}
+	}
+	if len(kindChanged) > 0 {
+		slices.Sort(kindChanged)
+		for _, k := range kindChanged {
+			v := env[k]
 			f := deployer.FieldChange{Path: "env." + k, Old: redact.Mask, New: redact.Mask}
 			if show(f.Path) {
 				f.Old, f.New = v, v
@@ -530,6 +538,19 @@ func compare(old release, info *container.InspectResponse, env map[string]string
 		}
 	}
 	if old.ID == "" {
+		return fields, nil
+	}
+	// Fast check: drift can only exist if memory/CPU changed on the container or a recorded env var differs from live env.
+	hasDrift := live.MemoryMB != old.MemoryMB || live.CPUs != old.CPUs
+	if !hasDrift {
+		for k, ov := range old.Env {
+			if lv, ok := env[k]; !ok || lv != ov {
+				hasDrift = true
+				break
+			}
+		}
+	}
+	if !hasDrift {
 		return fields, nil
 	}
 	recorded := maps.Clone(env)

@@ -416,6 +416,21 @@ func (f *edits) indexLines() {
 	}
 	lines := make([]int, 1, bytes.Count(data, []byte{'\n'})+2)
 	lines[0] = at
+	// Fast path: YAML 1.1 line breaks other than \n are \r (0x0d), \u0085 (0xc2 0x85),
+	// \u2028 (0xe2 0x80 0xa8), and \u2029 (0xe2 0x80 0xa9). If none of those lead bytes exist,
+	// \n is the only possible line break and we can scan with SIMD bytes.IndexByte.
+	if bytes.IndexByte(data[at:], '\r') < 0 && bytes.IndexByte(data[at:], 0xc2) < 0 && bytes.IndexByte(data[at:], 0xe2) < 0 {
+		for {
+			i := bytes.IndexByte(data[at:], '\n')
+			if i < 0 {
+				break
+			}
+			at += i + 1
+			lines = append(lines, at)
+		}
+		f.lines = lines
+		return
+	}
 	for at < len(data) {
 		b := data[at]
 		if b < utf8.RuneSelf {
@@ -512,6 +527,12 @@ func (e *editor) prove(ctx context.Context, set []id, image string) (*edited, er
 			cachedDocs[file] = docs
 		}
 	}
+	cachedLits := make(map[string][]record, len(e.lits))
+	for file, rs := range e.lits {
+		if e.edits[file] == nil {
+			cachedLits[file] = rs
+		}
+	}
 	for file, f := range e.edits {
 		data := f.apply()
 		docs, err := documents(data)
@@ -530,7 +551,7 @@ func (e *editor) prove(ctx context.Context, set []id, image string) (*edited, er
 		return out, nil
 	}
 	out.fields = combine(e.fields)
-	after, err := walkCached(ctx, e.t, e.s, known, cachedDocs, e.lists)
+	after, err := walkOwned(ctx, e.t, e.s, known, cachedDocs, cachedLits, e.lists)
 	if err != nil {
 		return nil, err
 	}

@@ -3,6 +3,8 @@ package k8s
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -154,7 +156,7 @@ func (m *mask) valueBytes(path []byte, v string, known map[string]string) string
 func (m *mask) native(object map[string]any) json.RawMessage {
 	bp := maskPathBufPool.Get().(*[]byte)
 	buf := (*bp)[:0]
-	tree := m.tree(buf, object)
+	tree, _ := m.tree(buf, object)
 	*bp = buf
 	maskPathBufPool.Put(bp)
 	b, err := segjson.Marshal(tree)
@@ -164,22 +166,31 @@ func (m *mask) native(object map[string]any) json.RawMessage {
 	return b
 }
 
-func (m *mask) tree(path []byte, v any) any {
+func (m *mask) tree(path []byte, v any) (any, bool) {
 	switch v := v.(type) {
 	case map[string]any:
-		out := make(map[string]any, len(v))
+		var out map[string]any
 		prev := len(path)
 		for k, c := range v {
 			if prev > 0 {
 				path = append(path, '.')
 			}
 			path = append(path, k...)
-			out[k] = m.tree(path, c)
+			nv, changed := m.tree(path, c)
 			path = path[:prev]
+			if changed {
+				if out == nil {
+					out = maps.Clone(v)
+				}
+				out[k] = nv
+			}
 		}
-		return out
+		if out != nil {
+			return out, true
+		}
+		return v, false
 	case []any:
-		out := make([]any, len(v))
+		var out []any
 		prev := len(path)
 		for i, c := range v {
 			var key string
@@ -193,16 +204,26 @@ func (m *mask) tree(path []byte, v any) any {
 				path = strconv.AppendInt(path, int64(i), 10)
 			}
 			path = append(path, ']')
-			out[i] = m.tree(path, c)
+			nv, changed := m.tree(path, c)
 			path = path[:prev]
+			if changed {
+				if out == nil {
+					out = slices.Clone(v)
+				}
+				out[i] = nv
+			}
 		}
-		return out
+		if out != nil {
+			return out, true
+		}
+		return v, false
 	case string:
-		return m.valueBytes(path, v, m.after)
+		mv := m.valueBytes(path, v, m.after)
+		return mv, mv != v
 	default:
 		if m.showsBytes(path) {
-			return v
+			return v, false
 		}
 	}
-	return redact.Mask
+	return redact.Mask, true
 }

@@ -49,6 +49,9 @@ type Target struct {
 	redact      *redact.Redactor
 	patchOnce   sync.Once
 	cachedPatch string
+	parsedOnce  sync.Once
+	parsedPatch map[string]any
+	parsedOK    bool
 }
 
 func (t *Target) patchMeta() string {
@@ -56,6 +59,17 @@ func (t *Target) patchMeta() string {
 		t.cachedPatch = record(patchPaths(t.cfg.MachinePatch))
 	})
 	return t.cachedPatch
+}
+
+func (t *Target) parsedMachinePatch() (map[string]any, bool) {
+	t.parsedOnce.Do(func() {
+		var m map[string]any
+		if segjson.Unmarshal(t.cfg.MachinePatch, &m) == nil && m != nil {
+			t.parsedPatch = m
+			t.parsedOK = true
+		}
+	})
+	return t.parsedPatch, t.parsedOK
 }
 
 // hide adds values that must not appear in output from now on. They are kept for as long as the Target is, because a container can print its secrets long after the deploy.
