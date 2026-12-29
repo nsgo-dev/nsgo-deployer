@@ -155,19 +155,19 @@ func cloneValue(v any) (any, bool) {
 	}
 }
 
-// overlay puts want over live. Keys of live that want does not name survive, and a nil in want removes a key. Arrays of equal length are combined element by element, so a setting added elsewhere to a service we also manage survives too.
-func overlay(live, want any) any {
+// overlayInPlace applies want over a freshly cloned live tree without cloning untouched maps.
+func overlayInPlace(live, want any) any {
 	switch want := want.(type) {
 	case map[string]any:
-		out := map[string]any{}
-		if l, ok := live.(map[string]any); ok {
-			out = maps.Clone(l)
+		out, ok := live.(map[string]any)
+		if !ok || out == nil {
+			out = make(map[string]any, len(want))
 		}
 		for k, v := range want {
 			if v == nil {
 				delete(out, k)
 			} else {
-				out[k] = overlay(out[k], v)
+				out[k] = overlayInPlace(out[k], v)
 			}
 		}
 		return out
@@ -179,11 +179,36 @@ func overlay(live, want any) any {
 			if len(l) == len(want) {
 				old = l[i]
 			}
-			out[i] = overlay(old, v)
+			out[i] = overlayInPlace(old, v)
 		}
 		return out
 	}
 	return want
+}
+
+// mergePatch applies an RFC 7396 JSON merge patch map onto target without mutating target or patch.
+func mergePatch(target, patch any) any {
+	pm, ok := patch.(map[string]any)
+	if !ok {
+		if cv, ok := cloneValue(patch); ok {
+			return cv
+		}
+		return patch
+	}
+	var out map[string]any
+	if tm, ok := target.(map[string]any); ok && tm != nil {
+		out = maps.Clone(tm)
+	} else {
+		out = make(map[string]any, len(pm))
+	}
+	for k, v := range pm {
+		if v == nil {
+			delete(out, k)
+		} else {
+			out[k] = mergePatch(out[k], v)
+		}
+	}
+	return out
 }
 
 // render returns the Machine config for app, starting from the live config of the Machine, or nil for a new one.
@@ -246,7 +271,7 @@ func (t *Target) render(app deployer.App, live map[string]any) (map[string]any, 
 	} else if metaOf(live, metaCommand) != "" {
 		want["init"] = map[string]any{"cmd": nil}
 	}
-	before, _ := overlay(base, want).(map[string]any)
+	before, _ := overlayInPlace(base, want).(map[string]any)
 	cfg, err := t.patch(before)
 	if err != nil {
 		return nil, err
@@ -300,17 +325,22 @@ func (t *Target) patch(cfg map[string]any) (map[string]any, error) {
 	if len(t.cfg.MachinePatch) == 0 {
 		return cfg, nil
 	}
-	doc, err := segjson.Marshal(cfg)
-	if err != nil {
-		return nil, err
-	}
-	merged, err := jsonpatch.MergePatch(doc, t.cfg.MachinePatch)
-	if err != nil {
-		return nil, fmt.Errorf("MachinePatch: %w", err)
-	}
-	out := map[string]any{}
-	if err := segjson.Unmarshal(merged, &out); err != nil {
-		return nil, fmt.Errorf("MachinePatch: %w", err)
+	var out map[string]any
+	if pm, ok := t.parsedMachinePatch(); ok {
+		out, _ = mergePatch(cfg, pm).(map[string]any)
+	} else {
+		doc, err := segjson.Marshal(cfg)
+		if err != nil {
+			return nil, err
+		}
+		merged, err := jsonpatch.MergePatch(doc, t.cfg.MachinePatch)
+		if err != nil {
+			return nil, fmt.Errorf("MachinePatch: %w", err)
+		}
+		out = map[string]any{}
+		if err := segjson.Unmarshal(merged, &out); err != nil {
+			return nil, fmt.Errorf("MachinePatch: %w", err)
+		}
 	}
 	if out["image"] != cfg["image"] {
 		return nil, errors.New("machinePatch must not change image; set the app's image")
@@ -318,7 +348,10 @@ func (t *Target) patch(cfg map[string]any) (map[string]any, error) {
 	if out["containers"] != nil {
 		return nil, errors.New("machinePatch must not set containers; they would run other images than the app's")
 	}
-	for _, key := range append([]string{metaApp}, recordKeys...) {
+	if metaOf(out, metaApp) != metaOf(cfg, metaApp) {
+		return nil, fmt.Errorf("machinePatch must not change metadata.%s", metaApp)
+	}
+	for _, key := range recordKeys {
 		if metaOf(out, key) != metaOf(cfg, key) {
 			return nil, fmt.Errorf("machinePatch must not change metadata.%s", key)
 		}
@@ -445,62 +478,108 @@ func mayStop(cfg map[string]any) bool {
 }
 
 // comparable returns cfg in the one spelling used to compare and show it: without our records, without empty values Fly may add or leave out or what it knows about a mounted volume, and with one form of each duration and autostop value. autostart is kept when false, because leaving it out means true.
+// The returned tree is read-only and may share unchanged subtrees with cfg.
 func comparable(cfg map[string]any) map[string]any {
-	var walk func(key string, v any) any
-	walk = func(key string, v any) any {
+	var walk func(key string, v any) (any, bool)
+	walk = func(key string, v any) (any, bool) {
 		switch v := v.(type) {
 		case map[string]any:
-			out := make(map[string]any, len(v))
+			if key == "env" || key == "metadata" {
+				return v, false
+			}
+			var out map[string]any
 			for k, c := range v {
-				if key == "env" || key == "metadata" {
-					out[k] = c
-				} else if c = walk(k, c); !empty(c) || (k == "autostart" && c == false) {
-					out[k] = c
+				nc, changed := walk(k, c)
+				drop := empty(nc) && !(k == "autostart" && nc == false)
+				if drop || changed {
+					if out == nil {
+						out = maps.Clone(v)
+					}
+					if drop {
+						delete(out, k)
+					} else {
+						out[k] = nc
+					}
 				}
 			}
-			return out
-		case []any:
-			out := make([]any, len(v))
-			for i, c := range v {
-				out[i] = walk("", c)
+			if out != nil {
+				return out, true
 			}
-			return out
+			return v, false
+		case []any:
+			var out []any
+			for i, c := range v {
+				nc, changed := walk("", c)
+				if key == "mounts" {
+					if m, ok := nc.(map[string]any); ok && m["volume"] != nil {
+						_, hasName := m["name"]
+						_, hasEnc := m["encrypted"]
+						_, hasSize := m["size_gb"]
+						if hasName || hasEnc || hasSize {
+							if !changed {
+								m = maps.Clone(m)
+							}
+							delete(m, "name")
+							delete(m, "encrypted")
+							delete(m, "size_gb")
+							nc, changed = m, true
+						}
+					}
+				}
+				if changed {
+					if out == nil {
+						out = slices.Clone(v)
+					}
+					out[i] = nc
+				}
+			}
+			if out != nil {
+				return out, true
+			}
+			return v, false
 		case string:
 			switch key {
 			case "autostop":
 				switch v {
 				case "off":
-					return false
+					return false, true
 				case "stop":
-					return true
+					return true, true
 				case "suspend":
-					return "suspend"
+					return "suspend", false
 				default:
-					return nil
+					return nil, true
 				}
 			case "interval", "timeout", "grace_period":
 				if d, err := fly.ParseDuration(v); err == nil {
-					return d.String()
+					if ds := d.String(); ds != v {
+						return ds, true
+					}
 				}
 			}
 		}
-		return v
+		return v, false
 	}
-	out, _ := walk("", cfg).(map[string]any)
-	// Fly writes these about the volume into the config; they set nothing.
-	for _, m := range objects(out["mounts"]) {
-		if m["volume"] != nil {
-			delete(m, "name")
-			delete(m, "encrypted")
-			delete(m, "size_gb")
-		}
-	}
+	res, rootCloned := walk("", cfg)
+	out, _ := res.(map[string]any)
 	if meta, ok := out["metadata"].(map[string]any); ok {
-		meta = maps.Clone(meta)
-		for _, k := range recordKeys {
-			delete(meta, k)
+		hasRec := false
+		for _, rk := range recordKeys {
+			if _, ok := meta[rk]; ok {
+				hasRec = true
+				break
+			}
 		}
-		out["metadata"] = meta
+		if hasRec {
+			if !rootCloned {
+				out = maps.Clone(out)
+			}
+			clean := maps.Clone(meta)
+			for _, rk := range recordKeys {
+				delete(clean, rk)
+			}
+			out["metadata"] = clean
+		}
 	}
 	return out
 }
@@ -630,39 +709,61 @@ func compare(before, after map[string]any, show func(string) bool) ([]deployer.F
 // masked returns the object as it is sent to Fly, with every value that may be secret hidden and our own records left out.
 func masked(cfg map[string]any, show func(string) bool) json.RawMessage {
 	var buf [128]byte
-	var walk func(path []byte, v any) any
-	walk = func(path []byte, v any) any {
+	var walk func(path []byte, v any) (any, bool)
+	walk = func(path []byte, v any) (any, bool) {
 		switch v := v.(type) {
 		case map[string]any:
-			out := make(map[string]any, len(v))
+			var out map[string]any
 			prev := len(path)
 			for k, c := range v {
 				if prev > 0 {
 					path = append(path, '.')
 				}
 				path = append(path, k...)
-				out[k] = walk(path, c)
+				nc, changed := walk(path, c)
 				path = path[:prev]
+				if changed {
+					if out == nil {
+						out = maps.Clone(v)
+					}
+					out[k] = nc
+				}
 			}
-			return out
+			if out != nil {
+				return out, true
+			}
+			return v, false
 		case []any:
-			out := make([]any, len(v))
+			var out []any
 			prev := len(path)
 			for i, c := range v {
 				path = append(path, '[')
 				path = strconv.AppendInt(path, int64(i), 10)
 				path = append(path, ']')
-				out[i] = walk(path, c)
+				nc, changed := walk(path, c)
 				path = path[:prev]
+				if changed {
+					if out == nil {
+						out = slices.Clone(v)
+					}
+					out[i] = nc
+				}
 			}
-			return out
+			if out != nil {
+				return out, true
+			}
+			return v, false
 		}
 		if show(string(path)) {
-			return v
+			return v, false
 		}
-		return redact.Mask
+		return redact.Mask, true
 	}
-	b, _ := segjson.Marshal(map[string]any{"config": walk(buf[:0], comparable(cfg))})
+	wrapped := struct {
+		Config any `json:"config"`
+	}{}
+	wrapped.Config, _ = walk(buf[:0], comparable(cfg))
+	b, _ := segjson.Marshal(wrapped)
 	return b
 }
 

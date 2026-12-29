@@ -301,6 +301,11 @@ func readHistory(patches []patch, app, serviceID string) history {
 	var h history
 	var found bool
 	escapedServiceID := gjson.Escape(serviceID)
+	var qbuf [128]byte
+	var quotedServiceID []byte
+	if serviceID != "" {
+		quotedServiceID = segjson.AppendEscape(qbuf[:0], serviceID, 0)
+	}
 	for idx, p := range patches {
 		r, ours := parseRecord(p.Message, app)
 		firstOurs := false
@@ -341,6 +346,9 @@ func readHistory(patches []patch, app, serviceID string) history {
 		}
 		rawSvcs := bytes.TrimSpace(p.Patch["services"])
 		if len(rawSvcs) == 0 || rawSvcs[0] != '{' || serviceID == "" {
+			continue
+		}
+		if len(quotedServiceID) > 0 && bytes.IndexByte(rawSvcs, '\\') < 0 && !bytes.Contains(rawSvcs, quotedServiceID) {
 			continue
 		}
 		svcRes := gjson.GetBytes(rawSvcs, escapedServiceID)
