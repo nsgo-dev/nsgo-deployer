@@ -1,9 +1,13 @@
 package k8s
 
 import (
+	"bytes"
 	"encoding/json"
 	"strconv"
 	"strings"
+	"sync"
+
+	segjson "github.com/segmentio/encoding/json"
 
 	"github.com/nsgo-dev/nsgo-deployer/internal/diff"
 	"github.com/nsgo-dev/nsgo-deployer/internal/kube"
@@ -12,14 +16,16 @@ import (
 
 // mask decides which values may be printed. Everything it does not know is hidden, because a patch or another person may have put a credential anywhere.
 type mask struct {
-	container string // path of the app's container
+	container      string // path of the app's container
+	containerBytes []byte
 	// before and after hold the environment values, the health path and the arguments that come from an App, by path. The live value counts only if it is the one we sent.
 	before, after map[string]string
 	red           *redact.Redactor
 }
 
 func newMask(container string) *mask {
-	return &mask{container: "spec.template.spec.containers[" + container + "]", before: map[string]string{}, after: map[string]string{}}
+	c := "spec.template.spec.containers[" + container + "]"
+	return &mask{container: c, containerBytes: []byte(c), before: map[string]string{}, after: map[string]string{}}
 }
 
 func (m *mask) envPath(name string) string { return m.container + ".env[" + name + "].value" }
@@ -50,8 +56,20 @@ var (
 		"spec.template.metadata.annotations." + kube.ContainerAnnotation: true,
 	}
 	plainTrees      = []string{"spec.selector", "spec.ports", "spec.template.spec.imagePullSecrets", "spec.template.spec.readinessGates"}
-	plainContainer  = map[string]bool{".name": true, ".image": true, ".readinessProbe.httpGet.port": true}
-	plainContainers = []string{".resources", ".ports"}
+	plainTreesBytes = [][]byte{
+		[]byte("spec.selector"),
+		[]byte("spec.ports"),
+		[]byte("spec.template.spec.imagePullSecrets"),
+		[]byte("spec.template.spec.readinessGates"),
+	}
+	plainContainer       = map[string]bool{".name": true, ".image": true, ".readinessProbe.httpGet.port": true}
+	plainContainers      = []string{".resources", ".ports"}
+	plainContainersBytes = [][]byte{[]byte(".resources"), []byte(".ports")}
+	envPrefixBytes       = []byte(".env[")
+	envSuffixName        = []byte("].name")
+	envSuffixSecretName  = []byte("].valueFrom.secretKeyRef.name")
+	envSuffixSecretKey   = []byte("].valueFrom.secretKeyRef.key")
+	maskPathBufPool      = sync.Pool{New: func() any { b := make([]byte, 0, 128); return &b }}
 )
 
 func under(path, root string) bool {
@@ -89,57 +107,25 @@ func (m *mask) shows(path string) bool {
 	return strings.HasSuffix(env, "].name") || strings.HasSuffix(env, "].valueFrom.secretKeyRef.name") || strings.HasSuffix(env, "].valueFrom.secretKeyRef.key")
 }
 
-func underBytes(path []byte, root string) bool {
-	if len(path) < len(root) {
-		return false
-	}
-	for i := range len(root) {
-		if path[i] != root[i] {
-			return false
-		}
-	}
-	return len(path) == len(root) || path[len(root)] == '.' || path[len(root)] == '['
-}
-
-func cutPrefixBytes(path []byte, prefix string) ([]byte, bool) {
-	if len(path) < len(prefix) {
-		return nil, false
-	}
-	for i := range len(prefix) {
-		if path[i] != prefix[i] {
-			return nil, false
-		}
-	}
-	return path[len(prefix):], true
-}
-
-func hasSuffixBytes(path []byte, suffix string) bool {
-	if len(path) < len(suffix) {
-		return false
-	}
-	off := len(path) - len(suffix)
-	for i := range len(suffix) {
-		if path[off+i] != suffix[i] {
-			return false
-		}
-	}
-	return true
+func underBytes(path, root []byte) bool {
+	rest, ok := bytes.CutPrefix(path, root)
+	return ok && (len(rest) == 0 || rest[0] == '.' || rest[0] == '[')
 }
 
 func (m *mask) showsBytes(path []byte) bool {
 	if plainFields[string(path)] {
 		return true
 	}
-	for _, p := range plainTrees {
+	for _, p := range plainTreesBytes {
 		if underBytes(path, p) {
 			return true
 		}
 	}
-	in, ok := cutPrefixBytes(path, m.container)
+	in, ok := bytes.CutPrefix(path, m.containerBytes)
 	if !ok {
 		return false
 	}
-	for _, p := range plainContainers {
+	for _, p := range plainContainersBytes {
 		if underBytes(in, p) {
 			return true
 		}
@@ -147,11 +133,11 @@ func (m *mask) showsBytes(path []byte) bool {
 	if plainContainer[string(in)] {
 		return true
 	}
-	env, ok := cutPrefixBytes(in, ".env[")
+	env, ok := bytes.CutPrefix(in, envPrefixBytes)
 	if !ok {
 		return false
 	}
-	return hasSuffixBytes(env, "].name") || hasSuffixBytes(env, "].valueFrom.secretKeyRef.name") || hasSuffixBytes(env, "].valueFrom.secretKeyRef.key")
+	return bytes.HasSuffix(env, envSuffixName) || bytes.HasSuffix(env, envSuffixSecretName) || bytes.HasSuffix(env, envSuffixSecretKey)
 }
 
 func (m *mask) valueBytes(path []byte, v string, known map[string]string) string {
@@ -166,8 +152,12 @@ func (m *mask) valueBytes(path []byte, v string, known map[string]string) string
 
 // native renders an object with every hidden value masked.
 func (m *mask) native(object map[string]any) json.RawMessage {
-	buf := make([]byte, 0, 128)
-	b, err := json.Marshal(m.tree(buf, object))
+	bp := maskPathBufPool.Get().(*[]byte)
+	buf := (*bp)[:0]
+	tree := m.tree(buf, object)
+	*bp = buf
+	maskPathBufPool.Put(bp)
+	b, err := segjson.Marshal(tree)
 	if err != nil {
 		return nil // only strings, numbers, maps and lists go in
 	}

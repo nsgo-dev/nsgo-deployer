@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/distribution/reference"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"go.yaml.in/yaml/v3"
 	k8syaml "sigs.k8s.io/yaml"
 )
@@ -165,67 +166,22 @@ func str(value string) *yaml.Node {
 	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value, Style: yaml.DoubleQuotedStyle}
 }
 
+var plainCache, _ = lru.New[string, bool](512)
+
 // plain reports whether value is a text without quotes too, for old and new readers of YAML: 1.10 and 0123 are numbers.
 func plain(value string) bool {
-	if isClearlyPlainYAMLString(value) {
-		return true
+	if len(value) <= 256 {
+		if ok, hit := plainCache.Get(value); hit {
+			return ok
+		}
 	}
 	var a, b struct{ V any }
 	doc := []byte("v: " + value)
-	return yaml.Unmarshal(doc, &a) == nil && a.V == value && k8syaml.Unmarshal(doc, &b) == nil && b.V == value
-}
-
-// isClearlyPlainYAMLString fast-paths common image tags, digests, and repository references that are unambiguously plain strings in both YAML 1.1 and YAML 1.2.
-func isClearlyPlainYAMLString(s string) bool {
-	if len(s) == 0 {
-		return false
+	res := yaml.Unmarshal(doc, &a) == nil && a.V == value && k8syaml.Unmarshal(doc, &b) == nil && b.V == value
+	if len(value) <= 256 {
+		plainCache.Add(value, res)
 	}
-	if rest, ok := strings.CutPrefix(s, "sha256:"); ok && len(rest) > 0 {
-		for i := range len(rest) {
-			c := rest[i]
-			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-				return false
-			}
-		}
-		return true
-	}
-	// Semver-like dotted tags (e.g. "2.9.0", "1.2.3-rc1"): >= 2 dots, starts with digit, only [A-Za-z0-9._-], no trailing dot.
-	if s[0] >= '0' && s[0] <= '9' {
-		dots := 0
-		for i := range len(s) {
-			c := s[i]
-			if c == '.' {
-				if i+1 == len(s) || s[i+1] == '.' {
-					return false
-				}
-				dots++
-				continue
-			}
-			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_') {
-				return false
-			}
-		}
-		return dots >= 2
-	}
-	// Image/repository references starting with an ASCII letter containing '/' (e.g. "acme/web", "ghcr.io/acme/web:2.9.0").
-	if (s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z') {
-		hasSlash := false
-		for i := range len(s) {
-			c := s[i]
-			if c == '/' {
-				hasSlash = true
-				continue
-			}
-			if c == ':' && i+1 == len(s) {
-				return false
-			}
-			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == '_' || c == ':' || c == '@') {
-				return false
-			}
-		}
-		return hasSlash
-	}
-	return false
+	return res
 }
 
 // quoted is a value for a new line.
@@ -550,6 +506,12 @@ func (e *editor) prove(ctx context.Context, set []id, image string) (*edited, er
 	for file, data := range e.files {
 		known[file] = data
 	}
+	cachedDocs := make(map[string][]*yaml.Node, len(e.docs))
+	for file, docs := range e.docs {
+		if e.edits[file] == nil {
+			cachedDocs[file] = docs
+		}
+	}
 	for file, f := range e.edits {
 		data := f.apply()
 		docs, err := documents(data)
@@ -559,7 +521,7 @@ func (e *editor) prove(ctx context.Context, set []id, image string) (*edited, er
 		if err != nil {
 			return nil, fmt.Errorf("%s could not be changed safely; change it by hand: %w", file, err)
 		}
-		out.files[file], known[file] = data, data
+		out.files[file], known[file], cachedDocs[file] = data, data, docs
 	}
 	if len(out.files) == 0 {
 		for _, r := range e.records {
@@ -568,7 +530,7 @@ func (e *editor) prove(ctx context.Context, set []id, image string) (*edited, er
 		return out, nil
 	}
 	out.fields = combine(e.fields)
-	after, err := walk(ctx, e.t, e.s, known)
+	after, err := walkCached(ctx, e.t, e.s, known, cachedDocs, e.lists)
 	if err != nil {
 		return nil, err
 	}

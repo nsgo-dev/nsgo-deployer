@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 
+	segjson "github.com/segmentio/encoding/json"
+
 	"github.com/nsgo-dev/nsgo-deployer"
 	"github.com/nsgo-dev/nsgo-deployer/internal/redact"
 )
@@ -42,9 +44,18 @@ type Target struct {
 	cfg Config
 	c   *client
 
-	mu     sync.Mutex
-	hidden []string // the token, patch values and every secret a Plan was given, none of which may appear in any output
-	redact *redact.Redactor
+	mu          sync.Mutex
+	hidden      []string // the token, patch values and every secret a Plan was given, none of which may appear in any output
+	redact      *redact.Redactor
+	patchOnce   sync.Once
+	cachedPatch string
+}
+
+func (t *Target) patchMeta() string {
+	t.patchOnce.Do(func() {
+		t.cachedPatch = record(patchPaths(t.cfg.MachinePatch))
+	})
+	return t.cachedPatch
 }
 
 // hide adds values that must not appear in output from now on. They are kept for as long as the Target is, because a container can print its secrets long after the deploy.
@@ -104,7 +115,7 @@ func New(cfg Config) (*Target, error) {
 	if len(cfg.MachinePatch) > 0 {
 		var patch map[string]any
 		// The parse error is left out because it can quote the patch.
-		if json.Unmarshal(cfg.MachinePatch, &patch) != nil || patch == nil {
+		if segjson.Unmarshal(cfg.MachinePatch, &patch) != nil || patch == nil {
 			errs = append(errs, errors.New("machinePatch must be a JSON object"))
 		}
 	}
@@ -129,11 +140,8 @@ func (t *Target) redactJSON(doc json.RawMessage) json.RawMessage {
 	}
 	r := t.redactor()
 	// Fast path: when there are no backslash escapes and no secret matches the raw JSON text, no string value can match.
-	if bytes.IndexByte(doc, '\\') < 0 {
-		s := string(doc)
-		if r.String(s) == s {
-			return doc
-		}
+	if bytes.IndexByte(doc, '\\') < 0 && !r.HasMatchBytes(doc) {
+		return doc
 	}
 	var walk func(v any) any
 	walk = func(v any) any {
@@ -152,7 +160,7 @@ func (t *Target) redactJSON(doc json.RawMessage) json.RawMessage {
 		return v
 	}
 	var v any
-	_ = json.Unmarshal(doc, &v)
-	out, _ := json.Marshal(walk(v))
+	_ = segjson.Unmarshal(doc, &v)
+	out, _ := segjson.Marshal(walk(v))
 	return out
 }

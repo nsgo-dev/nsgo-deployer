@@ -55,4 +55,22 @@ func TestRedact(t *testing.T) {
 	if got := mr.String("short"); got != "short" {
 		t.Errorf("short string changed: %q", got)
 	}
+	// Concurrent calls must be race-free during lazy Aho-Corasick and Replacer init.
+	done := make(chan struct{}, 8)
+	for range 8 {
+		go func() {
+			for range 50 {
+				if mr.String("ordinary log line without secrets") != "ordinary log line without secrets" {
+					t.Error("concurrent clean mismatch")
+				}
+				if mr.String("leaked secret-token-07/val here") != "leaked [secret] here" {
+					t.Error("concurrent dirty mismatch")
+				}
+			}
+			done <- struct{}{}
+		}()
+	}
+	for range 8 {
+		<-done
+	}
 }

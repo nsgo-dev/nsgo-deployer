@@ -3,7 +3,6 @@ package kube
 import (
 	"cmp"
 	"fmt"
-	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -69,6 +68,29 @@ func Patience(d *appsv1.Deployment, grace, limit time.Duration) time.Duration {
 	return limit
 }
 
+func labelsEqualIgnoringHash(a, b map[string]string) bool {
+	na := len(a)
+	if _, ok := a[appsv1.DefaultDeploymentUniqueLabelKey]; ok {
+		na--
+	}
+	nb := len(b)
+	if _, ok := b[appsv1.DefaultDeploymentUniqueLabelKey]; ok {
+		nb--
+	}
+	if na != nb {
+		return false
+	}
+	for k, va := range a {
+		if k == appsv1.DefaultDeploymentUniqueLabelKey {
+			continue
+		}
+		if vb, ok := b[k]; !ok || vb != va {
+			return false
+		}
+	}
+	return true
+}
+
 // SameTemplate compares pod templates the way the Deployment controller does.
 func SameTemplate(a, b corev1.PodTemplateSpec) bool {
 	if len(a.Spec.Containers) != len(b.Spec.Containers) || len(a.Spec.InitContainers) != len(b.Spec.InitContainers) {
@@ -79,14 +101,19 @@ func SameTemplate(a, b corev1.PodTemplateSpec) bool {
 			return false
 		}
 	}
-	if _, ok := a.Labels[appsv1.DefaultDeploymentUniqueLabelKey]; ok {
-		a.Labels = maps.Clone(a.Labels)
-		delete(a.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
+	if !labelsEqualIgnoringHash(a.Labels, b.Labels) {
+		return false
 	}
-	if _, ok := b.Labels[appsv1.DefaultDeploymentUniqueLabelKey]; ok {
-		b.Labels = maps.Clone(b.Labels)
-		delete(b.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
+	if len(a.Annotations) != len(b.Annotations) {
+		return false
 	}
+	for k, va := range a.Annotations {
+		if vb, ok := b.Annotations[k]; !ok || vb != va {
+			return false
+		}
+	}
+	a.Labels, b.Labels = nil, nil
+	a.Annotations, b.Annotations = nil, nil
 	return equality.Semantic.DeepEqual(a, b)
 }
 
