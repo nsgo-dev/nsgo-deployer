@@ -3,6 +3,9 @@ updating: "Updating"
 running: "Running"
 idle: "Stopped"
 failing: "Failing"
+unknown:
+  message: "Unknown"
+  description: The app's state when it could not be read.
 ready:
   message: "{ready} of {wanted} ready"
   placeholders:

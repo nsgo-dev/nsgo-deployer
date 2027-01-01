@@ -97,6 +97,7 @@ const (
 	textRunning
 	textIdle
 	textFailing
+	textUnknown
 	textImage
 	textRelease
 	textAddress
@@ -176,6 +177,7 @@ var keyOfText = [numTexts]string{
 	"running",
 	"idle",
 	"failing",
+	"unknown",
 	"image",
 	"release",
 	"address",
@@ -253,6 +255,7 @@ Updating
 Running
 Stopped
 Failing
+Unknown
 Image
 Release
 Address
@@ -330,6 +333,7 @@ var textsZhHans = i18n.NewTextLines(`
 运行中
 已停止
 异常
+未知
 镜像
 版本
 地址
@@ -591,6 +595,15 @@ func Failing(cx *core.Scope) string { return textFor(cx, textFailing) }
 
 // Failing is the package's Failing in the language of msgs.
 func (msgs Messages) Failing() string { return msgs.text(textFailing) }
+
+// Unknown says "Unknown"
+// in the language the app shows under cx.
+//
+// The app's state when it could not be read.
+func Unknown(cx *core.Scope) string { return textFor(cx, textUnknown) }
+
+// Unknown is the package's Unknown in the language of msgs.
+func (msgs Messages) Unknown() string { return msgs.text(textUnknown) }
 
 // Ready says "{ready} of {wanted} ready"
 // in the language the app shows under cx.

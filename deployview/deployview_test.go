@@ -242,6 +242,42 @@ func TestStatusFollowsAndKeepsTheLastAnswer(t *testing.T) {
 	mustShow(t, app, "Running", "3 of 3 ready", "Could not read what is running")
 }
 
+// TestFirstStatusFails has a target that cannot say what runs when the panel opens. The state then stops saying that it loads, beside the error and the button that reads again.
+func TestFirstStatusFails(t *testing.T) {
+	t.Parallel()
+	f := newFake()
+	f.statusErr = errors.New("connection refused")
+	app := start(t, f)
+	app.WaitUntil(wait, func() bool { return shows(app, "connection refused") })
+	state := func() string { return app.Find("id:state >> role:text >> nth=0").Text }
+	unknown := func(when string) {
+		t.Helper()
+		if got := state(); got != "Unknown" || !app.Exists("id:state >> label:Unknown") {
+			t.Errorf("%s the state reads %q, want Unknown beside a mark with that label", when, got)
+		}
+	}
+	unknown("after the error")
+	mustShow(t, app, "Could not read what is running")
+
+	// A plan takes the error's place below the header, which still does not say that it loads.
+	openPlan(t, app)
+	unknown("over a plan")
+	app.Press("id:leave")
+
+	reads := f.called("status")
+	app.Press("id:refresh")
+	app.WaitUntil(wait, func() bool { return f.called("status") > reads })
+	app.Settle()
+	unknown("after another error")
+
+	f.set(func() { f.statusErr = nil })
+	app.Press("id:refresh")
+	app.WaitUntil(wait, func() bool { return state() == "Running" })
+	if shows(app, "connection refused") {
+		t.Error("the error stays after the status was read")
+	}
+}
+
 // TestFollowsADeployMadeElsewhere has someone deploy a release that crashes. The one to go back to is then the one the list still shows as current.
 func TestFollowsADeployMadeElsewhere(t *testing.T) {
 	t.Parallel()
