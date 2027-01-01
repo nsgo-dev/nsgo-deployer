@@ -114,8 +114,12 @@ func (d Dot) Render(cx *core.Scope) core.Node {
 		StyleFunc: func() core.Style { return core.Style{Background: v.stateColor(d.Model.State())} }}
 }
 
+// state names the app's state. Until a status is read, it tells one that is still on its way from one that could not be read, which stays so while it is read again. The caller follows it.
 func (v *view) state(s deployer.State, known bool) string {
 	if !known {
+		if v.m.status.Err() != nil {
+			return v.msgs.Unknown()
+		}
 		return v.msgs.Loading()
 	}
 	switch s {
