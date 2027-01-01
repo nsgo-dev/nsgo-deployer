@@ -21,7 +21,8 @@ jobs:
   test:
     name: Vet and test (Linux)
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ubuntu-latest
+    # Blacksmith's machine, outside the organization's 20 shared hosted runners. Its Go build cache is one the whole repository writes to, so an upgrade of NSGo compiles its packages once.
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
     steps:
       - name: Check out
